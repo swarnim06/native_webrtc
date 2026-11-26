@@ -1,0 +1,223 @@
+#include "peer_session.h"
+#include "rocc_protocol.h"
+
+#include <nlohmann/json.hpp>
+
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void ExpectTrue(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] line " << line << ": expected true: " << expr << std::endl;
+        ++g_failures;
+    }
+}
+
+template <typename A, typename B>
+void ExpectEq(const A& actual, const B& expected, const char* expr, int line) {
+    if (!(actual == expected)) {
+        std::cerr << "[FAIL] line " << line << ": " << expr << " mismatch" << std::endl;
+        ++g_failures;
+    }
+}
+
+#define EXPECT_TRUE(x) ExpectTrue(static_cast<bool>(x), #x, __LINE__)
+#define EXPECT_FALSE(x) ExpectTrue(!static_cast<bool>(x), "!" #x, __LINE__)
+#define EXPECT_EQ(a, b) ExpectEq((a), (b), #a " == " #b, __LINE__)
+
+std::string EncodeBase64Url(const std::string& input) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    int val = 0;
+    int valb = -6;
+    for (unsigned char c : input) {
+        val = (val << 8) + c;
+        valb += 8;
+        while (valb >= 0) {
+            out.push_back(kAlphabet[(val >> valb) & 0x3F]);
+            valb -= 6;
+        }
+    }
+    if (valb > -6) {
+        out.push_back(kAlphabet[((val << 8) >> (valb + 8)) & 0x3F]);
+    }
+    return out;
+}
+
+void TestJwtParsing() {
+    nlohmann::json header = {{"alg", "HS256"}, {"typ", "JWT"}};
+    nlohmann::json payload = {
+        {"sub", "room-1234"},
+        {"aud", {"user-abcd"}},
+        {"orgId", "org-42"},
+        {"signalingUrl", "wss://rocc.hospital.local:8443/philips/rocc/mediaService/signaling"},
+        {"roomUniqueName", "console-room-1"},
+        {"userUniqueName", "Console-Spoke-A"},
+        {"exp", 1900000000}
+    };
+    std::string jwt = EncodeBase64Url(header.dump()) + "." +
+                      EncodeBase64Url(payload.dump()) + ".sigpart";
+
+    auto claims = rocc::ParseRoccJwtClaims(jwt);
+    EXPECT_TRUE(claims.has_value());
+    EXPECT_EQ(claims->room_id, std::string("room-1234"));
+    EXPECT_EQ(claims->user_id, std::string("user-abcd"));
+    EXPECT_EQ(claims->org_id, std::string("org-42"));
+    EXPECT_EQ(claims->room_unique_name, std::string("console-room-1"));
+    EXPECT_EQ(claims->user_unique_name, std::string("Console-Spoke-A"));
+    EXPECT_EQ(claims->exp, 1900000000);
+
+    auto url = rocc::ParseSignalingUrl(claims->signaling_url);
+    EXPECT_TRUE(url.has_value());
+    EXPECT_TRUE(url->use_tls);
+    EXPECT_EQ(url->host, std::string("rocc.hospital.local"));
+    EXPECT_EQ(url->port, std::string("8443"));
+    EXPECT_EQ(url->path, std::string("/philips/rocc/mediaService/signaling"));
+
+    auto ws_url = rocc::ParseSignalingUrl("ws://127.0.0.1/signaling");
+    EXPECT_TRUE(ws_url.has_value());
+    EXPECT_FALSE(ws_url->use_tls);
+    EXPECT_EQ(ws_url->host, std::string("127.0.0.1"));
+    EXPECT_EQ(ws_url->port, std::string("80"));
+    EXPECT_EQ(ws_url->path, std::string("/signaling"));
+
+    EXPECT_FALSE(rocc::ParseRoccJwtClaims("not-a-jwt").has_value());
+}
+
+void TestSignalingMessagesAndTracks() {
+    std::string fresh_auth = rocc::BuildAuthMessage("room-1", "tok-abc");
+    auto j_fresh = nlohmann::json::parse(fresh_auth);
+    EXPECT_EQ(j_fresh["type"], "AUTH");
+    EXPECT_EQ(j_fresh["version"], 1);
+    EXPECT_EQ(j_fresh["payload"]["roomId"], "room-1");
+    EXPECT_EQ(j_fresh["payload"]["token"], "tok-abc");
+    EXPECT_FALSE(j_fresh["payload"].contains("sessionId"));
+
+    std::string resume_auth = rocc::BuildAuthMessage("room-1", "tok-abc", "sess-999");
+    auto j_resume = nlohmann::json::parse(resume_auth);
+    EXPECT_EQ(j_resume["payload"]["sessionId"], "sess-999");
+
+    rocc::SdpMessagePayload sdp;
+    sdp.type = "offer";
+    sdp.sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\na=ice-pwd:secretpwd\r\n";
+    sdp.receiver_id = "eu-user-2";
+    sdp.sender = {"local-user-1", "DisplayHost"};
+    sdp.tracks = {
+        {"video", "track-uuid-1", "Display 1", "0", {{"source", "hdmi"}}}
+    };
+
+    std::string serialized_sdp = rocc::BuildSdpMessage(sdp);
+    auto j_sdp = nlohmann::json::parse(serialized_sdp);
+    EXPECT_EQ(rocc::ParseMessageType(j_sdp), rocc::RoccMessageType::Sdp);
+
+    auto parsed_sdp = rocc::ParseSdpMessage(j_sdp);
+    EXPECT_TRUE(parsed_sdp.has_value());
+    EXPECT_EQ(parsed_sdp->type, std::string("offer"));
+    EXPECT_EQ(parsed_sdp->receiver_id, std::string("eu-user-2"));
+    EXPECT_EQ(parsed_sdp->sender.id, std::string("local-user-1"));
+    EXPECT_EQ(parsed_sdp->tracks.size(), static_cast<size_t>(1));
+    EXPECT_EQ(parsed_sdp->tracks[0].mid, std::string("0"));
+    EXPECT_EQ(parsed_sdp->tracks[0].name, std::string("Display 1"));
+    EXPECT_EQ(parsed_sdp->tracks[0].track_id, std::string("track-uuid-1"));
+    EXPECT_EQ(parsed_sdp->tracks[0].attributes.at("source"), std::string("hdmi"));
+
+    rocc::IceMessagePayload ice;
+    ice.receiver_id = "eu-user-2";
+    ice.sender = {"local-user-1", "DisplayHost"};
+    ice.ice_candidate = {"candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host", "0", 0, ""};
+    auto j_ice = nlohmann::json::parse(rocc::BuildIceMessage(ice));
+    auto parsed_ice = rocc::ParseIceMessage(j_ice);
+    EXPECT_TRUE(parsed_ice.has_value());
+    EXPECT_EQ(parsed_ice->ice_candidate.sdp_mid, std::string("0"));
+    EXPECT_EQ(parsed_ice->ice_candidate.sdp_mline_index, 0);
+
+    auto j_disc = nlohmann::json::parse(rocc::BuildDisconnectMessage("eu-user-2"));
+    auto parsed_disc = rocc::ParseDisconnectMessage(j_disc);
+    EXPECT_TRUE(parsed_disc.has_value());
+    EXPECT_EQ(parsed_disc->participant_id, std::string("eu-user-2"));
+
+    EXPECT_FALSE(rocc::ExceedsMaxWsFrame(std::string(32000, 'a')));
+    EXPECT_TRUE(rocc::ExceedsMaxWsFrame(std::string(32001, 'a')));
+}
+
+void TestSecretRedactionAndBitrateLadder() {
+    std::string redacted = rocc::RedactToken("eyJhbGciOiJIUzI1NiJ9.payload.signature123");
+    EXPECT_TRUE(redacted.find("payload") == std::string::npos);
+
+    std::string sdp = "v=0\r\na=ice-pwd:supersecreticepassword\r\na=fingerprint:sha-256 AA:BB:CC\r\n";
+    std::string safe_sdp = rocc::RedactSdpForLog(sdp);
+    EXPECT_TRUE(safe_sdp.find("supersecreticepassword") == std::string::npos);
+    EXPECT_TRUE(safe_sdp.find("AA:BB:CC") == std::string::npos);
+    EXPECT_TRUE(safe_sdp.find("a=ice-pwd:<redacted>") != std::string::npos);
+    EXPECT_TRUE(safe_sdp.find("a=fingerprint:sha-256 <redacted>") != std::string::npos);
+
+    EXPECT_EQ(rocc::ComputeTargetBitrateBps(1920, 1080), 10000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBps(2560, 1440), 15000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBps(3840, 2160), 20000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBps(4096, 2160), 20000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBps(3840, 2160, 12000000), 12000000);
+}
+
+void TestPerfectNegotiationState() {
+    EXPECT_TRUE(rocc::IsPoliteParticipant("user-a", "user-b"));
+    EXPECT_FALSE(rocc::IsPoliteParticipant("user-b", "user-a"));
+
+    // Polite peer glare -> RollbackThenApplyOffer, buffer ICE until remote description applied.
+    webrtc_demo::PerfectNegotiationState polite(true);
+    polite.BeginCreateOffer();
+    auto d_polite = polite.EvaluateIncomingSdp(
+        "offer", webrtc::PeerConnectionInterface::kHaveLocalOffer);
+    EXPECT_EQ(d_polite, webrtc_demo::IncomingSdpDecision::RollbackThenApplyOffer);
+
+    rocc::IceCandidateInfo c1{"cand1", "0", 0, ""};
+    EXPECT_FALSE(polite.OnIceCandidateReceived(c1));
+    EXPECT_EQ(polite.PendingIceCount(), static_cast<size_t>(1));
+
+    auto drained = polite.OnRemoteDescriptionApplied();
+    EXPECT_EQ(drained.size(), static_cast<size_t>(1));
+    EXPECT_EQ(polite.PendingIceCount(), static_cast<size_t>(0));
+    EXPECT_TRUE(polite.OnIceCandidateReceived(c1));
+
+    // Impolite peer glare -> IgnoreGlare and drop incoming ICE for ignored offer.
+    webrtc_demo::PerfectNegotiationState impolite(false);
+    impolite.BeginCreateOffer();
+    auto d_impolite = impolite.EvaluateIncomingSdp(
+        "offer", webrtc::PeerConnectionInterface::kHaveLocalOffer);
+    EXPECT_EQ(d_impolite, webrtc_demo::IncomingSdpDecision::IgnoreGlare);
+    EXPECT_FALSE(impolite.OnIceCandidateReceived(c1));
+    EXPECT_EQ(impolite.PendingIceCount(), static_cast<size_t>(0));
+
+    // When valid answer arrives, IgnoreGlare is cleared and answer is applied.
+    impolite.EndCreateOffer();
+    auto d_ans = impolite.EvaluateIncomingSdp(
+        "answer", webrtc::PeerConnectionInterface::kHaveLocalOffer);
+    EXPECT_EQ(d_ans, webrtc_demo::IncomingSdpDecision::ApplyRemoteAnswer);
+    EXPECT_TRUE(impolite.is_setting_remote_answer_pending());
+    impolite.OnRemoteDescriptionApplied();
+    EXPECT_FALSE(impolite.is_setting_remote_answer_pending());
+    EXPECT_TRUE(impolite.has_remote_description());
+}
+
+} // namespace
+
+int main() {
+    TestJwtParsing();
+    TestSignalingMessagesAndTracks();
+    TestSecretRedactionAndBitrateLadder();
+    TestPerfectNegotiationState();
+
+    if (g_failures == 0) {
+        std::cout << "[PASS] All ROCC protocol & Perfect Negotiation unit tests passed." << std::endl;
+        return 0;
+    }
+    std::cerr << "[FAIL] " << g_failures << " unit test assertion(s) failed." << std::endl;
+    return 1;
+}
+

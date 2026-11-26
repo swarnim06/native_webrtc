@@ -1,0 +1,1093 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ROCC Native WebRTC — Room Share & Browser Test Console</title>
+    <style>
+        :root {
+            --bg: #090e1a;
+            --surface: #111827;
+            --surface-2: #1a2436;
+            --border: #2b384f;
+            --accent: #38bdf8;
+            --accent-hover: #0ea5e9;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+            --success: #22c55e;
+            --warn: #f59e0b;
+            --danger: #ef4444;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+        }
+        .app {
+            max-width: 1400px;
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+        .topbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 14px 18px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+        }
+        .title-wrap h1 {
+            margin: 0;
+            font-size: 1.2rem;
+            color: var(--accent);
+        }
+        .title-wrap p {
+            margin: 2px 0 0;
+            font-size: 0.82rem;
+            color: var(--muted);
+        }
+        .pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+        }
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 6px 12px;
+            border-radius: 999px;
+            font-size: 0.8rem;
+            background: var(--bg);
+            border: 1px solid var(--border);
+        }
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--danger);
+        }
+        .dot.ok { background: var(--success); box-shadow: 0 0 8px var(--success); }
+        .dot.warn { background: var(--warn); }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 440px 1fr;
+            gap: 16px;
+            align-items: start;
+        }
+        @media (max-width: 1080px) {
+            .grid { grid-template-columns: 1fr; }
+        }
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+        .card h2 {
+            margin: 0;
+            font-size: 0.96rem;
+            color: var(--text);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .sub {
+            font-size: 0.78rem;
+            color: var(--muted);
+            font-weight: 400;
+        }
+        label {
+            display: block;
+            font-size: 0.76rem;
+            font-weight: 600;
+            color: var(--muted);
+            margin-bottom: 4px;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+        input[type="text"], input[type="password"], textarea, select {
+            width: 100%;
+            padding: 9px 11px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            color: var(--text);
+            font-size: 0.84rem;
+            font-family: inherit;
+        }
+        textarea {
+            font-family: var(--mono);
+            font-size: 0.76rem;
+            resize: vertical;
+        }
+        input:focus, textarea:focus, select:focus {
+            outline: 1px solid var(--accent);
+            border-color: var(--accent);
+        }
+        .row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .row > * { flex: 1; }
+        .row > button, .row > .shrink { flex: 0 0 auto; }
+
+        button {
+            padding: 9px 14px;
+            border: none;
+            border-radius: 8px;
+            font-size: 0.84rem;
+            font-weight: 600;
+            cursor: pointer;
+            background: var(--accent);
+            color: #06121e;
+            transition: opacity 0.15s, background 0.15s;
+        }
+        button:hover { background: var(--accent-hover); }
+        button.secondary {
+            background: var(--surface-2);
+            color: var(--text);
+            border: 1px solid var(--border);
+        }
+        button.secondary:hover { background: #233149; }
+        button.danger {
+            background: #7f1d1d;
+            color: #fecaca;
+            border: 1px solid #b91c1c;
+        }
+        button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+        .code-box {
+            background: #060a12;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-family: var(--mono);
+            font-size: 0.75rem;
+            color: #cbd5e1;
+            white-space: pre-wrap;
+            word-break: break-all;
+            max-height: 150px;
+            overflow-y: auto;
+        }
+        .video-stage {
+            background: #000;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            overflow: hidden;
+            position: relative;
+        }
+        video#remoteVideo {
+            width: 100%;
+            aspect-ratio: 16 / 9;
+            display: block;
+            background: #020409;
+            object-fit: contain;
+        }
+        video#remoteVideo.pixelated {
+            image-rendering: pixelated;
+        }
+        .stats-bar {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+            gap: 8px;
+        }
+        .stat-tile {
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 8px 10px;
+        }
+        .stat-tile .k { font-size: 0.72rem; color: var(--muted); }
+        .stat-tile .v { font-size: 0.92rem; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+
+        .log-box {
+            height: 200px;
+            overflow-y: auto;
+            background: #060a12;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-family: var(--mono);
+            font-size: 0.76rem;
+            line-height: 1.45;
+            color: #cbd5e1;
+        }
+        .badge-info {
+            font-family: var(--mono);
+            font-size: 0.74rem;
+            color: var(--accent);
+            background: rgba(56, 189, 248, 0.12);
+            padding: 3px 8px;
+            border-radius: 6px;
+        }
+        .checkbox-line {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.8rem;
+            color: var(--text);
+            cursor: pointer;
+            text-transform: none;
+            margin: 0;
+            font-weight: 500;
+        }
+    </style>
+</head>
+<body>
+<div class="app">
+    <div class="topbar">
+        <div class="title-wrap">
+            <h1>ROCC Native WebRTC — Room Share & Browser Receiver</h1>
+            <p>Connects to Philips <code>rocc-media-service</code> v1 or the local test server (<code>tools/rocc_dev_server.mjs</code>) using Room ID & JWT Tokens.</p>
+        </div>
+        <div class="pills">
+            <span class="pill"><span class="dot" id="wsDot"></span><span id="wsText">Signaling: Disconnected</span></span>
+            <span class="pill"><span class="dot" id="authDot"></span><span id="authText">Auth: Idle</span></span>
+            <span class="pill"><span class="dot" id="pcDot"></span><span id="pcText">WebRTC: 0 peers</span></span>
+        </div>
+    </div>
+
+    <div class="grid">
+        <!-- LEFT COLUMN: Room & Token Sharing + Native Client Command Generator -->
+        <div style="display: flex; flex-direction: column; gap: 16px;">
+            <div class="card">
+                <h2>
+                    1. Room & Token Setup
+                    <button class="secondary" id="btnGenLocal" onclick="generateLocalRoom()">Create Local Room</button>
+                </h2>
+
+                <div>
+                    <label for="browserToken">Browser JWT Token (ROCC or Local)</label>
+                    <textarea id="browserToken" rows="3" placeholder="Paste browser JWT token here — auto-fills Room ID & Signaling URL"></textarea>
+                    <div id="browserClaimsBadge" class="sub" style="margin-top:4px;"></div>
+                </div>
+
+                <div class="row">
+                    <div>
+                        <label for="roomId">Room ID (UUID / uniqueName)</label>
+                        <input type="text" id="roomId" placeholder="Auto-filled from token or paste roomId">
+                    </div>
+                </div>
+
+                <div>
+                    <label for="signalingUrl">Signaling WebSocket URL</label>
+                    <input type="text" id="signalingUrl" placeholder="wss://.../philips/rocc/mediaService/signaling">
+                </div>
+
+                <div class="row">
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkForceRelay"> Force TURN Relay
+                    </label>
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkSendCam"> Also Share Browser Cam
+                    </label>
+                </div>
+
+                <div class="row">
+                    <button id="btnConnect" onclick="connectRoom()">Connect Browser to Room</button>
+                    <button class="danger shrink" id="btnDisconnect" onclick="disconnectRoom()" disabled>Disconnect</button>
+                </div>
+
+                <div class="row">
+                    <button class="secondary" onclick="copyShareUrl()">Copy Browser Share Link</button>
+                    <button class="secondary" onclick="copyBundleJson()">Copy Token Bundle JSON</button>
+                    <button class="secondary" onclick="importBundleJson()">Paste Bundle JSON</button>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>
+                    2. Native Agent Token & Launch Command
+                    <span class="badge-info" id="osTag">Windows / macOS</span>
+                </h2>
+
+                <div>
+                    <label for="nativeToken">Native Agent JWT Token (optional helper for CLI)</label>
+                    <textarea id="nativeToken" rows="2" placeholder="Paste Native App JWT token (or click 'Create Local Room' above)"></textarea>
+                </div>
+
+                <div class="row">
+                    <div>
+                        <label for="cmdPlatform">Platform</label>
+                        <select id="cmdPlatform" onchange="updateNativeCommand()">
+                            <option value="win">Windows (NativeWebRtcClient.exe)</option>
+                            <option value="mac">macOS (./build/NativeWebRtcClient)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="cmdSource">Capture Source</label>
+                        <select id="cmdSource" onchange="updateNativeCommand()">
+                            <option value="synthetic">Synthetic 4K/1080p Pattern (--synthetic)</option>
+                            <option value="device0">Capture Card / Camera (--device 0)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="row">
+                    <div>
+                        <label for="cmdRes">Resolution</label>
+                        <select id="cmdRes" onchange="updateNativeCommand()">
+                            <option value="1920x1080">1920x1080 (1080p)</option>
+                            <option value="2560x1440">2560x1440 (1440p)</option>
+                            <option value="3840x2160">3840x2160 (4K UHD)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="cmdCodec">Codec</label>
+                        <select id="cmdCodec" onchange="updateNativeCommand()">
+                            <option value="H264">H.264</option>
+                            <option value="VP9">VP9</option>
+                            <option value="VP8">VP8</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="code-box" id="nativeCmdBox"></div>
+                <div class="row">
+                    <button class="secondary" onclick="copyNativeCommand()">Copy Native App Command</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- RIGHT COLUMN: Remote Native Console Video + Stats + DataTrack KM Tester + Logs -->
+        <div style="display: flex; flex-direction: column; gap: 16px;">
+            <div class="card">
+                <h2>
+                    <span>Remote Native Console Stream <span class="badge-info" id="trackMetaBadge">Waiting for track...</span></span>
+                    <div class="row shrink" style="gap: 6px;">
+                        <button class="secondary" onclick="togglePixelated()">Sharp Pixels</button>
+                        <button class="secondary" onclick="toggleFullscreen()">Fullscreen</button>
+                    </div>
+                </h2>
+
+                <div class="video-stage">
+                    <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
+                </div>
+
+                <div class="stats-bar">
+                    <div class="stat-tile"><div class="k">Resolution</div><div class="v" id="stRes">-</div></div>
+                    <div class="stat-tile"><div class="k">FPS</div><div class="v" id="stFps">-</div></div>
+                    <div class="stat-tile"><div class="k">Bitrate</div><div class="v" id="stBitrate">-</div></div>
+                    <div class="stat-tile"><div class="k">Codec</div><div class="v" id="stCodec">-</div></div>
+                    <div class="stat-tile"><div class="k">RTT</div><div class="v" id="stRtt">-</div></div>
+                    <div class="stat-tile"><div class="k">Packets Lost</div><div class="v" id="stLost">-</div></div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>
+                    3. DataTrack & Remote KM Event Tester
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkCaptureKm" onchange="toggleKmCapture()"> Capture Mouse/Keys on Video
+                    </label>
+                </h2>
+                <div class="row">
+                    <button class="secondary" onclick="sendKmSample('mouseMove')" id="btnKmMove" disabled>Send MouseMove</button>
+                    <button class="secondary" onclick="sendKmSample('mouseClick')" id="btnKmClick" disabled>Send LeftClick</button>
+                    <button class="secondary" onclick="sendKmSample('keyPress')" id="btnKmKey" disabled>Send Key 'A'</button>
+                </div>
+                <div class="row">
+                    <input type="text" id="customDcInput" placeholder='Custom JSON on km_control DataTrack, e.g. {"type":"PING"}' disabled>
+                    <button class="shrink" id="btnSendCustomDc" onclick="sendCustomDc()" disabled>Send JSON</button>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>
+                    Signaling & WebRTC Diagnostics Log
+                    <button class="secondary" onclick="document.getElementById('logBox').innerHTML=''">Clear</button>
+                </h2>
+                <div class="log-box" id="logBox"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+const PROTOCOL_VERSION = 1;
+const HEARTBEAT_INTERVAL_MS = 10000;
+const HEARTBEAT_TIMEOUT_MS = 1500;
+
+let ws = null;
+let myUserId = '';
+let myUniqueName = 'browser_operator';
+let mySessionId = '';
+let roomId = '';
+let browserToken = '';
+let roomIceServers = [];
+let localStream = null;
+let heartbeatTimer = null;
+let heartbeatAckTimer = null;
+let statsTimer = null;
+let manualDisconnect = false;
+let prevStats = { bytesReceived: 0, timestamp: 0 };
+
+// remoteUserId -> { id, uniqueName, pc, polite, makingOffer, ignoreOffer, isSettingRemoteAnswerPending, pendingIce, remoteTracksMeta, heartbeatDc, kmDc }
+const peers = new Map();
+
+function log(msg, level = 'info') {
+    const box = document.getElementById('logBox');
+    const time = new Date().toLocaleTimeString();
+    const color = level === 'error' ? '#f87171' : level === 'warn' ? '#fbbf24' : level === 'ok' ? '#4ade80' : '#cbd5e1';
+    const div = document.createElement('div');
+    div.style.color = color;
+    div.textContent = `[${time}] ${msg}`;
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+}
+
+function setStatus(which, ok, text, warn = false) {
+    document.getElementById(`${which}Dot`).className = 'dot ' + (ok ? 'ok' : (warn ? 'warn' : ''));
+    document.getElementById(`${which}Text`).textContent = text;
+}
+
+function decodeJwtPayload(token) {
+    const parts = (token || '').trim().split('.');
+    if (parts.length !== 3) return null;
+    try {
+        let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4) b64 += '=';
+        return JSON.parse(atob(b64));
+    } catch {
+        return null;
+    }
+}
+
+function onBrowserTokenChanged() {
+    const token = document.getElementById('browserToken').value.trim();
+    const badge = document.getElementById('browserClaimsBadge');
+    const claims = decodeJwtPayload(token);
+    if (!claims) {
+        badge.textContent = token ? 'Invalid JWT format' : '';
+        return;
+    }
+    const uid = Array.isArray(claims.aud) ? claims.aud[0] : claims.aud;
+    if (claims.sub) document.getElementById('roomId').value = claims.sub;
+    if (claims.signalingUrl) document.getElementById('signalingUrl').value = claims.signalingUrl;
+    myUniqueName = claims.userUniqueName || uid || 'browser_operator';
+    badge.textContent = `JWT decoded: user='${myUniqueName}' (${uid || '?'}) | room='${claims.sub || '?'}'`;
+    updateNativeCommand();
+}
+
+function updateNativeCommand() {
+    const platform = document.getElementById('cmdPlatform').value;
+    const source = document.getElementById('cmdSource').value;
+    const [w, h] = document.getElementById('cmdRes').value.split('x');
+    const codec = document.getElementById('cmdCodec').value;
+    const tok = document.getElementById('nativeToken').value.trim() || '<NATIVE_JWT_TOKEN>';
+    const rId = document.getElementById('roomId').value.trim() || '<ROOM_ID>';
+    const sigUrl = document.getElementById('signalingUrl').value.trim();
+    const forceRelay = document.getElementById('chkForceRelay').checked;
+
+    const bin = platform === 'win' ? '.\\NativeWebRtcClient.exe' : './build/NativeWebRtcClient';
+    const srcFlag = source === 'synthetic' ? '--synthetic' : '--device 0';
+    const parts = [
+        bin,
+        `--token "${tok}"`,
+        `--room "${rId}"`,
+        srcFlag,
+        `--width ${w}`,
+        `--height ${h}`,
+        `--codec ${codec}`,
+        '--headless'
+    ];
+    if (sigUrl.startsWith('ws://')) {
+        try {
+            const u = new URL(sigUrl);
+            parts.push(`--no-tls --host ${u.hostname} --port ${u.port || 80} --path "${u.pathname}"`);
+        } catch {}
+    }
+    if (forceRelay) parts.push('--force-relay');
+    document.getElementById('nativeCmdBox').textContent = parts.join(' ');
+}
+
+['browserToken', 'nativeToken', 'roomId', 'signalingUrl', 'chkForceRelay'].forEach(id => {
+    document.getElementById(id).addEventListener('input', () => {
+        if (id === 'browserToken') onBrowserTokenChanged();
+        updateNativeCommand();
+    });
+});
+
+async function generateLocalRoom() {
+    try {
+        const res = await fetch('/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        document.getElementById('browserToken').value = data.browserToken;
+        document.getElementById('nativeToken').value = data.nativeToken;
+        document.getElementById('roomId').value = data.roomId;
+        document.getElementById('signalingUrl').value = data.signalingUrl;
+        onBrowserTokenChanged();
+        updateNativeCommand();
+        log(`Created local room ${data.roomId}. Browser & Native tokens populated.`, 'ok');
+    } catch (err) {
+        log(`Local room generator unavailable (${err.message}). Run 'node tools/rocc_dev_server.mjs' and open http://localhost:8480, or paste ROCC tokens manually.`, 'warn');
+    }
+}
+
+async function copyText(text, label) {
+    try {
+        await navigator.clipboard.writeText(text);
+        log(`Copied ${label} to clipboard.`, 'ok');
+    } catch {
+        prompt(`Copy ${label}:`, text);
+    }
+}
+
+function copyNativeCommand() {
+    copyText(document.getElementById('nativeCmdBox').textContent, 'Native Agent command');
+}
+
+function copyShareUrl() {
+    const u = new URL(window.location.href.split('?')[0]);
+    const bt = document.getElementById('browserToken').value.trim();
+    const rId = document.getElementById('roomId').value.trim();
+    const sig = document.getElementById('signalingUrl').value.trim();
+    if (bt) u.searchParams.set('token', bt);
+    if (rId) u.searchParams.set('roomId', rId);
+    if (sig) u.searchParams.set('signalingUrl', sig);
+    copyText(u.toString(), 'shareable browser URL');
+}
+
+function copyBundleJson() {
+    const bundle = {
+        roomId: document.getElementById('roomId').value.trim(),
+        signalingUrl: document.getElementById('signalingUrl').value.trim(),
+        browserToken: document.getElementById('browserToken').value.trim(),
+        nativeToken: document.getElementById('nativeToken').value.trim()
+    };
+    copyText(JSON.stringify(bundle, null, 2), 'token bundle JSON');
+}
+
+function importBundleJson() {
+    const raw = prompt('Paste token bundle JSON ({ roomId, signalingUrl, browserToken, nativeToken }):');
+    if (!raw) return;
+    try {
+        const b = JSON.parse(raw);
+        if (b.browserToken) document.getElementById('browserToken').value = b.browserToken;
+        if (b.nativeToken) document.getElementById('nativeToken').value = b.nativeToken;
+        if (b.roomId) document.getElementById('roomId').value = b.roomId;
+        if (b.signalingUrl) document.getElementById('signalingUrl').value = b.signalingUrl;
+        onBrowserTokenChanged();
+        updateNativeCommand();
+        log('Loaded token bundle JSON.', 'ok');
+    } catch (e) {
+        log(`Invalid bundle JSON: ${e.message}`, 'error');
+    }
+}
+
+function loadFromQueryParams() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('token')) document.getElementById('browserToken').value = params.get('token');
+    if (params.get('nativeToken')) document.getElementById('nativeToken').value = params.get('nativeToken');
+    if (params.get('roomId')) document.getElementById('roomId').value = params.get('roomId');
+    if (params.get('signalingUrl')) document.getElementById('signalingUrl').value = params.get('signalingUrl');
+    if (navigator.userAgent.includes('Mac')) {
+        document.getElementById('cmdPlatform').value = 'mac';
+    }
+    onBrowserTokenChanged();
+    updateNativeCommand();
+}
+
+function stopTimers() {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (heartbeatAckTimer) clearTimeout(heartbeatAckTimer);
+    if (statsTimer) clearInterval(statsTimer);
+    heartbeatTimer = heartbeatAckTimer = statsTimer = null;
+}
+
+function closeAllPeers() {
+    for (const peer of peers.values()) {
+        try { peer.pc.close(); } catch {}
+    }
+    peers.clear();
+    updatePeerStatus();
+    setKmButtonsEnabled(false);
+}
+
+function updatePeerStatus() {
+    let connectedCount = 0;
+    for (const p of peers.values()) {
+        if (p.pc.connectionState === 'connected') connectedCount++;
+    }
+    setStatus('pc', connectedCount > 0, `WebRTC: ${connectedCount}/${peers.size} connected`, peers.size > 0 && connectedCount === 0);
+}
+
+function setKmButtonsEnabled(enabled) {
+    ['btnKmMove', 'btnKmClick', 'btnKmKey', 'customDcInput', 'btnSendCustomDc'].forEach(id => {
+        document.getElementById(id).disabled = !enabled;
+    });
+}
+
+async function connectRoom() {
+    browserToken = document.getElementById('browserToken').value.trim();
+    roomId = document.getElementById('roomId').value.trim();
+    const signalingUrl = document.getElementById('signalingUrl').value.trim();
+
+    if (!browserToken || !roomId || !signalingUrl) {
+        log('Please provide Browser JWT Token, Room ID, and Signaling URL (or click Create Local Room).', 'error');
+        return;
+    }
+
+    if (document.getElementById('chkSendCam').checked && !localStream) {
+        try {
+            localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            log('Captured local browser camera for optional back-channel.', 'info');
+        } catch (err) {
+            log(`Could not access local camera (${err.message}); continuing receive-only.`, 'warn');
+        }
+    }
+
+    manualDisconnect = false;
+    document.getElementById('btnConnect').disabled = true;
+    document.getElementById('btnDisconnect').disabled = false;
+
+    log(`Connecting to ${signalingUrl} (room=${roomId})...`);
+    ws = new WebSocket(signalingUrl);
+
+    ws.onopen = () => {
+        setStatus('ws', true, 'Signaling: Connected');
+        log('WebSocket connected. Sending ROCC AUTH...');
+        const authPayload = { roomId, token: browserToken };
+        if (mySessionId) authPayload.sessionId = mySessionId;
+        ws.send(JSON.stringify({ type: 'AUTH', version: PROTOCOL_VERSION, payload: authPayload }));
+
+        heartbeatTimer = setInterval(() => {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({ type: 'HEARTBEAT', version: PROTOCOL_VERSION }));
+            heartbeatAckTimer = setTimeout(() => {
+                log('Heartbeat ack timeout (1500ms); closing socket.', 'warn');
+                if (ws) ws.close();
+            }, HEARTBEAT_TIMEOUT_MS);
+        }, HEARTBEAT_INTERVAL_MS);
+
+        statsTimer = setInterval(pollWebRtcStats, 2000);
+    };
+
+    ws.onmessage = async (event) => {
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+
+        if (msg.type === 'HEARTBEAT') {
+            if (heartbeatAckTimer) clearTimeout(heartbeatAckTimer);
+            heartbeatAckTimer = null;
+            return;
+        }
+
+        if (msg.type === 'AUTH') {
+            const p = msg.payload || {};
+            mySessionId = p.sessionId || mySessionId;
+            myUserId = p.userId || myUserId;
+            roomIceServers = p.iceServers || [];
+            setStatus('auth', true, `Auth: ${myUniqueName}`);
+            log(`AUTH succeeded! userId=${myUserId} sessionId=${mySessionId} participants=${(p.participants || []).length} iceServers=${roomIceServers.length}`, 'ok');
+
+            for (const remote of (p.participants || [])) {
+                if (remote.id && remote.id !== myUserId) {
+                    getOrCreatePeer(remote.id, remote.uniqueName || remote.id, true);
+                }
+            }
+            return;
+        }
+
+        if (msg.type === 'SDP') {
+            await handleIncomingSdp(msg.payload);
+            return;
+        }
+
+        if (msg.type === 'ICE') {
+            await handleIncomingIce(msg.payload);
+            return;
+        }
+
+        if (msg.type === 'DISCONNECT') {
+            const pid = msg.payload?.participantId;
+            if (pid && peers.has(pid)) {
+                log(`Participant disconnected: ${pid}`, 'warn');
+                peers.get(pid).pc.close();
+                peers.delete(pid);
+                updatePeerStatus();
+            }
+        }
+    };
+
+    ws.onclose = (ev) => {
+        stopTimers();
+        setStatus('ws', false, `Signaling: Closed (${ev.code})`);
+        setStatus('auth', false, 'Auth: Idle');
+        log(`WebSocket closed: code=${ev.code} reason='${ev.reason || ''}'`, ev.code === 1000 ? 'info' : 'warn');
+        if (!manualDisconnect) {
+            closeAllPeers();
+        }
+        document.getElementById('btnConnect').disabled = false;
+        document.getElementById('btnDisconnect').disabled = true;
+    };
+
+    ws.onerror = () => {
+        log('WebSocket error encountered.', 'error');
+    };
+}
+
+function disconnectRoom() {
+    manualDisconnect = true;
+    mySessionId = '';
+    stopTimers();
+    if (ws) {
+        try { ws.close(1000, 'User disconnect'); } catch {}
+        ws = null;
+    }
+    closeAllPeers();
+    setStatus('ws', false, 'Signaling: Disconnected');
+    setStatus('auth', false, 'Auth: Idle');
+    document.getElementById('btnConnect').disabled = false;
+    document.getElementById('btnDisconnect').disabled = true;
+}
+
+function getOrCreatePeer(remoteId, remoteName, initiateDataTrack = false) {
+    if (peers.has(remoteId)) return peers.get(remoteId);
+
+    const polite = myUserId < remoteId;
+    const forceRelay = document.getElementById('chkForceRelay').checked;
+    const pc = new RTCPeerConnection({
+        iceServers: roomIceServers,
+        iceTransportPolicy: forceRelay ? 'relay' : 'all',
+        sdpSemantics: 'unified-plan'
+    });
+
+    const peer = {
+        id: remoteId,
+        uniqueName: remoteName,
+        pc,
+        polite,
+        makingOffer: false,
+        ignoreOffer: false,
+        isSettingRemoteAnswerPending: false,
+        pendingIce: [],
+        remoteTracksMeta: new Map(),
+        heartbeatDc: null,
+        kmDc: null
+    };
+    peers.set(remoteId, peer);
+    updatePeerStatus();
+
+    log(`Created PeerConnection for remote '${remoteName}' (${remoteId}), polite=${polite}`);
+
+    // Pre-negotiated ROCC heartbeat channel (id: 0, negotiated: true)
+    try {
+        peer.heartbeatDc = pc.createDataChannel('heartbeat', { ordered: true, negotiated: true, id: 0 });
+        peer.heartbeatDc.onopen = () => log(`[Peer:${remoteId}] Pre-negotiated 'heartbeat' DataChannel open`, 'ok');
+        peer.heartbeatDc.onmessage = (ev) => log(`[Peer:${remoteId}] Heartbeat DC msg: ${ev.data}`);
+    } catch (e) {
+        log(`[Peer:${remoteId}] heartbeat DC init failed: ${e.message}`, 'warn');
+    }
+
+    // Receive-only video transceiver so browser can receive Native Agent console stream cleanly
+    pc.addTransceiver('video', { direction: localStream ? 'sendrecv' : 'recvonly' });
+    if (localStream) {
+        localStream.getVideoTracks().forEach(t => pc.addTrack(t, localStream));
+    }
+
+    if (initiateDataTrack) {
+        const kmDc = pc.createDataChannel('km_control', { ordered: true });
+        attachKmChannel(peer, kmDc);
+    }
+
+    pc.ondatachannel = (ev) => {
+        log(`[Peer:${remoteId}] Remote DataChannel received: '${ev.channel.label}'`);
+        attachKmChannel(peer, ev.channel);
+    };
+
+    pc.ontrack = (ev) => {
+        const mid = ev.transceiver?.mid;
+        const meta = mid ? peer.remoteTracksMeta.get(mid) : null;
+        if (!meta) {
+            log(`[Peer:${remoteId}] Received track kind=${ev.track.kind} mid=${mid} without tracks[] metadata!`, 'warn');
+        } else {
+            log(`[Peer:${remoteId}] Track matched: name='${meta.name}' kind=${meta.kind} mid=${mid}`, 'ok');
+            document.getElementById('trackMetaBadge').textContent = `${meta.name} (${remoteName})`;
+        }
+
+        const remoteVideo = document.getElementById('remoteVideo');
+        if (ev.streams && ev.streams[0]) {
+            remoteVideo.srcObject = ev.streams[0];
+        } else {
+            const ms = new MediaStream([ev.track]);
+            remoteVideo.srcObject = ms;
+        }
+        remoteVideo.play().catch(() => {});
+    };
+
+    pc.onicecandidate = (ev) => {
+        if (!ev.candidate || !ws || ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({
+            type: 'ICE',
+            version: PROTOCOL_VERSION,
+            payload: {
+                receiverId: remoteId,
+                sender: { id: myUserId, uniqueName: myUniqueName },
+                iceCandidate: {
+                    candidate: ev.candidate.candidate,
+                    sdpMid: ev.candidate.sdpMid,
+                    sdpMLineIndex: ev.candidate.sdpMLineIndex
+                }
+            }
+        }));
+    };
+
+    pc.onnegotiationneeded = async () => {
+        try {
+            peer.makingOffer = true;
+            await pc.setLocalDescription();
+            sendSdp(peer, pc.localDescription);
+        } catch (err) {
+            log(`[Peer:${remoteId}] onnegotiationneeded error: ${err.message}`, 'error');
+        } finally {
+            peer.makingOffer = false;
+        }
+    };
+
+    pc.onconnectionstatechange = () => {
+        log(`[Peer:${remoteId}] connectionState -> ${pc.connectionState}`, pc.connectionState === 'connected' ? 'ok' : 'info');
+        updatePeerStatus();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+        log(`[Peer:${remoteId}] iceConnectionState -> ${pc.iceConnectionState}`);
+        if (pc.iceConnectionState === 'failed') {
+            pc.restartIce();
+        }
+    };
+
+    return peer;
+}
+
+function attachKmChannel(peer, dc) {
+    peer.kmDc = dc;
+    dc.onopen = () => {
+        log(`[Peer:${peer.id}] DataTrack '${dc.label}' open!`, 'ok');
+        setKmButtonsEnabled(true);
+    };
+    dc.onmessage = (ev) => {
+        log(`[Peer:${peer.id}] DataTrack '${dc.label}' <- ${ev.data}`);
+    };
+    dc.onclose = () => {
+        log(`[Peer:${peer.id}] DataTrack '${dc.label}' closed`, 'warn');
+    };
+}
+
+function sendSdp(peer, description) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const tracks = [];
+    for (const tr of peer.pc.getTransceivers()) {
+        if (tr.sender?.track && tr.mid) {
+            tracks.push({
+                kind: tr.sender.track.kind,
+                trackId: tr.sender.track.id,
+                name: 'BrowserCamera',
+                attributes: {},
+                mid: tr.mid
+            });
+        }
+    }
+    const msg = {
+        type: 'SDP',
+        version: PROTOCOL_VERSION,
+        payload: {
+            type: description.type,
+            sdp: description.sdp,
+            receiverId: peer.id,
+            sender: { id: myUserId, uniqueName: myUniqueName },
+            tracks
+        }
+    };
+    log(`[Peer:${peer.id}] -> SDP ${description.type} (tracks=${tracks.length})`);
+    ws.send(JSON.stringify(msg));
+}
+
+async function handleIncomingSdp(payload) {
+    if (!payload?.sender?.id) return;
+    const remoteId = payload.sender.id;
+    const remoteName = payload.sender.uniqueName || remoteId;
+    const peer = getOrCreatePeer(remoteId, remoteName, false);
+    const pc = peer.pc;
+
+    if (Array.isArray(payload.tracks)) {
+        for (const t of payload.tracks) {
+            if (t.mid) peer.remoteTracksMeta.set(t.mid, t);
+        }
+        log(`[Peer:${remoteId}] <- SDP ${payload.type} (tracks=${payload.tracks.map(t => `${t.name}@mid=${t.mid}`).join(', ') || 'none'})`);
+    }
+
+    const description = { type: payload.type, sdp: payload.sdp };
+    const readyForOffer = !peer.makingOffer && (pc.signalingState === 'stable' || peer.isSettingRemoteAnswerPending);
+    const offerCollision = description.type === 'offer' && !readyForOffer;
+
+    peer.ignoreOffer = !peer.polite && offerCollision;
+    if (peer.ignoreOffer) {
+        log(`[Peer:${remoteId}] Impolite peer ignoring colliding offer`, 'warn');
+        return;
+    }
+
+    peer.isSettingRemoteAnswerPending = description.type === 'answer';
+    try {
+        await pc.setRemoteDescription(description);
+        peer.isSettingRemoteAnswerPending = false;
+
+        while (peer.pendingIce.length > 0) {
+            const c = peer.pendingIce.shift();
+            await pc.addIceCandidate(c).catch(e => log(`ICE add error: ${e.message}`, 'warn'));
+        }
+
+        if (description.type === 'offer') {
+            if (!peer.kmDc) {
+                const kmDc = pc.createDataChannel('km_control', { ordered: true });
+                attachKmChannel(peer, kmDc);
+            }
+            await pc.setLocalDescription();
+            sendSdp(peer, pc.localDescription);
+        }
+    } catch (err) {
+        peer.isSettingRemoteAnswerPending = false;
+        log(`[Peer:${remoteId}] SDP processing error: ${err.message}`, 'error');
+    }
+}
+
+async function handleIncomingIce(payload) {
+    if (!payload?.sender?.id || !payload.iceCandidate) return;
+    const remoteId = payload.sender.id;
+    const peer = getOrCreatePeer(remoteId, payload.sender.uniqueName || remoteId, false);
+    if (peer.ignoreOffer) return;
+
+    const cand = new RTCIceCandidate(payload.iceCandidate);
+    if (!peer.pc.remoteDescription) {
+        peer.pendingIce.push(cand);
+        return;
+    }
+    try {
+        await peer.pc.addIceCandidate(cand);
+    } catch (err) {
+        log(`[Peer:${remoteId}] addIceCandidate warning: ${err.message}`, 'warn');
+    }
+}
+
+function broadcastKmPayload(obj) {
+    const text = typeof obj === 'string' ? obj : JSON.stringify(obj);
+    let sent = 0;
+    for (const peer of peers.values()) {
+        if (peer.kmDc && peer.kmDc.readyState === 'open') {
+            peer.kmDc.send(text);
+            sent++;
+        }
+    }
+    if (sent > 0) log(`Sent KM DataTrack (${sent} peer): ${text}`, 'ok');
+    else log('No open km_control DataTrack available yet.', 'warn');
+}
+
+function sendKmSample(kind) {
+    if (kind === 'mouseMove') broadcastKmPayload({ type: 'KM_EVENT', event: 'mouseMove', x: 0.5, y: 0.5 });
+    else if (kind === 'mouseClick') broadcastKmPayload({ type: 'KM_EVENT', event: 'mouseDown', button: 1, x: 0.5, y: 0.5 });
+    else if (kind === 'keyPress') broadcastKmPayload({ type: 'KM_EVENT', event: 'keyDown', key: 'KeyA' });
+}
+
+function sendCustomDc() {
+    const val = document.getElementById('customDcInput').value.trim();
+    if (!val) return;
+    broadcastKmPayload(val);
+}
+
+let kmCaptureEnabled = false;
+function toggleKmCapture() {
+    kmCaptureEnabled = document.getElementById('chkCaptureKm').checked;
+    log(`Live KM capture on remote video ${kmCaptureEnabled ? 'ENABLED' : 'DISABLED'}.`);
+}
+
+const remoteVideoEl = document.getElementById('remoteVideo');
+let lastMoveSent = 0;
+remoteVideoEl.addEventListener('mousemove', (e) => {
+    if (!kmCaptureEnabled || Date.now() - lastMoveSent < 50) return;
+    lastMoveSent = Date.now();
+    const rect = remoteVideoEl.getBoundingClientRect();
+    const x = Number(((e.clientX - rect.left) / rect.width).toFixed(4));
+    const y = Number(((e.clientY - rect.top) / rect.height).toFixed(4));
+    broadcastKmPayload({ type: 'KM_EVENT', event: 'mouseMove', x, y });
+});
+remoteVideoEl.addEventListener('mousedown', (e) => {
+    if (!kmCaptureEnabled) return;
+    remoteVideoEl.focus();
+    const rect = remoteVideoEl.getBoundingClientRect();
+    const x = Number(((e.clientX - rect.left) / rect.width).toFixed(4));
+    const y = Number(((e.clientY - rect.top) / rect.height).toFixed(4));
+    broadcastKmPayload({ type: 'KM_EVENT', event: 'mouseDown', button: e.button, x, y });
+});
+remoteVideoEl.addEventListener('keydown', (e) => {
+    if (!kmCaptureEnabled) return;
+    e.preventDefault();
+    broadcastKmPayload({ type: 'KM_EVENT', event: 'keyDown', code: e.code, key: e.key });
+});
+
+async function pollWebRtcStats() {
+    const firstPeer = peers.values().next().value;
+    if (!firstPeer) return;
+    const report = await firstPeer.pc.getStats();
+    let inbound = null;
+    let codecMime = '-';
+    let activePair = null;
+
+    report.forEach((stat) => {
+        if (stat.type === 'inbound-rtp' && stat.kind === 'video') inbound = stat;
+        if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) activePair = stat;
+    });
+    if (inbound && inbound.codecId && report.has(inbound.codecId)) {
+        codecMime = report.get(inbound.codecId).mimeType || '-';
+    }
+
+    if (inbound) {
+        const w = inbound.frameWidth || 0;
+        const h = inbound.frameHeight || 0;
+        document.getElementById('stRes').textContent = (w && h) ? `${w}x${h}` : '-';
+        document.getElementById('stFps').textContent = inbound.framesPerSecond ? inbound.framesPerSecond.toFixed(1) : '-';
+        document.getElementById('stCodec').textContent = codecMime.replace('video/', '');
+        document.getElementById('stLost').textContent = String(inbound.packetsLost ?? 0);
+
+        if (prevStats.timestamp > 0 && inbound.timestamp > prevStats.timestamp) {
+            const dtSec = (inbound.timestamp - prevStats.timestamp) / 1000;
+            const dBytes = (inbound.bytesReceived || 0) - prevStats.bytesReceived;
+            const kbps = Math.max(0, Math.round((dBytes * 8) / dtSec / 1000));
+            document.getElementById('stBitrate').textContent = `${kbps} kbps`;
+        }
+        prevStats = { bytesReceived: inbound.bytesReceived || 0, timestamp: inbound.timestamp };
+    }
+    if (activePair && typeof activePair.currentRoundTripTime === 'number') {
+        document.getElementById('stRtt').textContent = `${Math.round(activePair.currentRoundTripTime * 1000)} ms`;
+    }
+}
+
+function togglePixelated() {
+    remoteVideoEl.classList.toggle('pixelated');
+}
+function toggleFullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else remoteVideoEl.requestFullscreen().catch(() => {});
+}
+
+loadFromQueryParams();
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+# Build outputs
+build/
+bin/
+obj/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dylib
+*.dll
+*.pdb
+*.ilk
+
+# WebRTC SDK Precompiled binaries (large binaries)
+third_party/webrtc/
+
+# IDE & OS files
+.DS_Store
+.vscode/
+.vs/
+*.sln
+*.vcxproj*
+CMakeUserPresets.json

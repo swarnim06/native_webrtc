@@ -1,0 +1,328 @@
+#include "rocc_protocol.h"
+#include "signaling_client.h"
+#include "video_renderer.h"
+#include "webrtc_client.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace {
+
+std::atomic<bool> g_shutdown_requested{false};
+
+void SignalHandler(int /* sig */) {
+    g_shutdown_requested = true;
+}
+
+struct CliOptions {
+    std::string host;
+    std::string port;
+    std::string path{"/philips/rocc/mediaService/signaling"};
+    bool host_explicit{false};
+    bool port_explicit{false};
+    bool path_explicit{false};
+
+    std::string room_id;
+    std::string token;
+    std::string user_name;
+    bool user_explicit{false};
+
+    bool headless{false};
+    bool use_tls{true};
+    bool tls_explicit{false};
+    bool insecure_tls{false};
+    bool caller{false};
+
+    webrtc_demo::WebRtcClientConfig rtc_config;
+};
+
+void PrintUsage(const char* argv0) {
+    std::cout
+        << "Usage: " << argv0 << " [options]\n"
+        << "ROCC & Signaling options:\n"
+        << "  --token <jwt>           ROCC room access JWT (auto-parses roomId, signalingUrl, user)\n"
+        << "  --room <uuid>           Override ROCC roomId\n"
+        << "  --user <name>           Override local participant uniqueName\n"
+        << "  --host <host>           Signaling server host\n"
+        << "  --port <port>           Signaling server port (default: 443 for wss, 8080 for ws)\n"
+        << "  --path <path>           WebSocket signaling path\n"
+        << "  --no-tls                Use ws:// instead of wss://\n"
+        << "  --insecure-tls          Skip TLS certificate verification (local dev only!)\n"
+        << "  --caller                Legacy non-ROCC mode: initiate offer immediately\n"
+        << "\nMedia & WebRTC options:\n"
+        << "  --codec <name>          Preferred video codec: H264 (default), VP9, VP8, AV1\n"
+        << "  --width <px>            Capture width (default: 1920)\n"
+        << "  --height <px>           Capture height (default: 1080)\n"
+        << "  --fps <n>               Capture frame rate (default: 30)\n"
+        << "  --max-bitrate <bps>     Max video bitrate bps (0 = ROCC auto ladder 10M/15M/20M)\n"
+        << "  --track-name <name>     ROCC track metadata name (default: 'Display 1')\n"
+        << "  --stats-interval <sec>  RTCStats print interval in seconds (0 = off, default: 5)\n"
+        << "  --synthetic             Use synthetic high-contrast test pattern generator\n"
+        << "  --device <index>        Capture device index for VCM/DirectShow (default: 0)\n"
+        << "  --stun <url>            Extra STUN server URL\n"
+        << "  --turn <url>            Extra TURN server URL\n"
+        << "  --turn-user <user>      Extra TURN username\n"
+        << "  --turn-pass <pass>      Extra TURN credential\n"
+        << "  --force-relay           Force ICE relay (TURN only)\n"
+        << "  --headless              Run without UI window\n"
+        << "  --help                  Show this help message\n";
+}
+
+bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto need_val = [&](const std::string& flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << flag << std::endl;
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            PrintUsage(argv[0]);
+            return false;
+        } else if (arg == "--host") {
+            if (const char* v = need_val(arg)) { opts.host = v; opts.host_explicit = true; } else return false;
+        } else if (arg == "--port") {
+            if (const char* v = need_val(arg)) { opts.port = v; opts.port_explicit = true; } else return false;
+        } else if (arg == "--path") {
+            if (const char* v = need_val(arg)) { opts.path = v; opts.path_explicit = true; } else return false;
+        } else if (arg == "--room") {
+            if (const char* v = need_val(arg)) { opts.room_id = v; } else return false;
+        } else if (arg == "--token") {
+            if (const char* v = need_val(arg)) { opts.token = v; } else return false;
+        } else if (arg == "--user") {
+            if (const char* v = need_val(arg)) { opts.user_name = v; opts.user_explicit = true; } else return false;
+        } else if (arg == "--headless") {
+            opts.headless = true;
+        } else if (arg == "--no-tls") {
+            opts.use_tls = false;
+            opts.tls_explicit = true;
+        } else if (arg == "--insecure-tls") {
+            opts.insecure_tls = true;
+        } else if (arg == "--caller") {
+            opts.caller = true;
+        } else if (arg == "--codec") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.codec = v; } else return false;
+        } else if (arg == "--width") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.width = std::stoi(v); } else return false;
+        } else if (arg == "--height") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.height = std::stoi(v); } else return false;
+        } else if (arg == "--fps") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.fps = std::stoi(v); } else return false;
+        } else if (arg == "--max-bitrate") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.max_bitrate_bps = std::stoi(v); } else return false;
+        } else if (arg == "--track-name") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.track_name = v; } else return false;
+        } else if (arg == "--stats-interval") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stream.stats_interval_sec = std::stoi(v); } else return false;
+        } else if (arg == "--synthetic") {
+            opts.rtc_config.use_synthetic_capture = true;
+        } else if (arg == "--device") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.capture_device_index = static_cast<size_t>(std::stoul(v)); } else return false;
+        } else if (arg == "--stun") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.stun_url = v; } else return false;
+        } else if (arg == "--turn") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.turn_url = v; } else return false;
+        } else if (arg == "--turn-user") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.turn_user = v; } else return false;
+        } else if (arg == "--turn-pass") {
+            if (const char* v = need_val(arg)) { opts.rtc_config.turn_pass = v; } else return false;
+        } else if (arg == "--force-relay") {
+            opts.rtc_config.force_relay = true;
+        } else {
+            std::cerr << "Unknown option: " << arg << std::endl;
+            PrintUsage(argv[0]);
+            return false;
+        }
+    }
+
+    // Extract ROCC metadata automatically from JWT when provided.
+    if (!opts.token.empty()) {
+        if (auto claims = rocc::ParseRoccJwtClaims(opts.token)) {
+            if (opts.room_id.empty() && !claims->room_id.empty()) {
+                opts.room_id = claims->room_id;
+            }
+            if (!opts.user_explicit && !claims->user_unique_name.empty()) {
+                opts.user_name = claims->user_unique_name;
+            }
+            if (!claims->user_id.empty()) {
+                opts.rtc_config.my_user_id = claims->user_id;
+            }
+            if (!claims->signaling_url.empty()) {
+                if (auto parsed_url = rocc::ParseSignalingUrl(claims->signaling_url)) {
+                    if (!opts.host_explicit) opts.host = parsed_url->host;
+                    if (!opts.port_explicit) opts.port = parsed_url->port;
+                    if (!opts.path_explicit) opts.path = parsed_url->path;
+                    if (!opts.tls_explicit) opts.use_tls = parsed_url->use_tls;
+                }
+            }
+        } else {
+            std::cerr << "[CLI] Warning: --token is not valid base64url JWT JSON payload." << std::endl;
+        }
+    }
+
+    if (opts.user_name.empty()) {
+        opts.user_name = "WindowsNativeClient";
+    }
+    opts.rtc_config.my_unique_name = opts.user_name;
+
+    if (opts.host.empty()) {
+        opts.host = "127.0.0.1";
+    }
+    if (opts.port.empty()) {
+        opts.port = opts.use_tls ? "443" : "8080";
+    }
+
+    if (opts.rtc_config.stream.max_bitrate_bps <= 0) {
+        opts.rtc_config.stream.max_bitrate_bps = rocc::ComputeTargetBitrateBps(
+            opts.rtc_config.stream.width, opts.rtc_config.stream.height, 0);
+    }
+
+    return true;
+}
+
+#if defined(_WIN32) && ENABLE_WIN32_UI
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE || msg == WM_DESTROY) {
+        g_shutdown_requested = true;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+#endif
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    std::signal(SIGINT, SignalHandler);
+    std::signal(SIGTERM, SignalHandler);
+
+    CliOptions opts;
+    if (!ParseArgs(argc, argv, opts)) {
+        return 1;
+    }
+
+    std::cout << "=== ROCC Native WebRTC Agent ===" << std::endl;
+    std::cout << "Signaling: " << (opts.use_tls ? "wss://" : "ws://")
+              << opts.host << ":" << opts.port << opts.path << std::endl;
+    std::cout << "Mode: " << (!opts.token.empty() ? "ROCC (roomId=" + opts.room_id + ")" : "Legacy Demo")
+              << " | User: " << opts.user_name << std::endl;
+
+    webrtc_demo::SignalingClient signaling;
+    signaling.SetUseTls(opts.use_tls);
+    signaling.SetInsecureTls(opts.insecure_tls);
+    if (!opts.token.empty()) {
+        signaling.SetRoccAuth(opts.room_id, opts.token, opts.user_name);
+    }
+
+    std::unique_ptr<webrtc_demo::VideoRenderer> renderer;
+#if defined(_WIN32) && ENABLE_WIN32_UI
+    if (!opts.headless) {
+        renderer = std::make_unique<webrtc_demo::VideoRenderer>();
+    }
+#endif
+
+    webrtc_demo::WebRtcClient rtc_client(opts.rtc_config);
+    if (!rtc_client.Initialize(&signaling, renderer.get())) {
+        std::cerr << "[Main] Failed to initialize WebRtcClient" << std::endl;
+        return 1;
+    }
+
+    if (!opts.token.empty()) {
+        signaling.SetOnRoccAuthenticated([&rtc_client](const rocc::AuthResponsePayload& auth) {
+            rtc_client.OnRoccAuthenticated(auth);
+        });
+        signaling.SetOnRoccSdp([&rtc_client](const rocc::SdpMessagePayload& sdp) {
+            rtc_client.OnRoccSdp(sdp);
+        });
+        signaling.SetOnRoccIce([&rtc_client](const rocc::IceMessagePayload& ice) {
+            rtc_client.OnRoccIce(ice);
+        });
+        signaling.SetOnParticipantDisconnected([&rtc_client](const std::string& pid) {
+            rtc_client.OnParticipantDisconnected(pid);
+        });
+    } else {
+        signaling.SetOnConnected([&rtc_client, caller = opts.caller]() {
+            if (caller) {
+                rtc_client.StartCall();
+            }
+        });
+        signaling.SetOnSdp([&rtc_client](const std::string& type, const std::string& sdp) {
+            rtc_client.OnRemoteSdp(type, sdp);
+        });
+        signaling.SetOnIceCandidate([&rtc_client](const std::string& mid, int mline, const std::string& cand) {
+            rtc_client.OnRemoteIceCandidate(mid, mline, cand);
+        });
+    }
+
+    signaling.Connect(opts.host, opts.port, opts.path);
+
+#if defined(_WIN32) && ENABLE_WIN32_UI
+    if (!opts.headless && renderer) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"RoccNativeWebRtcWnd";
+        RegisterClassW(&wc);
+
+        HWND hwnd = CreateWindowExW(
+            0, wc.lpszClassName, L"ROCC Native WebRTC Agent",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 960, 540,
+            nullptr, nullptr, wc.hInstance, nullptr);
+
+        std::vector<uint8_t> rgba_buf;
+        MSG msg{};
+        while (!g_shutdown_requested) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            int w = 0;
+            int h = 0;
+            if (hwnd && renderer->GetLatestFrame(rgba_buf, w, h) && w > 0 && h > 0) {
+                HDC hdc = GetDC(hwnd);
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                StretchDIBits(hdc, 0, 0, rc.right, rc.bottom, 0, 0, w, h,
+                              rgba_buf.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                ReleaseDC(hwnd, hdc);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    } else
+#endif
+    {
+        std::cout << "[Main] Running headless loop. Press Ctrl+C to exit." << std::endl;
+        while (!g_shutdown_requested) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+
+    std::cout << "[Main] Shutting down cleanly..." << std::endl;
+    signaling.Disconnect();
+    rtc_client.Shutdown();
+    return 0;
+}
