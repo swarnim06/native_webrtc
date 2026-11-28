@@ -45,9 +45,8 @@ function connectRawWs(host, port, reqPath) {
                 'Upgrade: websocket',
                 'Connection: Upgrade',
                 `Sec-WebSocket-Key: ${key}`,
-                'Sec-WebSocket-Version: 13',
-                '\r\n'
-            ].join('\r\n'));
+                'Sec-WebSocket-Version: 13'
+            ].join('\r\n') + '\r\n\r\n');
         });
 
         let buf = Buffer.alloc(0);
@@ -62,6 +61,10 @@ function connectRawWs(host, port, reqPath) {
                 if (idx === -1) return;
                 upgraded = true;
                 buf = buf.subarray(idx + 4);
+                if (buf.length >= 2 && buf[0] === 0x0d && buf[1] === 0x0a) {
+                    reject(new Error('Trailing CRLF corrupting WebSocket stream after 101 headers'));
+                    return;
+                }
                 resolve({
                     send: (obj) => sock.write(encodeWsTextFrame(JSON.stringify(obj))),
                     onMsg: (fn) => listeners.push(fn),
@@ -117,8 +120,13 @@ async function main() {
         const room = await roomRes.json();
         console.log(`[Verify] Created room=${room.roomId}`);
 
-        // Connect simulated browser participant first
-        ws = await connectRawWs('127.0.0.1', PORT, '/philips/rocc/mediaService/signaling');
+        let serverLogs = '';
+        server.stdout.on('data', (d) => { serverLogs += d.toString(); });
+        server.stderr.on('data', (d) => { serverLogs += d.toString(); });
+
+        // Connect simulated browser participant via /proxy with custom Origin header
+        const proxyPath = `/proxy?target=${encodeURIComponent(`ws://127.0.0.1:${PORT}/philips/rocc/mediaService/signaling`)}&origin=${encodeURIComponent('https://ipl.rnd-radcc-pci.hsp.philips.com')}`;
+        ws = await connectRawWs('127.0.0.1', PORT, proxyPath);
         let gotAuth = false;
         let gotNativeOffer = null;
         let gotNativeIce = 0;
@@ -136,13 +144,15 @@ async function main() {
         });
 
         for (let i = 0; i < 20 && !gotAuth; i++) await sleep(50);
-        if (!gotAuth) throw new Error('Browser peer failed AUTH');
+        if (!gotAuth) throw new Error(`Browser peer failed AUTH via /proxy.\nServer logs:\n${serverLogs}`);
 
-        // Start native C++ client using the minted nativeToken!
+        // Start native C++ client using the minted nativeToken + --origin + --header!
         const bin = path.join(ROOT, 'build', 'NativeWebRtcClient');
         nativeProc = spawn(bin, [
             '--token', room.nativeToken,
             '--room', room.roomId,
+            '--origin', 'https://ipl.rnd-radcc-pci.hsp.philips.com',
+            '--header', 'org_ctxt_header: {"Org-Id":"1c242772-0018-4d17-affb-04186bba9360"}',
             '--synthetic',
             '--width', '1280',
             '--height', '720',

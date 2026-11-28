@@ -291,6 +291,11 @@
                     <input type="text" id="signalingUrl" placeholder="wss://.../philips/rocc/mediaService/signaling">
                 </div>
 
+                <div>
+                    <label for="nginxOrigin">NGINX Origin Header (optional — uses local /proxy)</label>
+                    <input type="text" id="nginxOrigin" placeholder="e.g. https://ipl.rnd-radcc-pci.hsp.philips.com (blank = direct)">
+                </div>
+
                 <div class="row">
                     <label class="checkbox-line">
                         <input type="checkbox" id="chkForceRelay"> Force TURN Relay
@@ -494,6 +499,7 @@ function updateNativeCommand() {
     const tok = document.getElementById('nativeToken').value.trim() || '<NATIVE_JWT_TOKEN>';
     const rId = document.getElementById('roomId').value.trim() || '<ROOM_ID>';
     const sigUrl = document.getElementById('signalingUrl').value.trim();
+    const originVal = document.getElementById('nginxOrigin').value.trim();
     const forceRelay = document.getElementById('chkForceRelay').checked;
 
     const bin = platform === 'win' ? '.\\NativeWebRtcClient.exe' : './build/NativeWebRtcClient';
@@ -508,6 +514,9 @@ function updateNativeCommand() {
         `--codec ${codec}`,
         '--headless'
     ];
+    if (originVal) {
+        parts.push(`--origin "${originVal}"`);
+    }
     if (sigUrl.startsWith('ws://')) {
         try {
             const u = new URL(sigUrl);
@@ -518,7 +527,7 @@ function updateNativeCommand() {
     document.getElementById('nativeCmdBox').textContent = parts.join(' ');
 }
 
-['browserToken', 'nativeToken', 'roomId', 'signalingUrl', 'chkForceRelay'].forEach(id => {
+['browserToken', 'nativeToken', 'roomId', 'signalingUrl', 'nginxOrigin', 'chkForceRelay'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'browserToken') onBrowserTokenChanged();
         updateNativeCommand();
@@ -560,9 +569,11 @@ function copyShareUrl() {
     const bt = document.getElementById('browserToken').value.trim();
     const rId = document.getElementById('roomId').value.trim();
     const sig = document.getElementById('signalingUrl').value.trim();
+    const orig = document.getElementById('nginxOrigin').value.trim();
     if (bt) u.searchParams.set('token', bt);
     if (rId) u.searchParams.set('roomId', rId);
     if (sig) u.searchParams.set('signalingUrl', sig);
+    if (orig) u.searchParams.set('origin', orig);
     copyText(u.toString(), 'shareable browser URL');
 }
 
@@ -599,6 +610,7 @@ function loadFromQueryParams() {
     if (params.get('nativeToken')) document.getElementById('nativeToken').value = params.get('nativeToken');
     if (params.get('roomId')) document.getElementById('roomId').value = params.get('roomId');
     if (params.get('signalingUrl')) document.getElementById('signalingUrl').value = params.get('signalingUrl');
+    if (params.get('origin')) document.getElementById('nginxOrigin').value = params.get('origin');
     if (navigator.userAgent.includes('Mac')) {
         document.getElementById('cmdPlatform').value = 'mac';
     }
@@ -659,8 +671,20 @@ async function connectRoom() {
     document.getElementById('btnConnect').disabled = true;
     document.getElementById('btnDisconnect').disabled = false;
 
-    log(`Connecting to ${signalingUrl} (room=${roomId})...`);
-    ws = new WebSocket(signalingUrl);
+    const nginxOrigin = document.getElementById('nginxOrigin').value.trim();
+    let connectUrl = signalingUrl;
+    if (nginxOrigin) {
+        if (window.location.protocol.startsWith('http')) {
+            const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            connectUrl = `${wsProto}//${window.location.host}/proxy?target=${encodeURIComponent(signalingUrl)}&origin=${encodeURIComponent(nginxOrigin)}`;
+            log(`Using local Origin proxy -> ${signalingUrl} (Origin=${nginxOrigin})`);
+        } else {
+            log('NGINX Origin proxy requires serving this page via node tools/rocc_dev_server.mjs (http://localhost:8480).', 'warn');
+        }
+    }
+
+    log(`Connecting to ${connectUrl} (room=${roomId})...`);
+    ws = new WebSocket(connectUrl);
 
     ws.onopen = () => {
         setStatus('ws', true, 'Signaling: Connected');

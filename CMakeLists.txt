@@ -86,7 +86,9 @@ find_library(WEBRTC_LIBRARY
 # ==============================================================================
 find_package(Boost 1.70 REQUIRED COMPONENTS system)
 find_package(nlohmann_json CONFIG QUIET)
-find_package(OpenSSL REQUIRED)
+if(NOT APPLE)
+    find_package(OpenSSL REQUIRED)
+endif()
 
 # ==============================================================================
 # Target Definition
@@ -100,6 +102,12 @@ set(CORE_SOURCES
     src/video_renderer.cpp
     src/signaling_client.cpp
 )
+
+if(APPLE)
+    list(APPEND CORE_SOURCES src/signaling_macos.mm)
+    list(APPEND HEADERS include/signaling_macos.h)
+    set_source_files_properties(src/signaling_macos.mm PROPERTIES COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+endif()
 
 set(SOURCES
     src/main.cpp
@@ -138,12 +146,10 @@ target_include_directories(NativeWebRtcClient PRIVATE
 if(APPLE)
     target_include_directories(NativeWebRtcClient PRIVATE
         /opt/homebrew/include
-        /opt/homebrew/opt/openssl@3/include
         /usr/local/include
     )
     target_link_directories(NativeWebRtcClient PRIVATE
         /opt/homebrew/lib
-        /opt/homebrew/opt/openssl@3/lib
         /usr/local/lib
     )
 endif()
@@ -202,7 +208,7 @@ elseif(APPLE)
     )
 endif()
 
-if(OpenSSL_FOUND)
+if(NOT APPLE AND OpenSSL_FOUND)
     target_link_libraries(NativeWebRtcClient PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     target_include_directories(NativeWebRtcClient PRIVATE ${OPENSSL_INCLUDE_DIR})
     target_compile_definitions(NativeWebRtcClient PRIVATE HAVE_OPENSSL=1)

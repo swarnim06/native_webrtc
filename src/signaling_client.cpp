@@ -1,20 +1,28 @@
 #include "signaling_client.h"
 #include "rocc_protocol.h"
+#ifdef __APPLE__
+#include "signaling_macos.h"
+#endif
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>
-#include <boost/beast/ssl.hpp>
+#include <boost/beast/http/field.hpp>
 #include <boost/beast/websocket.hpp>
-#include <boost/beast/websocket/ssl.hpp>
 #include <nlohmann/json.hpp>
+
+#ifndef __APPLE__
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/ssl.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -31,7 +39,9 @@
 namespace beast = boost::beast;
 namespace websocket = beast::websocket;
 namespace net = boost::asio;
+#ifndef __APPLE__
 namespace ssl = boost::asio::ssl;
+#endif
 using tcp = boost::asio::ip::tcp;
 using json = nlohmann::json;
 
@@ -51,6 +61,7 @@ bool IsFatalRoccCloseCode(int code) {
     }
 }
 
+#ifndef __APPLE__
 void LoadSystemRootCertificates(ssl::context& ctx) {
     boost::system::error_code ec;
     ctx.set_default_verify_paths(ec);
@@ -81,6 +92,7 @@ void LoadSystemRootCertificates(ssl::context& ctx) {
     std::cout << "[Signaling] Loaded " << imported << " Windows ROOT CA certificates." << std::endl;
 #endif
 }
+#endif
 
 } // namespace
 
@@ -195,8 +207,146 @@ bool SignalingClient::RunSingleSession(const std::string& host,
     out_close_code = 0;
     out_close_reason.clear();
 
+#ifdef __APPLE__
+    if (use_tls_) {
+        net::io_context ioc;
+        auto work = net::make_work_guard(ioc);
+        auto strand = net::make_strand(ioc);
+        net::steady_timer hb_interval_timer(strand);
+        net::steady_timer hb_ack_timer(strand);
+        bool awaiting_hb_ack = false;
+        bool closing = false;
+        std::unique_ptr<MacWssClient> mac_ws;
+
+        const std::string full_url = "wss://" + host + ((port.empty() || port == "443") ? "" : ":" + port) + path;
+        if (insecure_tls_) {
+            std::cerr << "[Signaling] WARNING: TLS certificate verification DISABLED (--insecure-tls)" << std::endl;
+        }
+
+        std::function<void()> initiate_close;
+        std::function<void()> schedule_heartbeat;
+
+        initiate_close = [&]() {
+            if (closing) return;
+            closing = true;
+            hb_interval_timer.cancel();
+            hb_ack_timer.cancel();
+            if (mac_ws) {
+                mac_ws->Close(1000, "Client closing");
+            }
+            work.reset();
+        };
+
+        schedule_heartbeat = [&]() {
+            if (closing || stop_requested_) return;
+            hb_interval_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatIntervalMs));
+            hb_interval_timer.async_wait(net::bind_executor(strand, [&](beast::error_code ec) {
+                if (ec || closing || stop_requested_) return;
+                if (is_rocc_mode_ && authenticated_ && mac_ws) {
+                    mac_ws->SendText(rocc::BuildHeartbeatMessage());
+                    awaiting_hb_ack = true;
+                    hb_ack_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatAckTimeoutMs));
+                    hb_ack_timer.async_wait(net::bind_executor(strand, [&](beast::error_code ack_ec) {
+                        if (ack_ec || closing || stop_requested_) return;
+                        if (awaiting_hb_ack) {
+                            std::cerr << "[Signaling] Heartbeat ack timeout ("
+                                      << rocc::kHeartbeatAckTimeoutMs
+                                      << "ms) - closing socket for reconnect" << std::endl;
+                            initiate_close();
+                        }
+                    }));
+                }
+                schedule_heartbeat();
+            }));
+        };
+
+        mac_ws = std::make_unique<MacWssClient>(
+            full_url,
+            origin_,
+            custom_headers_,
+            insecure_tls_,
+            [&]() {
+                net::post(strand, [&]() {
+                    if (closing) return;
+                    std::cout << "[Signaling] Connected to " << full_url << std::endl;
+                    connected_ = true;
+                    if (is_rocc_mode_) {
+                        SendRoccAuth();
+                        schedule_heartbeat();
+                    }
+                    if (on_connected_) {
+                        on_connected_();
+                    }
+                });
+            },
+            [&](const std::string& msg) {
+                net::post(strand, [&, msg]() {
+                    if (!closing) {
+                        DispatchIncomingMessage(msg);
+                    }
+                });
+            },
+            [&](int code, const std::string& reason, const std::string& err) {
+                net::post(strand, [&, code, reason, err]() {
+                    if (!err.empty() && !closing && !stop_requested_) {
+                        std::cerr << "[Signaling] macOS WSS error: " << err << std::endl;
+                    } else if (code > 0) {
+                        out_close_code = code;
+                        out_close_reason = reason;
+                        std::cout << "[Signaling] Server closed WebSocket: "
+                                  << rocc::DescribeCloseCode(out_close_code)
+                                  << " reason='" << out_close_reason << "'" << std::endl;
+                    }
+                    closing = true;
+                    hb_interval_timer.cancel();
+                    hb_ack_timer.cancel();
+                    work.reset();
+                });
+            });
+
+        {
+            std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
+            impl_->active_ioc = &ioc;
+            impl_->send_fn = [strand, &mac_ws, &closing](std::string msg) {
+                net::post(strand, [msg = std::move(msg), &mac_ws, &closing]() mutable {
+                    if (closing || !mac_ws) return;
+                    if (rocc::ExceedsMaxWsFrame(msg)) {
+                        std::cerr << "[Signaling] ERROR: Outgoing frame (" << msg.size()
+                                  << " bytes) exceeds ROCC limit (" << rocc::kMaxWsTextFrameBytes
+                                  << " bytes)!" << std::endl;
+                    }
+                    mac_ws->SendText(msg);
+                });
+            };
+            impl_->close_fn = [strand, &initiate_close]() {
+                net::post(strand, [&initiate_close]() { initiate_close(); });
+            };
+            impl_->ack_heartbeat_fn = [strand, &awaiting_hb_ack, &hb_ack_timer]() {
+                net::post(strand, [&awaiting_hb_ack, &hb_ack_timer]() {
+                    awaiting_hb_ack = false;
+                    hb_ack_timer.cancel();
+                });
+            };
+        }
+
+        mac_ws->Start();
+        ioc.run();
+        mac_ws->Close(1000, "Session ended");
+
+        {
+            std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
+            impl_->active_ioc = nullptr;
+            impl_->send_fn = nullptr;
+            impl_->close_fn = nullptr;
+            impl_->ack_heartbeat_fn = nullptr;
+        }
+        return out_close_code == websocket::close_code::normal;
+    }
+#endif
+
     try {
         net::io_context ioc;
+#ifndef __APPLE__
         ssl::context ctx(ssl::context::tlsv12_client);
 
         if (use_tls_) {
@@ -209,21 +359,42 @@ bool SignalingClient::RunSingleSession(const std::string& host,
                 ctx.set_verify_callback(ssl::host_name_verification(host));
             }
         }
+#endif
 
         auto strand = net::make_strand(ioc);
         tcp::resolver resolver(strand);
 
         std::unique_ptr<websocket::stream<beast::tcp_stream>> plain_ws;
+#ifndef __APPLE__
         std::unique_ptr<websocket::stream<beast::ssl_stream<beast::tcp_stream>>> tls_ws;
 
         if (use_tls_) {
             tls_ws = std::make_unique<websocket::stream<beast::ssl_stream<beast::tcp_stream>>>(strand, ctx);
-        } else {
+        } else
+#endif
+        {
             plain_ws = std::make_unique<websocket::stream<beast::tcp_stream>>(strand);
         }
 
+        auto format_host_header = [&host](unsigned short ep_port, bool tls) -> std::string {
+            if ((tls && ep_port == 443) || (!tls && ep_port == 80)) {
+                return host;
+            }
+            return host + ":" + std::to_string(ep_port);
+        };
+
+        auto apply_headers = [origin = origin_, headers = custom_headers_](websocket::request_type& req) {
+            if (!origin.empty()) {
+                req.set(beast::http::field::origin, origin);
+            }
+            for (const auto& [name, val] : headers) {
+                req.set(name, val);
+            }
+        };
+
         // Synchronous connect setup on this dedicated IO thread, then async event loop.
         auto const results = resolver.resolve(host, port);
+#ifndef __APPLE__
         if (use_tls_) {
             beast::get_lowest_layer(*tls_ws).expires_after(std::chrono::seconds(15));
             auto ep = beast::get_lowest_layer(*tls_ws).connect(results);
@@ -235,13 +406,21 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             tls_ws->next_layer().handshake(ssl::stream_base::client);
             beast::get_lowest_layer(*tls_ws).expires_never();
             tls_ws->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
-            tls_ws->handshake(host + ":" + std::to_string(ep.port()), path);
-        } else {
+            if (!origin_.empty() || !custom_headers_.empty()) {
+                tls_ws->set_option(websocket::stream_base::decorator(apply_headers));
+            }
+            tls_ws->handshake(format_host_header(ep.port(), true), path);
+        } else
+#endif
+        {
             beast::get_lowest_layer(*plain_ws).expires_after(std::chrono::seconds(15));
             auto ep = beast::get_lowest_layer(*plain_ws).connect(results);
             beast::get_lowest_layer(*plain_ws).expires_never();
             plain_ws->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
-            plain_ws->handshake(host + ":" + std::to_string(ep.port()), path);
+            if (!origin_.empty() || !custom_headers_.empty()) {
+                plain_ws->set_option(websocket::stream_base::decorator(apply_headers));
+            }
+            plain_ws->handshake(format_host_header(ep.port(), false), path);
         }
 
         std::cout << "[Signaling] Connected to " << (use_tls_ ? "wss://" : "ws://")
@@ -268,9 +447,12 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             hb_interval_timer.cancel();
             hb_ack_timer.cancel();
             auto on_closed = [](beast::error_code) {};
+#ifndef __APPLE__
             if (use_tls_ && tls_ws) {
                 tls_ws->async_close(websocket::close_code::normal, on_closed);
-            } else if (plain_ws) {
+            } else
+#endif
+            if (plain_ws) {
                 plain_ws->async_close(websocket::close_code::normal, on_closed);
             }
         };
@@ -296,10 +478,13 @@ bool SignalingClient::RunSingleSession(const std::string& host,
                 do_write();
             };
 
+#ifndef __APPLE__
             if (use_tls_) {
                 tls_ws->text(true);
                 tls_ws->async_write(net::buffer(front), net::bind_executor(strand, on_write));
-            } else {
+            } else
+#endif
+            {
                 plain_ws->text(true);
                 plain_ws->async_write(net::buffer(front), net::bind_executor(strand, on_write));
             }
@@ -333,10 +518,13 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             auto on_read = [&](beast::error_code ec, std::size_t) {
                 if (ec) {
                     if (ec == websocket::error::closed) {
+#ifndef __APPLE__
                         if (use_tls_ && tls_ws) {
                             out_close_code = tls_ws->reason().code;
                             out_close_reason = std::string(tls_ws->reason().reason);
-                        } else if (plain_ws) {
+                        } else
+#endif
+                        if (plain_ws) {
                             out_close_code = plain_ws->reason().code;
                             out_close_reason = std::string(plain_ws->reason().reason);
                         }
@@ -358,9 +546,12 @@ bool SignalingClient::RunSingleSession(const std::string& host,
                 do_read();
             };
 
+#ifndef __APPLE__
             if (use_tls_) {
                 tls_ws->async_read(read_buffer, net::bind_executor(strand, on_read));
-            } else {
+            } else
+#endif
+            {
                 plain_ws->async_read(read_buffer, net::bind_executor(strand, on_read));
             }
         };

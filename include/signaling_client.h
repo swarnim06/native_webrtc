@@ -9,6 +9,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace boost::asio {
 class io_context;
@@ -53,6 +55,10 @@ public:
     void SetUseTls(bool use_tls) { use_tls_ = use_tls; }
     void SetInsecureTls(bool insecure) { insecure_tls_ = insecure; }
     void SetAutoReconnect(bool auto_reconnect) { auto_reconnect_ = auto_reconnect; }
+    void SetOrigin(std::string origin) { origin_ = std::move(origin); }
+    void AddCustomHeader(std::string name, std::string value) {
+        custom_headers_.emplace_back(std::move(name), std::move(value));
+    }
 
     bool Connect(const std::string& host,
                  const std::string& port,
@@ -100,6 +106,8 @@ private:
     bool use_tls_{true};
     bool insecure_tls_{false};
     bool auto_reconnect_{true};
+    std::string origin_;
+    std::vector<std::pair<std::string, std::string>> custom_headers_;
 
     // ROCC Protocol state (protected by state_mutex_).
     mutable std::mutex state_mutex_;

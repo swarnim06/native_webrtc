@@ -434,7 +434,8 @@ void PeerSession::ApplyRemoteDescriptionOnSignalingThread(rocc::SdpMessagePayloa
         }
     };
 
-    if (decision == IncomingSdpDecision::RollbackThenApplyOffer) {
+    if (decision == IncomingSdpDecision::RollbackThenApplyOffer &&
+        pc_->signaling_state() != webrtc::PeerConnectionInterface::kStable) {
         std::cout << "[Peer:" << remote_participant_.id
                   << "] Polite peer rolling back local offer before applying remote offer" << std::endl;
         auto rollback_desc = webrtc::CreateSessionDescription(webrtc::SdpType::kRollback, "");
@@ -494,6 +495,10 @@ void PeerSession::CreateAndSendOffer() {
         [weak_self](std::unique_ptr<webrtc::SessionDescriptionInterface> desc) {
             auto self = weak_self.lock();
             if (!self || self->closed_ || !self->pc_) return;
+            if (self->pc_->signaling_state() != webrtc::PeerConnectionInterface::kStable) {
+                self->negotiation_.EndCreateOffer();
+                return;
+            }
 
             std::string sdp_str;
             desc->ToString(&sdp_str);
@@ -616,37 +621,38 @@ void PeerSession::CollectStats() {
             PeerSessionStats summary;
             summary.participant_id = self->participant_id();
 
-            for (const auto* stat : report->GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
-                if (stat->kind.has_value() && *stat->kind == "video") {
-                    if (stat->bytes_sent) summary.bytes_sent = *stat->bytes_sent;
-                    if (stat->frames_encoded) summary.frames_encoded = *stat->frames_encoded;
-                    if (stat->frames_per_second) summary.frames_per_second = *stat->frames_per_second;
-                    if (stat->frame_width) summary.frame_width = *stat->frame_width;
-                    if (stat->frame_height) summary.frame_height = *stat->frame_height;
-                    if (stat->quality_limitation_reason) {
-                        summary.quality_limitation_reason = *stat->quality_limitation_reason;
+            for (const webrtc::RTCStats& stats : *report) {
+                if (stats.type() == webrtc::RTCOutboundRtpStreamStats::kType) {
+                    const auto& stat = stats.cast_to<webrtc::RTCOutboundRtpStreamStats>();
+                    if (stat.kind.has_value() && *stat.kind == "video") {
+                        if (stat.bytes_sent) summary.bytes_sent = *stat.bytes_sent;
+                        if (stat.frames_encoded) summary.frames_encoded = *stat.frames_encoded;
+                        if (stat.frames_per_second) summary.frames_per_second = *stat.frames_per_second;
+                        if (stat.frame_width) summary.frame_width = *stat.frame_width;
+                        if (stat.frame_height) summary.frame_height = *stat.frame_height;
+                        if (stat.quality_limitation_reason) {
+                            summary.quality_limitation_reason = *stat.quality_limitation_reason;
+                        }
+                        if (stat.encoder_implementation) {
+                            summary.encoder_implementation = *stat.encoder_implementation;
+                        }
                     }
-                    if (stat->encoder_implementation) {
-                        summary.encoder_implementation = *stat->encoder_implementation;
+                } else if (stats.type() == webrtc::RTCIceCandidatePairStats::kType) {
+                    const auto& pair = stats.cast_to<webrtc::RTCIceCandidatePairStats>();
+                    if (pair.nominated.value_or(false) ||
+                        (pair.state.has_value() && *pair.state == "succeeded")) {
+                        if (pair.current_round_trip_time) {
+                            summary.current_rtt_ms = (*pair.current_round_trip_time) * 1000.0;
+                        }
+                        if (pair.available_outgoing_bitrate) {
+                            summary.available_outgoing_bitrate_bps = *pair.available_outgoing_bitrate;
+                        }
                     }
-                }
-            }
-
-            for (const auto* pair : report->GetStatsOfType<webrtc::RTCIceCandidatePairStats>()) {
-                if (pair->nominated.value_or(false) ||
-                    (pair->state.has_value() && *pair->state == "succeeded")) {
-                    if (pair->current_round_trip_time) {
-                        summary.current_rtt_ms = (*pair->current_round_trip_time) * 1000.0;
+                } else if (stats.type() == webrtc::RTCRemoteInboundRtpStreamStats::kType) {
+                    const auto& remote_in = stats.cast_to<webrtc::RTCRemoteInboundRtpStreamStats>();
+                    if (remote_in.packets_lost.has_value() && *remote_in.packets_lost > 0) {
+                        summary.packets_lost += static_cast<std::uint64_t>(*remote_in.packets_lost);
                     }
-                    if (pair->available_outgoing_bitrate) {
-                        summary.available_outgoing_bitrate_bps = *pair->available_outgoing_bitrate;
-                    }
-                }
-            }
-
-            for (const auto* remote_in : report->GetStatsOfType<webrtc::RTCRemoteInboundRtpStreamStats>()) {
-                if (remote_in->packets_lost.has_value() && *remote_in->packets_lost > 0) {
-                    summary.packets_lost += static_cast<std::uint64_t>(*remote_in->packets_lost);
                 }
             }
 

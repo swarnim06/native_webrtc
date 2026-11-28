@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # One-Shot Windows Setup, Build & Test Script for NativeWebRtcClient
 # Usage:
 #   Set-ExecutionPolicy -Scope Process Bypass
@@ -121,3 +121,4 @@ Write-Host ""
 Write-Host " Example local test command:" -ForegroundColor Cyan
 Write-Host "   .\build\Release\NativeWebRtcClient.exe --token `"<TOKEN>`" --room `"<ROOM_ID>`" --host <SERVER_IP> --port 8480 --path `"/philips/rocc/mediaService/signaling`" --no-tls --synthetic --headless"
 Write-Host "==========================================================" -ForegroundColor Green
+

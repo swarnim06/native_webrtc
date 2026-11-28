@@ -16,8 +16,11 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -45,6 +48,8 @@ struct CliOptions {
     bool tls_explicit{false};
     bool insecure_tls{false};
     bool caller{false};
+    std::string origin;
+    std::vector<std::pair<std::string, std::string>> custom_headers;
 
     webrtc_demo::WebRtcClientConfig rtc_config;
 };
@@ -59,6 +64,8 @@ void PrintUsage(const char* argv0) {
         << "  --host <host>           Signaling server host\n"
         << "  --port <port>           Signaling server port (default: 443 for wss, 8080 for ws)\n"
         << "  --path <path>           WebSocket signaling path\n"
+        << "  --origin <url>          HTTP Origin header on WebSocket upgrade (for NGINX org routing)\n"
+        << "  --header <Key:Value>    Extra WebSocket handshake header (repeatable)\n"
         << "  --no-tls                Use ws:// instead of wss://\n"
         << "  --insecure-tls          Skip TLS certificate verification (local dev only!)\n"
         << "  --caller                Legacy non-ROCC mode: initiate offer immediately\n"
@@ -101,6 +108,22 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
             if (const char* v = need_val(arg)) { opts.port = v; opts.port_explicit = true; } else return false;
         } else if (arg == "--path") {
             if (const char* v = need_val(arg)) { opts.path = v; opts.path_explicit = true; } else return false;
+        } else if (arg == "--origin") {
+            if (const char* v = need_val(arg)) { opts.origin = v; } else return false;
+        } else if (arg == "--header") {
+            if (const char* v = need_val(arg)) {
+                const std::string hv = v;
+                auto colon = hv.find(':');
+                if (colon == std::string::npos || colon == 0) {
+                    std::cerr << "Invalid --header format (expected Key:Value): " << hv << std::endl;
+                    return false;
+                }
+                std::string key = hv.substr(0, colon);
+                std::string val = hv.substr(colon + 1);
+                auto first = val.find_first_not_of(" \t");
+                val = (first == std::string::npos) ? "" : val.substr(first);
+                opts.custom_headers.emplace_back(std::move(key), std::move(val));
+            } else return false;
         } else if (arg == "--room") {
             if (const char* v = need_val(arg)) { opts.room_id = v; } else return false;
         } else if (arg == "--token") {
@@ -227,6 +250,12 @@ int main(int argc, char* argv[]) {
     webrtc_demo::SignalingClient signaling;
     signaling.SetUseTls(opts.use_tls);
     signaling.SetInsecureTls(opts.insecure_tls);
+    if (!opts.origin.empty()) {
+        signaling.SetOrigin(opts.origin);
+    }
+    for (const auto& [k, v] : opts.custom_headers) {
+        signaling.AddCustomHeader(k, v);
+    }
     if (!opts.token.empty()) {
         signaling.SetRoccAuth(opts.room_id, opts.token, opts.user_name);
     }

@@ -340,8 +340,10 @@ void WebRtcClient::OnRoccAuthenticated(const rocc::AuthResponsePayload& auth) {
 
 void WebRtcClient::OnRoccSdp(const rocc::SdpMessagePayload& sdp) {
     if (!initialized_) return;
-    // Lazy session creation if a remote participant joined after our AUTH response.
-    auto session = GetOrCreateSession(sdp.sender, /*initiate_offer=*/true);
+    // Lazy session creation when a remote participant joins after our AUTH response.
+    // Do not race a brand-new local offer ahead of answering an incoming offer.
+    const bool should_initiate_offer = (sdp.type != "offer");
+    auto session = GetOrCreateSession(sdp.sender, should_initiate_offer);
     if (session) {
         session->HandleRemoteSdp(sdp);
     }
