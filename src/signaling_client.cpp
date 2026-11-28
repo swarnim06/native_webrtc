@@ -2,6 +2,8 @@
 #include "rocc_protocol.h"
 #ifdef __APPLE__
 #include "signaling_macos.h"
+#elif defined(_WIN32)
+#include "signaling_winhttp.h"
 #endif
 
 #include <boost/asio/connect.hpp>
@@ -15,7 +17,7 @@
 #include <boost/beast/websocket.hpp>
 #include <nlohmann/json.hpp>
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket/ssl.hpp>
@@ -39,7 +41,7 @@
 namespace beast = boost::beast;
 namespace websocket = beast::websocket;
 namespace net = boost::asio;
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
 namespace ssl = boost::asio::ssl;
 #endif
 using tcp = boost::asio::ip::tcp;
@@ -61,36 +63,13 @@ bool IsFatalRoccCloseCode(int code) {
     }
 }
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
 void LoadSystemRootCertificates(ssl::context& ctx) {
     boost::system::error_code ec;
     ctx.set_default_verify_paths(ec);
     if (ec) {
         std::cerr << "[Signaling] Warning: set_default_verify_paths failed: " << ec.message() << std::endl;
     }
-
-#ifdef _WIN32
-    HCERTSTORE hStore = CertOpenSystemStoreW(0, L"ROOT");
-    if (!hStore) {
-        std::cerr << "[Signaling] Warning: CertOpenSystemStoreW(ROOT) failed" << std::endl;
-        return;
-    }
-    X509_STORE* store = SSL_CTX_get_cert_store(ctx.native_handle());
-    PCCERT_CONTEXT pContext = nullptr;
-    int imported = 0;
-    while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != nullptr) {
-        const unsigned char* encoded = pContext->pbCertEncoded;
-        X509* x509 = d2i_X509(nullptr, &encoded, static_cast<long>(pContext->cbCertEncoded));
-        if (x509) {
-            if (X509_STORE_add_cert(store, x509) == 1) {
-                ++imported;
-            }
-            X509_free(x509);
-        }
-    }
-    CertCloseStore(hStore, 0);
-    std::cout << "[Signaling] Loaded " << imported << " Windows ROOT CA certificates." << std::endl;
-#endif
 }
 #endif
 
@@ -207,8 +186,16 @@ bool SignalingClient::RunSingleSession(const std::string& host,
     out_close_code = 0;
     out_close_reason.clear();
 
+#if defined(__APPLE__) || defined(_WIN32)
 #ifdef __APPLE__
     if (use_tls_) {
+        using NativeWsClient = MacWssClient;
+        constexpr const char* kNativeLabel = "macOS WSS";
+#else
+    {
+        using NativeWsClient = WinHttpWsClient;
+        constexpr const char* kNativeLabel = "WinHTTP WS";
+#endif
         net::io_context ioc;
         auto work = net::make_work_guard(ioc);
         auto strand = net::make_strand(ioc);
@@ -216,10 +203,12 @@ bool SignalingClient::RunSingleSession(const std::string& host,
         net::steady_timer hb_ack_timer(strand);
         bool awaiting_hb_ack = false;
         bool closing = false;
-        std::unique_ptr<MacWssClient> mac_ws;
+        std::unique_ptr<NativeWsClient> native_ws;
 
-        const std::string full_url = "wss://" + host + ((port.empty() || port == "443") ? "" : ":" + port) + path;
-        if (insecure_tls_) {
+        const bool default_port = port.empty() || (use_tls_ && port == "443") || (!use_tls_ && port == "80");
+        const std::string full_url = std::string(use_tls_ ? "wss://" : "ws://") + host +
+                                     (default_port ? "" : ":" + port) + path;
+        if (use_tls_ && insecure_tls_) {
             std::cerr << "[Signaling] WARNING: TLS certificate verification DISABLED (--insecure-tls)" << std::endl;
         }
 
@@ -231,8 +220,8 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             closing = true;
             hb_interval_timer.cancel();
             hb_ack_timer.cancel();
-            if (mac_ws) {
-                mac_ws->Close(1000, "Client closing");
+            if (native_ws) {
+                native_ws->Close(1000, "Client closing");
             }
             work.reset();
         };
@@ -242,8 +231,8 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             hb_interval_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatIntervalMs));
             hb_interval_timer.async_wait(net::bind_executor(strand, [&](beast::error_code ec) {
                 if (ec || closing || stop_requested_) return;
-                if (is_rocc_mode_ && authenticated_ && mac_ws) {
-                    mac_ws->SendText(rocc::BuildHeartbeatMessage());
+                if (is_rocc_mode_ && authenticated_ && native_ws) {
+                    native_ws->SendText(rocc::BuildHeartbeatMessage());
                     awaiting_hb_ack = true;
                     hb_ack_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatAckTimeoutMs));
                     hb_ack_timer.async_wait(net::bind_executor(strand, [&](beast::error_code ack_ec) {
@@ -260,62 +249,73 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             }));
         };
 
-        mac_ws = std::make_unique<MacWssClient>(
-            full_url,
-            origin_,
-            custom_headers_,
-            insecure_tls_,
-            [&]() {
-                net::post(strand, [&]() {
-                    if (closing) return;
-                    std::cout << "[Signaling] Connected to " << full_url << std::endl;
-                    connected_ = true;
-                    if (is_rocc_mode_) {
-                        SendRoccAuth();
-                        schedule_heartbeat();
-                    }
-                    if (on_connected_) {
-                        on_connected_();
-                    }
-                });
-            },
-            [&](const std::string& msg) {
-                net::post(strand, [&, msg]() {
-                    if (!closing) {
-                        DispatchIncomingMessage(msg);
-                    }
-                });
-            },
-            [&](int code, const std::string& reason, const std::string& err) {
-                net::post(strand, [&, code, reason, err]() {
-                    if (!err.empty() && !closing && !stop_requested_) {
-                        std::cerr << "[Signaling] macOS WSS error: " << err << std::endl;
-                    } else if (code > 0) {
-                        out_close_code = code;
-                        out_close_reason = reason;
-                        std::cout << "[Signaling] Server closed WebSocket: "
-                                  << rocc::DescribeCloseCode(out_close_code)
-                                  << " reason='" << out_close_reason << "'" << std::endl;
-                    }
-                    closing = true;
-                    hb_interval_timer.cancel();
-                    hb_ack_timer.cancel();
-                    work.reset();
-                });
+        auto on_open_cb = [&]() {
+            net::post(strand, [&]() {
+                if (closing) return;
+                std::cout << "[Signaling] Connected to " << full_url << std::endl;
+                connected_ = true;
+                if (is_rocc_mode_) {
+                    SendRoccAuth();
+                    schedule_heartbeat();
+                }
+                if (on_connected_) {
+                    on_connected_();
+                }
             });
+        };
+        auto on_msg_cb = [&](const std::string& msg) {
+            net::post(strand, [&, msg]() {
+                if (!closing) {
+                    DispatchIncomingMessage(msg);
+                }
+            });
+        };
+        auto on_close_cb = [&](int code, const std::string& reason, const std::string& err) {
+            net::post(strand, [&, code, reason, err]() {
+                if (!err.empty() && !closing && !stop_requested_) {
+                    std::cerr << "[Signaling] " << kNativeLabel << " error: " << err << std::endl;
+                } else if (code > 0) {
+                    out_close_code = code;
+                    out_close_reason = reason;
+                    std::cout << "[Signaling] Server closed WebSocket: "
+                              << rocc::DescribeCloseCode(out_close_code)
+                              << " reason='" << out_close_reason << "'" << std::endl;
+                }
+                closing = true;
+                hb_interval_timer.cancel();
+                hb_ack_timer.cancel();
+                work.reset();
+            });
+        };
+
+#ifdef __APPLE__
+        native_ws = std::make_unique<MacWssClient>(
+            full_url, origin_, custom_headers_, insecure_tls_,
+            std::move(on_open_cb), std::move(on_msg_cb), std::move(on_close_cb));
+#else
+        int port_num = use_tls_ ? 443 : 80;
+        if (!port.empty()) {
+            try {
+                port_num = std::stoi(port);
+            } catch (...) {}
+        }
+        native_ws = std::make_unique<WinHttpWsClient>(
+            host, port_num, path, use_tls_, origin_, custom_headers_, insecure_tls_,
+            std::move(on_open_cb), std::move(on_msg_cb), std::move(on_close_cb));
+#endif
 
         {
             std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
             impl_->active_ioc = &ioc;
-            impl_->send_fn = [strand, &mac_ws, &closing](std::string msg) {
-                net::post(strand, [msg = std::move(msg), &mac_ws, &closing]() mutable {
-                    if (closing || !mac_ws) return;
+            impl_->send_fn = [strand, &native_ws, &closing](std::string msg) {
+                net::post(strand, [msg = std::move(msg), &native_ws, &closing]() mutable {
+                    if (closing || !native_ws) return;
                     if (rocc::ExceedsMaxWsFrame(msg)) {
                         std::cerr << "[Signaling] ERROR: Outgoing frame (" << msg.size()
                                   << " bytes) exceeds ROCC limit (" << rocc::kMaxWsTextFrameBytes
                                   << " bytes)!" << std::endl;
                     }
-                    mac_ws->SendText(msg);
+                    native_ws->SendText(msg);
                 });
             };
             impl_->close_fn = [strand, &initiate_close]() {
@@ -329,9 +329,9 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             };
         }
 
-        mac_ws->Start();
+        native_ws->Start();
         ioc.run();
-        mac_ws->Close(1000, "Session ended");
+        native_ws->Close(1000, "Session ended");
 
         {
             std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
@@ -344,6 +344,7 @@ bool SignalingClient::RunSingleSession(const std::string& host,
     }
 #endif
 
+#ifndef _WIN32
     try {
         net::io_context ioc;
 #ifndef __APPLE__
@@ -612,6 +613,7 @@ bool SignalingClient::RunSingleSession(const std::string& host,
         impl_->ack_heartbeat_fn = nullptr;
         return false;
     }
+#endif  // !_WIN32
 }
 
 void SignalingClient::EnqueueRawText(std::string message) {

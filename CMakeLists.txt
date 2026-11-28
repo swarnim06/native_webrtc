@@ -86,7 +86,11 @@ find_library(WEBRTC_LIBRARY
 # ==============================================================================
 find_package(Boost 1.70 REQUIRED COMPONENTS system)
 find_package(nlohmann_json CONFIG QUIET)
-if(NOT APPLE)
+find_path(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR
+    NAMES "nlohmann/json.hpp"
+    PATHS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann/include"
+)
+if(UNIX AND NOT APPLE)
     find_package(OpenSSL REQUIRED)
 endif()
 
@@ -107,6 +111,9 @@ if(APPLE)
     list(APPEND CORE_SOURCES src/signaling_macos.mm)
     list(APPEND HEADERS include/signaling_macos.h)
     set_source_files_properties(src/signaling_macos.mm PROPERTIES COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+elseif(WIN32)
+    list(APPEND CORE_SOURCES src/signaling_winhttp.cpp)
+    list(APPEND HEADERS include/signaling_winhttp.h)
 endif()
 
 set(SOURCES
@@ -173,6 +180,7 @@ if(WIN32)
         user32.lib        # Win32 Windowing & messages
         gdi32.lib         # Win32 GDI (used by renderer/window)
         winmm.lib         # Windows Multimedia timer & audio
+        winhttp.lib       # Native Windows Schannel WebSocket client
     )
 
     target_link_libraries(NativeWebRtcClient PRIVATE
@@ -208,7 +216,7 @@ elseif(APPLE)
     )
 endif()
 
-if(NOT APPLE AND OpenSSL_FOUND)
+if(UNIX AND NOT APPLE AND OpenSSL_FOUND)
     target_link_libraries(NativeWebRtcClient PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     target_include_directories(NativeWebRtcClient PRIVATE ${OPENSSL_INCLUDE_DIR})
     target_compile_definitions(NativeWebRtcClient PRIVATE HAVE_OPENSSL=1)
@@ -216,6 +224,8 @@ endif()
 
 if(TARGET nlohmann_json::nlohmann_json)
     target_link_libraries(NativeWebRtcClient PRIVATE nlohmann_json::nlohmann_json)
+elseif(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR)
+    target_include_directories(NativeWebRtcClient PRIVATE ${NLOHMANN_JSON_FALLBACK_INCLUDE_DIR})
 endif()
 
 enable_testing()
@@ -253,6 +263,8 @@ elseif(WIN32)
 endif()
 if(TARGET nlohmann_json::nlohmann_json)
     target_link_libraries(RoccUnitTests PRIVATE nlohmann_json::nlohmann_json)
+elseif(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR)
+    target_include_directories(RoccUnitTests PRIVATE ${NLOHMANN_JSON_FALLBACK_INCLUDE_DIR})
 endif()
 add_test(NAME RoccUnitTests COMMAND RoccUnitTests)
 

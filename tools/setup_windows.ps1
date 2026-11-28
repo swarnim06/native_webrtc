@@ -71,9 +71,33 @@ if (-not $SkipVcpkgInstall) {
         Write-Host "--> Bootstrapping vcpkg..." -ForegroundColor Yellow
         & (Join-Path $VcpkgRoot "bootstrap-vcpkg.bat")
     }
-    Write-Host "--> Installing boost-beast, nlohmann-json, openssl (x64-windows-static)..." -ForegroundColor Yellow
-    & $vcpkgExe install boost-beast:x64-windows-static nlohmann-json:x64-windows-static openssl:x64-windows-static
+    Write-Host "--> Installing boost-beast (x64-windows-static); Windows uses built-in WinHTTP for WSS TLS..." -ForegroundColor Yellow
+    & $vcpkgExe install boost-beast:x64-windows-static
     if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed with exit code $LASTEXITCODE" }
+}
+
+# Ensure nlohmann/json.hpp is available without requiring vcpkg pkgconf/msys2 downloads
+$vcpkgJson = Join-Path $VcpkgRoot "installed\x64-windows-static\include\nlohmann\json.hpp"
+$fallbackJsonDir = Join-Path $projectRoot "third_party\nlohmann\include\nlohmann"
+$fallbackJson = Join-Path $fallbackJsonDir "json.hpp"
+if (-not (Test-Path $vcpkgJson) -and -not (Test-Path $fallbackJson)) {
+    New-Item -ItemType Directory -Force -Path $fallbackJsonDir | Out-Null
+    $buildTreeSrc = Join-Path $VcpkgRoot "buildtrees\nlohmann-json\src"
+    $cachedJson = $null
+    if (Test-Path $buildTreeSrc) {
+        $cachedJson = Get-ChildItem -Path $buildTreeSrc -Filter "json.hpp" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "single_include" } |
+            Select-Object -First 1
+    }
+    if ($cachedJson) {
+        Write-Host "--> Copying nlohmann/json.hpp from vcpkg buildtrees cache..." -ForegroundColor Yellow
+        Copy-Item -Path $cachedJson.FullName -Destination $fallbackJson -Force
+    } else {
+        Write-Host "--> Downloading header-only nlohmann/json.hpp (v3.12.0)..." -ForegroundColor Yellow
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $jsonUrl = "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+        Invoke-WebRequest -Uri $jsonUrl -OutFile $fallbackJson -UseBasicParsing
+    }
 }
 
 $toolchainFile = Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg.cmake"
