@@ -32,8 +32,33 @@ function Assert-Tool($name, $hint) {
     }
 }
 
+function Resolve-CMakeInPath {
+    if (Get-Command "cmake" -ErrorAction SilentlyContinue) {
+        return
+    }
+    $candidates = @("$env:ProgramFiles\CMake\bin")
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsPaths = & $vswhere -all -products * -property installationPath
+        foreach ($vp in $vsPaths) {
+            if ($vp) {
+                $candidates += (Join-Path $vp "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin")
+            }
+        }
+    }
+    foreach ($dir in $candidates) {
+        $cmakeExe = Join-Path $dir "cmake.exe"
+        if (Test-Path $cmakeExe) {
+            Write-Host "--> Found CMake at $dir (adding to session PATH)" -ForegroundColor Cyan
+            $env:PATH = "$dir;$env:PATH"
+            return
+        }
+    }
+}
+
 Assert-Tool "git" "Install via: winget install Git.Git"
-Assert-Tool "cmake" "Install CMake or Visual Studio C++ workload."
+Resolve-CMakeInPath
+Assert-Tool "cmake" "Run from Developer PowerShell for VS, or install via: winget install Kitware.CMake"
 
 # 1. Setup vcpkg + static x64 dependencies
 if (-not $SkipVcpkgInstall) {
