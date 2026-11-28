@@ -1,5 +1,5 @@
 # ==============================================================================
-# One-Shot Windows Setup, Build & Test Script for NativeWebRtcClient
+# One-Shot Windows Setup, Build, and Test Script for NativeWebRtcClient
 # Usage:
 #   Set-ExecutionPolicy -Scope Process Bypass
 #   .\tools\setup_windows.ps1
@@ -23,7 +23,7 @@ $projectRoot = Split-Path -Parent $scriptDir
 Set-Location $projectRoot
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host " ROCC Native WebRTC — Windows Build & Test Setup" -ForegroundColor Cyan
+Write-Host " ROCC Native WebRTC - Windows Build and Test Setup" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 function Assert-Tool($name, $hint) {
@@ -83,7 +83,7 @@ if ([string]::IsNullOrWhiteSpace($Generator)) {
 
 Write-Host "--> Using CMake Generator: $Generator" -ForegroundColor Cyan
 
-# 4. Configure, Build (Release) & Run Unit Tests
+# 4. Configure, Build (Release), and Run Unit Tests
 $enableUiFlag = if ($EnableUI) { "ON" } else { "OFF" }
 $cmakeArgs = @(
     "-B", "build",
@@ -115,10 +115,9 @@ if ($LASTEXITCODE -ne 0) { throw "Unit tests failed." }
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Green
-Write-Host " Build & Tests Passed!" -ForegroundColor Green
+Write-Host " Build and Tests Passed!" -ForegroundColor Green
 Write-Host " Binary: .\build\Release\NativeWebRtcClient.exe" -ForegroundColor Green
 Write-Host ""
-Write-Host " Example local test command:" -ForegroundColor Cyan
-Write-Host "   .\build\Release\NativeWebRtcClient.exe --token `"<TOKEN>`" --room `"<ROOM_ID>`" --host <SERVER_IP> --port 8480 --path `"/philips/rocc/mediaService/signaling`" --no-tls --synthetic --headless"
+Write-Host " Example ROCC run command:" -ForegroundColor Cyan
+Write-Host '   .\build\Release\NativeWebRtcClient.exe --token "<NATIVE_TOKEN>" --origin "https://ipl.rnd-radcc-pci.hsp.philips.com" --synthetic --headless'
 Write-Host "==========================================================" -ForegroundColor Green
-
