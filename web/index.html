@@ -261,6 +261,7 @@
             <span class="pill"><span class="dot" id="wsDot"></span><span id="wsText">Signaling: Disconnected</span></span>
             <span class="pill"><span class="dot" id="authDot"></span><span id="authText">Auth: Idle</span></span>
             <span class="pill"><span class="dot" id="pcDot"></span><span id="pcText">WebRTC: 0 peers</span></span>
+            <span class="pill"><span class="dot" id="nativeDot"></span><span id="nativeText">Native: Stopped</span></span>
         </div>
     </div>
 
@@ -269,9 +270,13 @@
         <div style="display: flex; flex-direction: column; gap: 16px;">
             <div class="card">
                 <h2>
-                    1. Room & Token Setup
-                    <button class="secondary" id="btnGenLocal" onclick="generateLocalRoom()">Create Local Room</button>
+                    1. Room &amp; Token Setup
+                    <span class="badge-info" id="envBadge">Checking .env...</span>
                 </h2>
+                <div class="row">
+                    <button id="btnGenRocc" onclick="generateRoccRoom()">Create ROCC Room (.env)</button>
+                    <button class="secondary" id="btnGenLocal" onclick="generateLocalRoom()">Create Local Room</button>
+                </div>
 
                 <div>
                     <label for="browserToken">Browser JWT Token (ROCC or Local)</label>
@@ -355,6 +360,13 @@
                         </select>
                     </div>
                     <div>
+                        <label for="cmdFps">FPS</label>
+                        <select id="cmdFps" onchange="updateNativeCommand()">
+                            <option value="30" selected>30 fps</option>
+                            <option value="60">60 fps</option>
+                        </select>
+                    </div>
+                    <div>
                         <label for="cmdCodec">Codec</label>
                         <select id="cmdCodec" onchange="updateNativeCommand()">
                             <option value="H264">H.264</option>
@@ -364,9 +376,20 @@
                     </div>
                 </div>
 
+                <div class="row">
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkHeadless" checked onchange="updateNativeCommand()"> Headless (--headless)
+                    </label>
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkInsecureTls" onchange="updateNativeCommand()"> Insecure TLS (--insecure-tls)
+                    </label>
+                </div>
+
                 <div class="code-box" id="nativeCmdBox"></div>
                 <div class="row">
-                    <button class="secondary" onclick="copyNativeCommand()">Copy Native App Command</button>
+                    <button id="btnLaunchNative" onclick="launchNativeApp()">Launch Native App</button>
+                    <button class="danger shrink" id="btnStopNative" onclick="stopNativeApp()" disabled>Stop</button>
+                    <button class="secondary shrink" onclick="copyNativeCommand()">Copy Cmd</button>
                 </div>
             </div>
         </div>
@@ -420,6 +443,14 @@
                     <button class="secondary" onclick="document.getElementById('logBox').innerHTML=''">Clear</button>
                 </h2>
                 <div class="log-box" id="logBox"></div>
+            </div>
+
+            <div class="card">
+                <h2>
+                    Native Agent Console Output
+                    <button class="secondary" onclick="document.getElementById('nativeLogBox').innerHTML=''">Clear</button>
+                </h2>
+                <div class="log-box" id="nativeLogBox"></div>
             </div>
         </div>
     </div>
@@ -491,18 +522,100 @@ function onBrowserTokenChanged() {
     updateNativeCommand();
 }
 
+let defaultRoccOrigin = '';
+let nativeEventSource = null;
+
+function appendNativeConsoleLine(entry) {
+    const box = document.getElementById('nativeLogBox');
+    const div = document.createElement('div');
+    const color = entry.stream === 'stderr' ? '#f87171' : entry.stream === 'system' ? '#38bdf8' : '#cbd5e1';
+    div.style.color = color;
+    const t = entry.ts ? new Date(entry.ts).toLocaleTimeString() : new Date().toLocaleTimeString();
+    div.textContent = `[${t}] ${entry.line}`;
+    box.appendChild(div);
+    while (box.childElementCount > 400) {
+        box.removeChild(box.firstElementChild);
+    }
+    box.scrollTop = box.scrollHeight;
+}
+
+function applyNativeStatus(st) {
+    if (!st) return;
+    if (st.running) {
+        setStatus('native', true, `Native: Running (PID ${st.pid})`);
+        document.getElementById('btnLaunchNative').textContent = 'Restart Native App';
+        document.getElementById('btnStopNative').disabled = false;
+    } else {
+        const suffix = st.exitCode !== null && st.exitCode !== undefined ? ` (exit ${st.exitCode})` : '';
+        setStatus('native', false, `Native: Stopped${suffix}`);
+        document.getElementById('btnLaunchNative').textContent = 'Launch Native App';
+        document.getElementById('btnStopNative').disabled = true;
+    }
+    if (!st.binaryExists) {
+        document.getElementById('btnLaunchNative').title = `Binary not built yet at ${st.binaryPath}`;
+    } else {
+        document.getElementById('btnLaunchNative').title = `Run ${st.binaryPath}`;
+    }
+}
+
+function subscribeNativeLogs() {
+    if (!window.location.protocol.startsWith('http')) return;
+    if (nativeEventSource) {
+        try { nativeEventSource.close(); } catch {}
+    }
+    nativeEventSource = new EventSource('/api/native/logs');
+    nativeEventSource.addEventListener('status', (ev) => {
+        try { applyNativeStatus(JSON.parse(ev.data)); } catch {}
+    });
+    nativeEventSource.addEventListener('log', (ev) => {
+        try { appendNativeConsoleLine(JSON.parse(ev.data)); } catch {}
+    });
+}
+
+async function loadServerConfig() {
+    if (!window.location.protocol.startsWith('http')) {
+        document.getElementById('envBadge').textContent = 'Open via localhost:8480 for .env/Launch';
+        return;
+    }
+    try {
+        const res = await fetch('/api/config');
+        if (!res.ok) return;
+        const cfg = await res.json();
+        defaultRoccOrigin = cfg.defaultOrigin || '';
+        document.getElementById('cmdPlatform').value = cfg.platform === 'win' ? 'win' : 'mac';
+        const originEl = document.getElementById('nginxOrigin');
+        if (!originEl.value.trim() && defaultRoccOrigin) {
+            originEl.value = defaultRoccOrigin;
+        }
+        const badge = document.getElementById('envBadge');
+        if (cfg.roccConfigured) {
+            badge.textContent = 'ROCC .env Ready';
+            badge.style.color = '#4ade80';
+        } else {
+            badge.textContent = 'ROCC .env Missing (Local OK)';
+            badge.style.color = '#fbbf24';
+        }
+        updateNativeCommand();
+    } catch {
+        document.getElementById('envBadge').textContent = 'Server offline';
+    }
+}
+
 function updateNativeCommand() {
     const platform = document.getElementById('cmdPlatform').value;
     const source = document.getElementById('cmdSource').value;
     const [w, h] = document.getElementById('cmdRes').value.split('x');
+    const fps = document.getElementById('cmdFps').value;
     const codec = document.getElementById('cmdCodec').value;
+    const headless = document.getElementById('chkHeadless').checked;
+    const insecureTls = document.getElementById('chkInsecureTls').checked;
     const tok = document.getElementById('nativeToken').value.trim() || '<NATIVE_JWT_TOKEN>';
     const rId = document.getElementById('roomId').value.trim() || '<ROOM_ID>';
     const sigUrl = document.getElementById('signalingUrl').value.trim();
     const originVal = document.getElementById('nginxOrigin').value.trim();
     const forceRelay = document.getElementById('chkForceRelay').checked;
 
-    const bin = platform === 'win' ? '.\\NativeWebRtcClient.exe' : './build/NativeWebRtcClient';
+    const bin = platform === 'win' ? '.\\build\\Release\\NativeWebRtcClient.exe' : './build/NativeWebRtcClient';
     const srcFlag = source === 'synthetic' ? '--synthetic' : '--device 0';
     const parts = [
         bin,
@@ -511,9 +624,10 @@ function updateNativeCommand() {
         srcFlag,
         `--width ${w}`,
         `--height ${h}`,
-        `--codec ${codec}`,
-        '--headless'
+        `--fps ${fps}`,
+        `--codec ${codec}`
     ];
+    if (headless) parts.push('--headless');
     if (originVal) {
         parts.push(`--origin "${originVal}"`);
     }
@@ -524,6 +638,7 @@ function updateNativeCommand() {
         } catch {}
     }
     if (forceRelay) parts.push('--force-relay');
+    if (insecureTls) parts.push('--insecure-tls');
     document.getElementById('nativeCmdBox').textContent = parts.join(' ');
 }
 
@@ -534,6 +649,35 @@ function updateNativeCommand() {
     });
 });
 
+async function generateRoccRoom() {
+    const btn = document.getElementById('btnGenRocc');
+    btn.disabled = true;
+    btn.textContent = 'Creating ROCC Room...';
+    try {
+        const originVal = document.getElementById('nginxOrigin').value.trim() || defaultRoccOrigin;
+        const res = await fetch('/api/rocc/rooms', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ origin: originVal })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        document.getElementById('browserToken').value = data.browserToken;
+        document.getElementById('nativeToken').value = data.nativeToken;
+        document.getElementById('roomId').value = data.roomId;
+        document.getElementById('signalingUrl').value = data.signalingUrl;
+        if (data.origin) document.getElementById('nginxOrigin').value = data.origin;
+        onBrowserTokenChanged();
+        updateNativeCommand();
+        log(`Provisioned ROCC room ${data.roomId} (org=${data.orgId || '?'}). Tokens populated.`, 'ok');
+    } catch (err) {
+        log(`ROCC token generation failed: ${err.message}`, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Create ROCC Room (.env)';
+    }
+}
+
 async function generateLocalRoom() {
     try {
         const res = await fetch('/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -543,11 +687,63 @@ async function generateLocalRoom() {
         document.getElementById('nativeToken').value = data.nativeToken;
         document.getElementById('roomId').value = data.roomId;
         document.getElementById('signalingUrl').value = data.signalingUrl;
+        document.getElementById('nginxOrigin').value = '';
         onBrowserTokenChanged();
         updateNativeCommand();
         log(`Created local room ${data.roomId}. Browser & Native tokens populated.`, 'ok');
     } catch (err) {
         log(`Local room generator unavailable (${err.message}). Run 'node tools/rocc_dev_server.mjs' and open http://localhost:8480, or paste ROCC tokens manually.`, 'warn');
+    }
+}
+
+async function launchNativeApp() {
+    const token = document.getElementById('nativeToken').value.trim();
+    const roomId = document.getElementById('roomId').value.trim();
+    if (!token || !roomId) {
+        log('Create a ROCC/Local room (or paste Native JWT Token + Room ID) before launching.', 'warn');
+        return;
+    }
+    const [width, height] = document.getElementById('cmdRes').value.split('x').map(Number);
+    const payload = {
+        token,
+        roomId,
+        signalingUrl: document.getElementById('signalingUrl').value.trim(),
+        origin: document.getElementById('nginxOrigin').value.trim(),
+        source: document.getElementById('cmdSource').value === 'synthetic' ? 'synthetic' : 'device',
+        deviceIndex: 0,
+        width,
+        height,
+        fps: Number(document.getElementById('cmdFps').value) || 30,
+        codec: document.getElementById('cmdCodec').value,
+        headless: document.getElementById('chkHeadless').checked,
+        forceRelay: document.getElementById('chkForceRelay').checked,
+        insecureTls: document.getElementById('chkInsecureTls').checked,
+        restart: true
+    };
+    try {
+        document.getElementById('nativeLogBox').innerHTML = '';
+        const res = await fetch('/api/native/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        applyNativeStatus(data);
+        log(`Launched native client PID ${data.pid}.`, 'ok');
+    } catch (err) {
+        log(`Failed to launch native client: ${err.message}`, 'error');
+    }
+}
+
+async function stopNativeApp() {
+    try {
+        const res = await fetch('/api/native/stop', { method: 'POST' });
+        const data = await res.json();
+        applyNativeStatus(data);
+        log('Stopped native client.', 'info');
+    } catch (err) {
+        log(`Failed to stop native client: ${err.message}`, 'error');
     }
 }
 
@@ -1112,6 +1308,8 @@ function toggleFullscreen() {
 }
 
 loadFromQueryParams();
+loadServerConfig();
+subscribeNativeLogs();
 </script>
 </body>
 </html>

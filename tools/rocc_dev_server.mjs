@@ -1,19 +1,26 @@
 #!/usr/bin/env node
-import http from 'node:http';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
-import { fileURLToPath } from 'node:url';
+import {
+    ROOT_DIR,
+    decodeJwtPayload,
+    getRoccEnvConfig,
+    loadRoccDotEnv,
+    provisionRoccRoom,
+    signHs256Jwt
+} from './rocc_env.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
+const LOADED_ENV_FILES = loadRoccDotEnv();
 const WEB_INDEX_PATH = path.join(ROOT_DIR, 'web', 'index.html');
 
 function parseCliArgs() {
     const args = process.argv.slice(2);
+    const envCfg = getRoccEnvConfig();
     const opts = {
         port: Number(process.env.PORT || 8480),
         host: process.env.HOST || '0.0.0.0',
@@ -21,7 +28,8 @@ function parseCliArgs() {
         turnUrl: process.env.TURN_URL || '',
         turnUser: process.env.TURN_USER || '',
         turnPass: process.env.TURN_PASS || '',
-        insecureUpstreamTls: process.env.ALLOW_INSECURE_TLS === '1'
+        roccOrigin: envCfg.roccOrigin,
+        insecureUpstreamTls: envCfg.allowInsecureTls
     };
     for (let i = 0; i < args.length; i++) {
         const a = args[i];
@@ -31,6 +39,7 @@ function parseCliArgs() {
         else if (a === '--turn' && args[i + 1]) opts.turnUrl = args[++i];
         else if (a === '--turn-user' && args[i + 1]) opts.turnUser = args[++i];
         else if (a === '--turn-pass' && args[i + 1]) opts.turnPass = args[++i];
+        else if ((a === '--origin' || a === '--rocc-origin') && args[i + 1]) opts.roccOrigin = args[++i];
         else if (a === '--insecure-upstream-tls') opts.insecureUpstreamTls = true;
     }
     return opts;
@@ -39,37 +48,228 @@ function parseCliArgs() {
 const OPTS = parseCliArgs();
 const LOCAL_JWT_SECRET = crypto.randomBytes(32);
 
-function toBase64Url(input) {
-    return Buffer.from(input)
-        .toString('base64')
-        .replace(/=/g, '')
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_');
+function findNativeBinary() {
+    const candidates = process.platform === 'win32'
+        ? [
+              path.join(ROOT_DIR, 'build', 'Release', 'NativeWebRtcClient.exe'),
+              path.join(ROOT_DIR, 'build', 'Debug', 'NativeWebRtcClient.exe'),
+              path.join(ROOT_DIR, 'build', 'NativeWebRtcClient.exe')
+          ]
+        : [
+              path.join(ROOT_DIR, 'build', 'NativeWebRtcClient')
+          ];
+    for (const p of candidates) {
+        if (fs.existsSync(p)) return p;
+    }
+    return candidates[0];
 }
 
-function decodeJwtPayload(token) {
-    const parts = String(token || '').split('.');
-    if (parts.length !== 3) return null;
-    try {
-        const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-        const jsonStr = Buffer.from(padded, 'base64').toString('utf8');
-        return JSON.parse(jsonStr);
-    } catch {
-        return null;
+const MAX_NATIVE_LOGS = 400;
+const nativeState = {
+    child: null,
+    running: false,
+    pid: null,
+    exitCode: null,
+    signal: null,
+    startedAt: null,
+    command: '',
+    logs: [],
+    sseClients: new Set(),
+    partialStdout: '',
+    partialStderr: ''
+};
+
+function getNativeStatusSummary() {
+    const binPath = findNativeBinary();
+    return {
+        running: nativeState.running,
+        pid: nativeState.pid,
+        exitCode: nativeState.exitCode,
+        signal: nativeState.signal,
+        startedAt: nativeState.startedAt,
+        command: nativeState.command,
+        binaryPath: path.relative(ROOT_DIR, binPath),
+        binaryExists: fs.existsSync(binPath)
+    };
+}
+
+function broadcastSse(eventName, payload) {
+    const msg = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const clientRes of nativeState.sseClients) {
+        if (!clientRes.writableEnded) {
+            clientRes.write(msg);
+        }
     }
 }
 
-function signTestJwt(payloadObj) {
-    const header = toBase64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-    const payload = toBase64Url(JSON.stringify(payloadObj));
-    const sig = crypto
-        .createHmac('sha256', LOCAL_JWT_SECRET)
-        .update(`${header}.${payload}`)
-        .digest('base64')
-        .replace(/=/g, '')
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_');
-    return `${header}.${payload}.${sig}`;
+function appendNativeLog(stream, text) {
+    const entry = {
+        ts: new Date().toISOString(),
+        stream,
+        line: text
+    };
+    nativeState.logs.push(entry);
+    if (nativeState.logs.length > MAX_NATIVE_LOGS) {
+        nativeState.logs.splice(0, nativeState.logs.length - MAX_NATIVE_LOGS);
+    }
+    broadcastSse('log', entry);
+}
+
+function feedNativeOutput(stream, chunk) {
+    const key = stream === 'stderr' ? 'partialStderr' : 'partialStdout';
+    const combined = nativeState[key] + chunk.toString('utf8');
+    const lines = combined.split(/\r?\n/);
+    nativeState[key] = lines.pop() || '';
+    for (const line of lines) {
+        if (line.length > 0) {
+            appendNativeLog(stream, line);
+        }
+    }
+}
+
+function flushNativePartialOutput() {
+    if (nativeState.partialStdout) {
+        appendNativeLog('stdout', nativeState.partialStdout);
+        nativeState.partialStdout = '';
+    }
+    if (nativeState.partialStderr) {
+        appendNativeLog('stderr', nativeState.partialStderr);
+        nativeState.partialStderr = '';
+    }
+}
+
+function stopNativeAgent() {
+    return new Promise((resolve) => {
+        const child = nativeState.child;
+        if (!child || !nativeState.running) {
+            resolve(getNativeStatusSummary());
+            return;
+        }
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve(getNativeStatusSummary());
+        };
+        const timer = setTimeout(() => {
+            try {
+                if (nativeState.running) child.kill('SIGKILL');
+            } catch {}
+            finish();
+        }, 2500);
+        child.once('exit', () => {
+            clearTimeout(timer);
+            finish();
+        });
+        appendNativeLog('system', `Stopping NativeWebRtcClient (PID ${nativeState.pid})...`);
+        try {
+            child.kill('SIGTERM');
+        } catch {
+            clearTimeout(timer);
+            finish();
+        }
+    });
+}
+
+function buildNativeArgs(params = {}) {
+    const args = [];
+    if (params.token) args.push('--token', String(params.token));
+    if (params.roomId) args.push('--room', String(params.roomId));
+
+    const sigUrl = String(params.signalingUrl || '').trim();
+    if (sigUrl.startsWith('ws://')) {
+        try {
+            const u = new URL(sigUrl);
+            args.push('--no-tls', '--host', u.hostname, '--port', u.port || '80', '--path', u.pathname || '/');
+        } catch {}
+    } else if (sigUrl.startsWith('wss://')) {
+        try {
+            const u = new URL(sigUrl);
+            args.push('--host', u.hostname, '--port', u.port || '443', '--path', u.pathname || '/');
+        } catch {}
+    }
+
+    if (params.origin) args.push('--origin', String(params.origin));
+
+    const source = params.source === 'device' ? 'device' : 'synthetic';
+    if (source === 'synthetic') {
+        args.push('--synthetic');
+    } else {
+        const idx = Number.isInteger(Number(params.deviceIndex)) ? Number(params.deviceIndex) : 0;
+        args.push('--device', String(idx));
+    }
+
+    const width = Number(params.width) || 1920;
+    const height = Number(params.height) || 1080;
+    const fps = Number(params.fps) || 30;
+    const codec = ['H264', 'VP9', 'VP8', 'AV1'].includes(params.codec) ? params.codec : 'H264';
+    args.push('--width', String(width), '--height', String(height), '--fps', String(fps), '--codec', codec);
+
+    if (params.headless !== false) args.push('--headless');
+    if (params.forceRelay === true) args.push('--force-relay');
+    if (params.insecureTls === true) args.push('--insecure-tls');
+    return args;
+}
+
+async function startNativeAgent(params = {}) {
+    const binPath = findNativeBinary();
+    if (!fs.existsSync(binPath)) {
+        const err = new Error(`Native binary not found at ${path.relative(ROOT_DIR, binPath)}. Build the project first.`);
+        err.statusCode = 404;
+        throw err;
+    }
+
+    if (nativeState.running) {
+        if (params.restart) {
+            await stopNativeAgent();
+        } else {
+            const err = new Error(`NativeWebRtcClient is already running (PID ${nativeState.pid}). Stop it first or pass restart=true.`);
+            err.statusCode = 409;
+            throw err;
+        }
+    }
+
+    const args = buildNativeArgs(params);
+    const displayArgs = args.map((a, idx) =>
+        idx > 0 && args[idx - 1] === '--token' ? `${a.slice(0, 12)}...${a.slice(-8)}` : a
+    );
+    nativeState.logs = [];
+    nativeState.partialStdout = '';
+    nativeState.partialStderr = '';
+    nativeState.exitCode = null;
+    nativeState.signal = null;
+    nativeState.startedAt = new Date().toISOString();
+    nativeState.command = `${path.relative(ROOT_DIR, binPath)} ${displayArgs.join(' ')}`;
+
+    const child = spawn(binPath, args, {
+        cwd: ROOT_DIR,
+        stdio: ['ignore', 'pipe', 'pipe']
+    });
+    nativeState.child = child;
+    nativeState.running = true;
+    nativeState.pid = child.pid || null;
+
+    appendNativeLog('system', `Launched PID ${nativeState.pid}: ${nativeState.command}`);
+    broadcastSse('status', getNativeStatusSummary());
+
+    child.stdout.on('data', (chunk) => feedNativeOutput('stdout', chunk));
+    child.stderr.on('data', (chunk) => feedNativeOutput('stderr', chunk));
+    child.on('error', (err) => {
+        appendNativeLog('stderr', `Process error: ${err.message}`);
+    });
+    child.on('exit', (code, signal) => {
+        flushNativePartialOutput();
+        nativeState.running = false;
+        nativeState.exitCode = code;
+        nativeState.signal = signal;
+        if (nativeState.child === child) {
+            nativeState.child = null;
+        }
+        appendNativeLog('system', `Process exited (code=${code}, signal=${signal || 'none'})`);
+        broadcastSse('status', getNativeStatusSummary());
+    });
+
+    return getNativeStatusSummary();
 }
 
 function buildIceServers() {
@@ -242,7 +442,31 @@ function getOrCreateRoom(roomId) {
     return rooms.get(roomId);
 }
 
-const server = http.createServer((req, res) => {
+function sendJson(res, status, data) {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(data));
+}
+
+function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+            if (!body) {
+                resolve({});
+                return;
+            }
+            try {
+                resolve(JSON.parse(body));
+            } catch (err) {
+                reject(new Error(`Invalid JSON body: ${err.message}`));
+            }
+        });
+        req.on('error', reject);
+    });
+}
+
+const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -268,6 +492,22 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if (req.method === 'GET' && reqUrl.pathname === '/api/config') {
+        const envCfg = getRoccEnvConfig();
+        const binPath = findNativeBinary();
+        sendJson(res, 200, {
+            platform: process.platform === 'win32' ? 'win' : 'mac',
+            binaryPath: path.relative(ROOT_DIR, binPath),
+            binaryExists: fs.existsSync(binPath),
+            defaultOrigin: OPTS.roccOrigin || envCfg.roccOrigin,
+            mediaServiceUrl: envCfg.mediaServiceUrl,
+            hsdpIamUrl: envCfg.hsdpIamUrl,
+            roccConfigured: envCfg.hasCredentials,
+            insecureUpstreamTls: OPTS.insecureUpstreamTls
+        });
+        return;
+    }
+
     if (req.method === 'GET' && reqUrl.pathname === '/api/health') {
         const roomSummary = [];
         for (const [roomId, members] of rooms.entries()) {
@@ -279,18 +519,13 @@ const server = http.createServer((req, res) => {
                 }))
             });
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ok', rooms: roomSummary }));
+        sendJson(res, 200, { status: 'ok', rooms: roomSummary, native: getNativeStatusSummary() });
         return;
     }
 
     if (req.method === 'POST' && reqUrl.pathname === '/api/rooms') {
-        let body = '';
-        req.on('data', (c) => { body += c; });
-        req.on('end', () => {
-            let parsed = {};
-            try { parsed = body ? JSON.parse(body) : {}; } catch {}
-
+        try {
+            const parsed = await readJsonBody(req);
             const roomId = parsed.roomId || crypto.randomUUID();
             const browserName = parsed.browserName || 'browser_operator';
             const nativeName = parsed.nativeName || 'native_windows_client';
@@ -301,7 +536,7 @@ const server = http.createServer((req, res) => {
             const browserUserId = crypto.randomUUID();
             const nativeUserId = crypto.randomUUID();
 
-            const browserToken = signTestJwt({
+            const browserToken = signHs256Jwt({
                 sub: roomId,
                 aud: [browserUserId],
                 orgId: 'local-test-org',
@@ -309,9 +544,9 @@ const server = http.createServer((req, res) => {
                 userUniqueName: browserName,
                 signalingUrl,
                 exp
-            });
+            }, LOCAL_JWT_SECRET);
 
-            const nativeToken = signTestJwt({
+            const nativeToken = signHs256Jwt({
                 sub: roomId,
                 aud: [nativeUserId],
                 orgId: 'local-test-org',
@@ -319,13 +554,12 @@ const server = http.createServer((req, res) => {
                 userUniqueName: nativeName,
                 signalingUrl,
                 exp
-            });
+            }, LOCAL_JWT_SECRET);
 
             getOrCreateRoom(roomId);
             console.log(`[API] Minted local ROCC roomId=${roomId} signalingUrl=${signalingUrl}`);
 
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
+            sendJson(res, 200, {
                 roomId,
                 signalingUrl,
                 browserUserId,
@@ -334,8 +568,69 @@ const server = http.createServer((req, res) => {
                 nativeUserId,
                 nativeName,
                 nativeToken
-            }));
+            });
+        } catch (err) {
+            sendJson(res, 400, { error: err.message });
+        }
+        return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/api/rocc/rooms') {
+        try {
+            const parsed = await readJsonBody(req);
+            const result = await provisionRoccRoom({
+                roomId: parsed.roomId || undefined,
+                browserUser: parsed.browserName || 'browser_operator',
+                nativeUser: parsed.nativeName || 'native_windows_client',
+                roccOrigin: parsed.origin || OPTS.roccOrigin,
+                mediaServiceUrl: parsed.mediaServiceUrl || undefined,
+                insecureTls: parsed.insecureTls ?? OPTS.insecureUpstreamTls
+            });
+            console.log(`[API] Provisioned ROCC roomId=${result.roomId} signalingUrl=${result.signalingUrl}`);
+            sendJson(res, 200, result);
+        } catch (err) {
+            console.error(`[API] Provision ROCC room failed: ${err.message}`);
+            sendJson(res, 500, { error: err.message });
+        }
+        return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/native/status') {
+        sendJson(res, 200, { ...getNativeStatusSummary(), logs: nativeState.logs });
+        return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/native/logs') {
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive'
         });
+        res.write(`event: status\ndata: ${JSON.stringify(getNativeStatusSummary())}\n\n`);
+        for (const entry of nativeState.logs) {
+            res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
+        }
+        nativeState.sseClients.add(res);
+        req.on('close', () => {
+            nativeState.sseClients.delete(res);
+        });
+        return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/api/native/start') {
+        try {
+            const parsed = await readJsonBody(req);
+            const status = await startNativeAgent(parsed);
+            sendJson(res, 200, status);
+        } catch (err) {
+            sendJson(res, err.statusCode || 500, { error: err.message });
+        }
+        return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/api/native/stop') {
+        const status = await stopNativeAgent();
+        sendJson(res, 200, status);
         return;
     }
 
@@ -618,12 +913,25 @@ server.on('upgrade', (req, socket) => {
     );
 });
 
+async function shutdownServer() {
+    await stopNativeAgent();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1000).unref();
+}
+process.on('SIGINT', shutdownServer);
+process.on('SIGTERM', shutdownServer);
+
 server.listen(OPTS.port, OPTS.host, () => {
+    const envCfg = getRoccEnvConfig();
+    const binPath = findNativeBinary();
     console.log('==================================================================');
     console.log('  ROCC Native WebRTC Local Signaling & Companion Web Server');
     console.log('==================================================================');
     console.log(`  Web App URL:    http://localhost:${OPTS.port}/`);
     console.log(`  WS Signaling:   ws://localhost:${OPTS.port}/philips/rocc/mediaService/signaling`);
+    console.log(`  ROCC Env:       ${envCfg.hasCredentials ? 'Configured' : 'Missing (.env credentials)'} | Origin=${OPTS.roccOrigin}`);
+    console.log(`  Native Binary:  ${path.relative(ROOT_DIR, binPath)} (${fs.existsSync(binPath) ? 'found' : 'NOT built'})`);
+    console.log(`  Env Loaded:     ${LOADED_ENV_FILES.length ? LOADED_ENV_FILES.join(', ') : 'none'}`);
     console.log(`  STUN Server:    ${OPTS.stun}`);
     if (OPTS.turnUrl) console.log(`  TURN Server:    ${OPTS.turnUrl}`);
     console.log('==================================================================');

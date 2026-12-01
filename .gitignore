@@ -1,4 +1,6 @@
 # Build outputs
+.env
+.env.local
 build/
 bin/
 obj/
