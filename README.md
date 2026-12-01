@@ -1,298 +1,226 @@
-# Native Windows C++ WebRTC Client (1-to-1 Web Browser Connection)
+# ROCC Native C++ WebRTC Agent
 
-A production-ready native Windows C++ client using Google's native `libwebrtc` C++ API. Establishes bi-directional Audio, Video, and Data Channel streams with any standard web browser using modern Unified Plan SDP semantics and WebSocket signaling.
+A cross-platform C++20 native WebRTC agent (Windows x64 & macOS arm64) built on Google's precompiled `libwebrtc` (`m157.8103.4.0`). Connects to **Philips ROCC (`rocc-media-service`)** or the included local dev signaling server using Unified Plan SDP, Perfect Negotiation, adaptive screencast encoding, and a companion browser receiver console (`web/index.html`).
 
 ---
 
-## Architecture Overview
+## Architecture & Key Capabilities
 
-```
-+-----------------------------------------------------------------------------------+
-|                            Native Windows C++ Client                              |
-|                                                                                   |
-|  +-----------------------------------------------------------------------------+  |
-|  | WebRtcClient                                                                |  |
-|  |   - Threading: NetworkThread, WorkerThread, SignalingThread                 |  |
-|  |   - PeerConnectionFactory (Builtin Codecs: Opus, VP8/VP9/H.264)             |  |
-|  |   - Unified Plan RTCPeerConnection                                          |  |
-|  |   - Audio Track (Microphone via CoreAudio ADM)                              |  |
-|  |   - Video Track (Webcam via VcmCapturer / DirectShow / MediaFoundation)      |  |
-|  |   - DataChannel (Text & Binary payloads)                                    |  |
-|  +----------------------+-------------------------------+----------------------+  |
-|                         |                               |                         |
-|           [Frames]      v                  [Frames]     v                         |
-|     +-----------------------+             +-----------------------+               |
-|     | Local VideoRenderer   |             | Remote VideoRenderer  |               |
-|     | (I420 -> ARGB / BGRA) |             | (I420 -> ARGB / BGRA) |               |
-|     +-----------+-----------+             +-----------+-----------+               |
-|                 |                                     |                           |
-|                 +------------------+------------------+                           |
-|                                    v                                              |
-|                  +-----------------------------------+                            |
-|                  | Win32Window (Desktop UI)          |  <-- Can be stripped for   |
-|                  | (GDI Double-buffered Split View)  |      Headless Architecture |
-|                  +-----------------------------------+                            |
-|                                                                                   |
-|  +-----------------------------------------------------------------------------+  |
-|  | SignalingClient (Boost.Beast WebSocket)                                     |  |
-|  |   - Exchanges JSON SDP Offers/Answers & ICE Candidates with Java Server     |  |
-|  +-------------------------------------+---------------------------------------+  |
-+----------------------------------------|------------------------------------------+
-                                         | WebSocket JSON
-                                         v
-                         +-------------------------------+
-                         |  Custom Java Signaling Server |
-                         +---------------+---------------+
-                                         | WebSocket JSON
-                                         v
-                         +-------------------------------+
-                         |   Standard Web Browser Client |
-                         |   (Chrome / Edge / Firefox)   |
-                         +-------------------------------+
+```text
++------------------------------------------------------------------------------------+
+|                          NativeWebRtcClient (Windows / macOS)                      |
+|                                                                                    |
+|  +------------------------------------------------------------------------------+  |
+|  | WebRtcClient / PeerSession                                                   |  |
+|  |   - Perfect Negotiation (polite = myUserId < remoteUserId)                   |  |
+|  |   - ScreencastTrackSource (MAINTAIN_RESOLUTION, 1080p/1440p/4K ladder)       |  |
+|  |   - Capture Backends:                                                        |  |
+|  |       * SyntheticPattern (--synthetic)                                       |  |
+|  |       * Windows DirectShow/MF via VcmCapturer (--device <idx>)               |  |
+|  |       * macOS AVFoundation Camera (--device <idx>)                           |  |
+|  |       * macOS ScreenCaptureKit Display (--screen --display <idx>)            |  |
+|  |   - Codecs:                                                                  |  |
+|  |       * macOS: Apple VideoToolbox (H264, VP8, VP9, AV1, H265)                |  |
+|  |       * Windows/Linux: libwebrtc Builtin VideoEncoder/DecoderFactory         |  |
+|  |   - DataChannels: pre-negotiated "heartbeat" (id=0) + "km_control"           |  |
+|  +--------------------------------------+---------------------------------------+  |
+|                                         |                                          |
+|  +--------------------------------------v---------------------------------------+  |
+|  | SignalingClient (ROCC v1 JSON over WS/WSS + 10s Heartbeat + Origin header)   |  |
+|  |   - Windows: WinHttpWsClient (winhttp.lib, Schannel, system proxy & ROOT CA) |  |
+|  |   - macOS:   MacWssClient (NSURLSessionWebSocketTask + Keychain CA) / Beast  |  |
+|  |   - Linux:   Boost.Beast + OpenSSL                                           |  |
+|  +--------------------------------------+---------------------------------------+  |
++-----------------------------------------|------------------------------------------+
+                                          | WebSocket JSON (wss:// / ws://)
+                                          v
+                     +----------------------------------------+
+                     |  Philips ROCC Media Service (NGINX)    |
+                     |  or local tools/rocc_dev_server.mjs    |
+                     +--------------------+-------------------+
+                                          |
+                                          v
+                     +----------------------------------------+
+                     |  Browser Console (web/index.html)      |
+                     |  - Video receiver, RTCStats, KM events |
+                     |  - ROCC token gen & native launcher    |
+                     +----------------------------------------+
 ```
 
 ---
 
-## File Structure
+## Repository Structure
 
-- [`CMakeLists.txt`](CMakeLists.txt): Configures MSVC compiler flags (`WEBRTC_WIN`, `_ITERATOR_DEBUG_LEVEL=0`, `/permissive-`, etc.), Windows system SDK libraries (`ws2_32`, `d3d11`, `dxgi`, etc.), and links precompiled `webrtc.lib`.
-- [`include/webrtc_client.h`](include/webrtc_client.h) & [`src/webrtc_client.cpp`](src/webrtc_client.cpp): WebRTC initialization, thread setup, Unified Plan SDP negotiation, track transceivers, and Data Channel management.
-- [`include/vcm_capturer.h`](include/vcm_capturer.h) & [`src/vcm_capturer.cpp`](src/vcm_capturer.cpp): Windows-specific webcam capture using `webrtc::VideoCaptureFactory` and `webrtc::VideoTrackSource`.
-- [`include/video_renderer.h`](include/video_renderer.h) & [`src/video_renderer.cpp`](src/video_renderer.cpp): Implements `rtc::VideoSinkInterface<webrtc::VideoFrame>`, converts incoming I420 frames to 32-bit ARGB/BGRA for Windows rendering.
-- [`include/signaling_client.h`](include/signaling_client.h) & [`src/signaling_client.cpp`](src/signaling_client.cpp): Boost.Beast WebSocket client for communicating with your Java signaling server.
-- [`include/win32_window.h`](include/win32_window.h) & [`src/win32_window.cpp`](src/win32_window.cpp): Modular Win32 split-panel video window using flicker-free double buffering.
-- [`src/main.cpp`](src/main.cpp): Application entry point supporting both GUI and Headless daemon operation.
-- [`web/index.html`](web/index.html): HTML5/JavaScript companion test client to verify 1-to-1 WebRTC video/audio and Data Channels against the Java signaling server.
-
----
-
-## Prerequisites & Dependencies
-
-### 1. Precompiled WebRTC SDK
-You can obtain precompiled static libraries without compiling depot_tools:
-- **Option A (Recommended)**: [Shiguredo webrtc-build releases](https://github.com/shiguredo-webrtc-build/webrtc-build/releases) (e.g. `m120` or `m114` for `windows_x86_64`).
-- **Option B**: Extract headers and static library into `third_party/webrtc/`:
-  ```
-  native_webrtc/third_party/webrtc/
-    ├── include/
-    │     ├── api/
-    │     ├── rtc_base/
-    │     └── third_party/
-    └── lib/
-          └── webrtc.lib
-  ```
-
-### 2. Boost (Beast & Asio) and nlohmann/json
-Using [vcpkg](https://github.com/microsoft/vcpkg):
-```powershell
-vcpkg install boost-beast:x64-windows nlohmann-json:x64-windows
-```
+- [`CMakeLists.txt`](CMakeLists.txt): Cross-platform CMake config (`NativeWebRtcClient` & `RoccUnitTests`).
+- [`include/webrtc_client.h`](include/webrtc_client.h) & [`src/webrtc_client.cpp`](src/webrtc_client.cpp): Factory lifecycle, capture backend selection, peer tracking, and periodic `RTCStats`.
+- [`include/peer_session.h`](include/peer_session.h) & [`src/peer_session.cpp`](src/peer_session.cpp): Per-peer `RTCPeerConnection`, Perfect Negotiation, ROCC `tracks[]` SDP metadata, bitrate/codec configuration.
+- [`include/rocc_protocol.h`](include/rocc_protocol.h), [`include/rocc_signaling_types.h`](include/rocc_signaling_types.h), [`src/rocc_protocol.cpp`](src/rocc_protocol.cpp): JWT payload parsing, ROCC v1 signaling serialization, bitrate ladder.
+- [`include/capture_source.h`](include/capture_source.h) & [`src/capture_source.cpp`](src/capture_source.cpp): `ScreencastTrackSource`, `SyntheticPatternCaptureBackend`, and `VcmCaptureBackend`.
+- [`include/vcm_capturer.h`](include/vcm_capturer.h) & [`src/vcm_capturer.cpp`](src/vcm_capturer.cpp): Windows/Linux C++ `VideoCaptureModule` wrapper.
+- [`include/capture_macos.h`](include/capture_macos.h) & [`src/capture_macos.mm`](src/capture_macos.mm): macOS `AVFoundation` camera (`MacCameraCaptureBackend`) and `ScreenCaptureKit` display capture (`MacScreenCaptureBackend`).
+- [`include/codec_factory_macos.h`](include/codec_factory_macos.h) & [`src/codec_factory_macos.mm`](src/codec_factory_macos.mm): Apple `RTCDefaultVideoEncoderFactory` / `RTCDefaultVideoDecoderFactory` bridge (enables VideoToolbox H.264 on macOS).
+- [`include/signaling_client.h`](include/signaling_client.h) & [`src/signaling_client.cpp`](src/signaling_client.cpp): Cross-platform signaling client with backoff reconnect and heartbeat watchdog.
+- [`include/signaling_winhttp.h`](include/signaling_winhttp.h) & [`src/signaling_winhttp.cpp`](src/signaling_winhttp.cpp): Windows-native WinHTTP/Schannel WebSocket transport (no OpenSSL dependency).
+- [`include/signaling_macos.h`](include/signaling_macos.h) & [`src/signaling_macos.mm`](src/signaling_macos.mm): macOS `NSURLSessionWebSocketTask` transport for `wss://`.
+- [`include/video_renderer.h`](include/video_renderer.h), [`src/video_renderer.cpp`](src/video_renderer.cpp), [`include/win32_window.h`](include/win32_window.h), [`src/win32_window.cpp`](src/win32_window.cpp): Optional Win32 video preview window (`-DENABLE_UI=ON`).
+- [`src/main.cpp`](src/main.cpp): CLI entry point.
+- [`tests/rocc_unit_tests.cpp`](tests/rocc_unit_tests.cpp): Unit test suite registered with CTest.
+- [`web/index.html`](web/index.html): Browser receiver, ROCC token UI, native command builder, live native launcher & log viewer, and KM DataTrack tester.
+- [`tools/rocc_dev_server.mjs`](tools/rocc_dev_server.mjs): Zero-dependency Node.js companion server (web UI, local mock ROCC signaling, `/proxy` Origin header forwarder, `/api/rocc/rooms` token provisioning, `/api/native/*` process launcher).
+- [`tools/rocc_env.mjs`](tools/rocc_env.mjs) & [`tools/generate_rocc_tokens.mjs`](tools/generate_rocc_tokens.mjs): Standalone `.env` loader & Philips IAM/Media Service token generator.
+- [`tools/verify_rocc_e2e.mjs`](tools/verify_rocc_e2e.mjs): Automated end-to-end SDP/ICE verification script.
+- [`tools/setup_windows.ps1`](tools/setup_windows.ps1), [`tools/setup_webrtc.ps1`](tools/setup_webrtc.ps1), [`tools/setup_webrtc.sh`](tools/setup_webrtc.sh): Setup & build scripts.
+- [`.env.example`](.env.example): Template for local `.env` ROCC credentials (keep `.env` gitignored).
 
 ---
 
-## Building & Testing
+## Building
 
-The client is designed to compile and run seamlessly on **both macOS (for rapid local developer testing)** and **Windows (for final deployment on Windows EC2 instances)**.
+### Option 1: macOS (Apple Silicon)
 
-### 🍎 Option 1: macOS Local Developer Build (Headless / CLI)
-
-#### Step 1: Install Dependencies via Homebrew
 ```bash
-brew install cmake boost nlohmann-json openssl@3
-```
+# 1. Install build tools & headers
+brew install cmake boost nlohmann-json
 
-#### Step 2: Download & Setup Precompiled WebRTC SDK
-Run our automated setup script to download and extract the matching `arm64` WebRTC precompiled SDK into `third_party/webrtc`:
-```bash
+# 2. Download precompiled arm64 libwebrtc SDK into third_party/webrtc/
 ./tools/setup_webrtc.sh
+
+# 3. Configure, build (headless), and run unit tests
+cmake -B build -S . -DENABLE_UI=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(sysctl -n hw.ncpu)
+ctest --test-dir build --output-on-failure
 ```
 
-#### Step 3: Configure and Build
-```bash
-mkdir -p build && cd build
-cmake .. -DENABLE_UI=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build . -j$(sysctl -n hw.ncpu)
-```
-
-The resulting binary `./NativeWebRtcClient` runs headlessly, connects to your signaling server (`ws://` or `wss://`), streams audio/video in the background, and allows interactive DataChannel messaging via the CLI terminal.
+Output binary: `./build/NativeWebRtcClient`
 
 ---
 
-### 🪟 Option 2: Windows Production Build (Visual Studio 2022 / EC2)
+### Option 2: Windows x64 (PowerShell / Visual Studio 2022 or 2026)
 
-#### Step 1: Install Dependencies via vcpkg
+Run the automated setup script from the repository root:
+
 ```powershell
-vcpkg install boost-beast:x64-windows nlohmann-json:x64-windows openssl:x64-windows
+.\tools\setup_windows.ps1
 ```
 
-#### Step 2: Download & Setup Precompiled WebRTC SDK
-Run the automated PowerShell script to install `webrtc.windows_x86_64.zip` into `third_party/webrtc`:
-```powershell
-.\tools\setup_webrtc.ps1
-```
+What `setup_windows.ps1` handles automatically:
+- Locates `cmake.exe` (including Visual Studio's bundled CMake) and auto-detects Visual Studio 2026 / 2022.
+- Installs only `boost-beast:x64-windows-static` via `vcpkg` (TLS/WSS uses Windows built-in `winhttp.lib`/Schannel, avoiding OpenSSL link collisions and MSYS2/pkgconf corporate proxy errors).
+- Populates header-only `third_party\nlohmann\include\nlohmann\json.hpp` cleanly without MSYS2 downloads.
+- Downloads `webrtc.windows_x86_64.zip` (`m157.8103.4.0`, ~770 MiB) into `third_party\webrtc\` via [`tools/setup_webrtc.ps1`](tools/setup_webrtc.ps1).
+- Builds `Release` targets and runs `RoccUnitTests` via `ctest`.
 
-#### Step 3: Configure and Build
-```powershell
-mkdir build
-cd build
+Optional flags: `-SkipVcpkgInstall`, `-ForceWebRtcDownload`, `-EnableUI`, `-Toolset v143`.
 
-# Generate Visual Studio 2022 solution with vcpkg integration:
-cmake .. -G "Visual Studio 17 2022" -A x64 `
-    -DCMAKE_TOOLCHAIN_FILE="C:/vcpkg/scripts/buildsystems/vcpkg.cmake" `
-    -DENABLE_UI=ON
-
-# Compile in Release mode:
-cmake --build . --config Release
-```
-
-The resulting binary `.\Release\NativeWebRtcClient.exe` opens the dual-panel Win32 webcam/browser preview window (or runs headlessly when `--headless` is passed).
+Output binary: `.\build\Release\NativeWebRtcClient.exe`
 
 ---
 
-## STUN & TURN NAT Traversal Configuration
+## Running & Testing with the Browser Console
 
-The client supports all standard STUN & TURN transports (UDP, TCP, and TLS/TURNS) to bypass enterprise firewalls and symmetric NATs:
+### 1. Configure `.env` (for real ROCC Dev / Staging)
 
-### 1. Command-Line Parameters
-```powershell
-./Release/NativeWebRtcClient.exe `
-    --host 127.0.0.1 --port 8080 --path /webrtc `
-    --stun stun:stun.l.google.com:19302 `
-    --turn turn.mycompany.com --turn-port 3478 `
-    --turn-user testuser --turn-pass testpassword `
-    --turn-transport all
-```
-
-* `--stun <url>`: Register custom STUN servers (can be specified multiple times).
-* `--turn <host or url>`: Target TURN server hostname or full URI.
-* `--turn-port <port>`: Port number (default: `3478`, or `5349` for TLS).
-* `--turn-user <username>`: TURN username / credential ID.
-* `--turn-pass <password>`: TURN password / shared secret.
-* `--turn-transport <udp|tcp|tls|all>`: 
-  * `all` (default): Automatically registers **UDP** (`turn:...:3478?transport=udp`), **TCP** (`turn:...:3478?transport=tcp`), and **TURNS/TLS** (`turns:...:5349?transport=tcp`).
-  * `udp`: Standard fast UDP packet relay.
-  * `tcp`: TCP fallback when hospital/corporate firewalls block outbound UDP.
-  * `tls`: Encrypted TLS on port 5349 or 443 to bypass Deep Packet Inspection (DPI) proxies.
-* `--force-relay`: Forces `IceTransportsType::kRelay` (blocks direct host and STUN reflexive candidates, forcing all media through TURN to test firewall relaying).
-
-### 2. Dynamic Configuration via Java Signaling Server
-Your Java WebSocket server can dynamically push ICE servers down to the client upon connection:
-```json
-{
-  "type": "config",
-  "iceServers": [
-    { "urls": "stun:stun.l.google.com:19302" },
-    {
-      "urls": [
-        "turn:turn.mycompany.com:3478?transport=udp",
-        "turn:turn.mycompany.com:3478?transport=tcp",
-        "turns:turn.mycompany.com:5349?transport=tcp"
-      ],
-      "username": "ephemeral_user",
-      "credential": "ephemeral_password"
-    }
-  ]
-}
-```
-
----
-
-## Testing with Philips ROCC (`rocc-media-service` & `rocc-media-client-sdk`)
-
-The native Windows C++ client includes native support for the **Philips ROCC Media Protocol**:
-* Automatically performs the `AUTH` handshake with `roomId` and JWT `token`.
-* Runs the mandatory **5-second WebSocket keep-alive `HEARTBEAT` loop**.
-* Dynamically extracts and configures **Twilio / Coturn STUN/TURN credentials** sent by the server.
-* Wraps all SDP offers/answers and ICE candidates in the routed ROCC envelope (`receiverId` and `sender`).
-* Pre-negotiates the `"heartbeat"` WebRTC Data Channel (ID: `0`, `negotiated: true`).
-
-### 1. Generate Test Tokens & Room
-We provided a dedicated script [`tools/generate_rocc_tokens.mjs`](tools/generate_rocc_tokens.mjs) that uses your existing Playwright `.env` credentials to mint tokens from HSDP IAM:
+Copy `.env.example` to `.env` (already gitignored):
 
 ```bash
-node tools/generate_rocc_tokens.mjs
+cp .env.example .env
 ```
 
-This will output:
-1. A newly created **Room ID (UUID)** in `rocc-media-service-dev`.
-2. A **Browser Operator Token** (for `rocc-media-client-sdk` / web test harness).
-3. A **Native Client Token** (for `NativeWebRtcClient.exe`).
-4. The exact CLI command to run.
-
-### 2. Run the Windows Native Client with ROCC Auth
-```powershell
-./Release/NativeWebRtcClient.exe `
-    --host rocc-media-service-dev.rnd-radcc-pci.hsp.philips.com `
-    --port 443 `
-    --path "/philips/rocc/mediaService/signaling" `
-    --room "<ROOM_UUID>" `
-    --token "<NATIVE_JWT_TOKEN>" `
-    --user "windows_native_client"
+Fill in your ROCC values in `.env`:
+```env
+MEDIA_SERVICE_URL=https://rocc-media-service-dev.rnd-radcc-pci.hsp.philips.com
+HSDP_IAM_URL=https://iam-client-test.us-east.philips-healthsuite.com
+ROCC_ORIGIN=https://ipl.rnd-radcc-pci.hsp.philips.com
+SERVICE_AUTH_ISSUER=<your-service-issuer>
+SERVICE_AUTH_PRIVATE_KEY=<your-rsa-private-key>
+# Optional behind corporate SSL inspection (e.g. Zscaler) for Node /proxy & token calls:
+# ALLOW_INSECURE_TLS=1
 ```
 
-### 3. Join from the Browser Test Harness
-1. Start the Playwright test app from `rocc-media-client-sdk/playwright-test`:
-   ```bash
-   cd /path/to/rocc-media-client-sdk/playwright-test
-   npm run dev
-   ```
-2. Open [http://localhost:3000](http://localhost:3000) in Chrome/Edge.
-3. Paste the **Browser Operator Token** into the input field and click **Join**.
-4. Bi-directional WebRTC video, audio, and data channel communication will establish immediately between the browser and the Windows C++ desktop client!
+### 2. Start the Companion Server & Web UI
+
+```bash
+node tools/rocc_dev_server.mjs
+```
+
+Open `http://localhost:8480/` in Chrome/Edge:
+1. Click **Create ROCC Room (.env)** (uses `.env` to provision a real ROCC room & both JWTs) **or** **Create Local Room** (offline local signaling test without Philips backend).
+2. Click **Connect Browser to Room** (the **NGINX Origin Header** is pre-filled from `ROCC_ORIGIN` in `.env` when using ROCC).
+3. Under **2. Native Agent Token & Launch Command**, pick **Capture Source**, **Resolution**, **FPS**, and **Codec** (`H.264`), then click **Launch Native App** — stdout/stderr streams live into **Native Agent Console Output**.
 
 ---
 
-## Running the Application (Generic WebRTC Mode)
+## CLI Usage & Flags
 
-### 1. Desktop UI Mode
-```powershell
-# Connect to generic WebSocket signaling server and wait for browser call
-./Release/NativeWebRtcClient.exe --host 127.0.0.1 --port 8080 --path /webrtc
+You can also mint tokens via CLI (`node tools/generate_rocc_tokens.mjs`) and run the binary directly:
 
-# Connect using custom STUN and TURN servers:
-./Release/NativeWebRtcClient.exe --turn turn.mycompany.com --turn-user user --turn-pass pass
+### macOS Examples
+```bash
+# Synthetic 1080p pattern (H.264)
+./build/NativeWebRtcClient \
+  --token "<NATIVE_TOKEN>" \
+  --origin "https://ipl.rnd-radcc-pci.hsp.philips.com" \
+  --synthetic --width 1920 --height 1080 --fps 30 --codec H264 --headless
 
-# Or initiate call from Windows client (sends Offer first):
-./Release/NativeWebRtcClient.exe --host 127.0.0.1 --port 8080 --path /webrtc --caller
+# macOS Camera (--device 0)
+./build/NativeWebRtcClient \
+  --token "<NATIVE_TOKEN>" \
+  --origin "https://ipl.rnd-radcc-pci.hsp.philips.com" \
+  --device 0 --width 1280 --height 720 --fps 30 --codec H264 --headless
+
+# macOS Display / Screen Capture (--screen)
+./build/NativeWebRtcClient \
+  --token "<NATIVE_TOKEN>" \
+  --origin "https://ipl.rnd-radcc-pci.hsp.philips.com" \
+  --screen --display 0 --width 1920 --height 1080 --fps 30 --codec H264 --headless
 ```
 
-### 2. Headless Mode (Zero UI)
-Run with the `--headless` CLI flag, or configure CMake with `-DENABLE_UI=OFF`:
+### Windows Example (PowerShell)
 ```powershell
-./Release/NativeWebRtcClient.exe --headless --host 127.0.0.1 --port 8080 --path /webrtc
+.\build\Release\NativeWebRtcClient.exe `
+  --token "<NATIVE_TOKEN>" `
+  --origin "https://ipl.rnd-radcc-pci.hsp.philips.com" `
+  --device 0 --width 1920 --height 1080 --fps 30 --codec H264 --headless
 ```
-In headless mode, you can type directly into standard input to send text messages over the WebRTC Data Channel.
+
+> **macOS Permissions Note:** When running `--device 0` or `--screen` on macOS, ensure your terminal app (or VS Code / Node) has **Camera** and **Screen & System Audio Recording** enabled in **System Settings → Privacy & Security**. If hardware/screen capture cannot open, the agent logs a warning and falls back to `SyntheticPattern`.
+
+### Full Option List
+
+| Flag | Description |
+|---|---|
+| `--token <jwt>` | ROCC room JWT (auto-extracts `roomId`, `signalingUrl`, `userUniqueName`, TLS mode) |
+| `--room <uuid>` | Override ROCC `roomId` |
+| `--user <name>` | Override local participant `uniqueName` |
+| `--host <host>` | Signaling server host |
+| `--port <port>` | Signaling port (default: `443` for `wss`, `8080` for `ws`) |
+| `--path <path>` | Signaling path (default: `/philips/rocc/mediaService/signaling`) |
+| `--origin <url>` | HTTP `Origin` header on WebSocket upgrade (for NGINX routing) |
+| `--header <Key:Value>` | Extra WebSocket handshake header (repeatable) |
+| `--no-tls` | Use `ws://` instead of `wss://` |
+| `--insecure-tls` | Disable TLS certificate verification (local dev only) |
+| `--caller` | Legacy non-ROCC mode: send SDP offer immediately on connect |
+| `--codec <name>` | Preferred video codec: `H264` (default), `VP9`, `VP8`, `AV1` |
+| `--width <px>` / `--height <px>` / `--fps <n>` | Capture resolution and frame rate (default: `1920x1080@30`) |
+| `--max-bitrate <bps>` | Max bitrate bps (`0` = ROCC auto ladder `10M`/`15M`/`20M`) |
+| `--track-name <name>` | ROCC track metadata name (default: `Display 1`) |
+| `--stats-interval <sec>` | `RTCStats` print interval in seconds (`0` = off, default: `5`) |
+| `--synthetic` | Use built-in high-contrast synthetic grid pattern |
+| `--screen` / `--display <idx>` | Capture desktop display (`macOS` ScreenCaptureKit, default display: `0`) |
+| `--device <idx>` | Camera / capture device index (`Windows` DirectShow/MF, `macOS` AVFoundation) |
+| `--stun <url>` / `--turn <url>` | Extra STUN / TURN server URI |
+| `--turn-user <user>` / `--turn-pass <pass>` | Extra TURN credentials |
+| `--force-relay` | Force ICE `relay` (TURN only) |
+| `--headless` | Run without Win32 UI window |
 
 ---
 
-## Signaling Protocol (Java Server JSON Format)
+## Automated Verification
 
-The client expects and sends standard WebRTC JSON payloads:
+```bash
+# C++ unit tests (ROCC protocol, JWT parsing, Perfect Negotiation, bitrate ladder)
+ctest --test-dir build --output-on-failure
 
-### 1. SDP Offer / Answer
-```json
-{
-  "type": "offer",
-  "sdp": "v=0\r\no=- 42... \r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1 2\r\n..."
-}
+# Local end-to-end WebSocket + NativeWebRtcClient SDP/ICE offer test
+node tools/verify_rocc_e2e.mjs
 ```
-
-### 2. ICE Candidates
-```json
-{
-  "type": "candidate",
-  "sdpMid": "0",
-  "sdpMLineIndex": 0,
-  "candidate": "candidate:12345 1 udp 2122260223 192.168.1.100 54321 typ host..."
-}
-```
-
----
-
-## Transitioning to a Headless Architecture
-
-To strip out the UI completely:
-1. **CMake**: Set `-DENABLE_UI=OFF` in [`CMakeLists.txt`](CMakeLists.txt). This excludes `win32_window.cpp` and all GDI window dependencies.
-2. **Video Decoding Optimization**: In [`src/webrtc_client.cpp`](src/webrtc_client.cpp), inside `OnTrack()`, if your headless server does not need to analyze video frames, do not call `AddOrUpdateSink()`. WebRTC will avoid decoding video packets.
-3. **Local Webcam**: In [`src/main.cpp`](src/main.cpp), call `webrtc_client->Initialize(false)` to omit camera initialization.
-4. **Execution Loop**: In [`src/main.cpp`](src/main.cpp), replace the Win32 message loop with a standard termination signal listener (`std::condition_variable` or Windows service `SERVICE_CONTROL_STOP` handler).
