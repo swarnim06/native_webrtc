@@ -3,6 +3,11 @@
 #include "signaling_client.h"
 #include "video_renderer.h"
 
+#ifdef __APPLE__
+#include "capture_macos.h"
+#include "codec_factory_macos.h"
+#endif
+
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/create_peerconnection_factory.h"
@@ -80,14 +85,22 @@ bool WebRtcClient::Initialize(SignalingClient* signaling, VideoRenderer* remote_
     signaling_thread_->SetName("webrtc_signaling", nullptr);
     signaling_thread_->Start();
 
+#ifdef __APPLE__
+    auto video_encoder_factory = CreateMacVideoEncoderFactory(config_.stream.codec);
+    auto video_decoder_factory = CreateMacVideoDecoderFactory();
+#else
+    auto video_encoder_factory = webrtc::CreateBuiltinVideoEncoderFactory();
+    auto video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
+#endif
+
     peer_connection_factory_ = webrtc::CreatePeerConnectionFactory(
         network_thread_.get(),
         signaling_thread_.get(),
         nullptr,
         webrtc::CreateBuiltinAudioEncoderFactory(),
         webrtc::CreateBuiltinAudioDecoderFactory(),
-        webrtc::CreateBuiltinVideoEncoderFactory(),
-        webrtc::CreateBuiltinVideoDecoderFactory(),
+        std::move(video_encoder_factory),
+        std::move(video_decoder_factory),
         nullptr,
         nullptr);
 
@@ -101,8 +114,18 @@ bool WebRtcClient::Initialize(SignalingClient* signaling, VideoRenderer* remote_
     std::unique_ptr<ICaptureBackend> backend;
     if (config_.use_synthetic_capture) {
         backend = std::make_unique<SyntheticPatternCaptureBackend>();
+    } else if (config_.use_screen_capture) {
+#ifdef __APPLE__
+        backend = std::make_unique<MacScreenCaptureBackend>(config_.screen_display_index);
+#else
+        std::cerr << "[WebRTC] Screen capture (--screen) is currently implemented for macOS only." << std::endl;
+#endif
     } else {
+#ifdef __APPLE__
+        backend = std::make_unique<MacCameraCaptureBackend>(config_.capture_device_index);
+#else
         backend = std::make_unique<VcmCaptureBackend>(config_.capture_device_index);
+#endif
     }
 
     if (!video_source_->AttachBackend(std::move(backend),

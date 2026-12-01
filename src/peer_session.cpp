@@ -302,16 +302,18 @@ void PeerSession::ConfigureVideoTransceiver(
     }
 
     // 2. Prioritize preferred video codec on the matching transceiver while preserving RTX/FEC.
+    // On Apple, CreateMacVideoEncoderFactory(codec) sets RTCDefaultVideoEncoderFactory.preferredCodec
+    // directly, avoiding Chromium std::map/RtpCodecCapability ABI partitioning across libc++.
+#ifndef __APPLE__
     const std::string preferred = ToUpperAscii(stream_config_.codec);
     if (preferred.empty()) return;
 
     auto caps = factory->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO);
-    webrtc_compat::ToAppleVector(caps.codecs);
     bool has_preferred = false;
-    for (auto& codec : caps.codecs) {
-        webrtc_compat::ToAppleVector(codec.rtcp_feedback);
+    for (const auto& codec : caps.codecs) {
         if (ToUpperAscii(codec.name) == preferred) {
             has_preferred = true;
+            break;
         }
     }
 
@@ -322,7 +324,6 @@ void PeerSession::ConfigureVideoTransceiver(
                               });
 
         auto transceivers = pc_->GetTransceivers();
-        webrtc_compat::ToAppleVector(transceivers);
         for (const auto& transceiver : transceivers) {
             if (transceiver && transceiver->sender() == sender) {
                 webrtc::RTCError codec_err = transceiver->SetCodecPreferences(
@@ -335,11 +336,9 @@ void PeerSession::ConfigureVideoTransceiver(
             }
         }
     }
-
-    for (auto& codec : caps.codecs) {
-        webrtc_compat::ToChromiumVector(codec.rtcp_feedback);
-    }
-    webrtc_compat::ToChromiumVector(caps.codecs);
+#else
+    (void)factory;
+#endif
 }
 
 void PeerSession::Close() {

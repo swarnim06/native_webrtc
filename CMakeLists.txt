@@ -108,9 +108,22 @@ set(CORE_SOURCES
 )
 
 if(APPLE)
-    list(APPEND CORE_SOURCES src/signaling_macos.mm)
-    list(APPEND HEADERS include/signaling_macos.h)
-    set_source_files_properties(src/signaling_macos.mm PROPERTIES COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    list(APPEND CORE_SOURCES
+        src/signaling_macos.mm
+        src/capture_macos.mm
+        src/codec_factory_macos.mm
+    )
+    list(APPEND HEADERS
+        include/signaling_macos.h
+        include/capture_macos.h
+        include/codec_factory_macos.h
+    )
+    set_source_files_properties(
+        src/signaling_macos.mm
+        src/capture_macos.mm
+        src/codec_factory_macos.mm
+        PROPERTIES COMPILE_FLAGS "-x objective-c++ -fobjc-arc"
+    )
 elseif(WIN32)
     list(APPEND CORE_SOURCES src/signaling_winhttp.cpp)
     list(APPEND HEADERS include/signaling_winhttp.h)
@@ -152,6 +165,8 @@ target_include_directories(NativeWebRtcClient PRIVATE
 
 if(APPLE)
     target_include_directories(NativeWebRtcClient PRIVATE
+        ${WEBRTC_INCLUDE_DIR}/sdk/objc
+        ${WEBRTC_INCLUDE_DIR}/sdk/objc/base
         /opt/homebrew/include
         /usr/local/include
     )
@@ -196,24 +211,39 @@ elseif(APPLE)
     find_library(COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
     find_library(COREMEDIA_FRAMEWORK CoreMedia REQUIRED)
     find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
+    find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
+    find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+    find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
+    find_library(METAL_FRAMEWORK Metal REQUIRED)
+    find_library(METALKIT_FRAMEWORK MetalKit REQUIRED)
+    find_library(SCREENCAPTUREKIT_FRAMEWORK ScreenCaptureKit REQUIRED)
+    find_library(VIDEOTOOLBOX_FRAMEWORK VideoToolbox REQUIRED)
     find_library(SECURITY_FRAMEWORK Security REQUIRED)
     find_library(SYSTEMCONFIGURATION_FRAMEWORK SystemConfiguration REQUIRED)
 
     target_link_libraries(NativeWebRtcClient PRIVATE
         ${WEBRTC_LIBRARY}
         ${FOUNDATION_FRAMEWORK}
+        ${APPKIT_FRAMEWORK}
+        ${QUARTZCORE_FRAMEWORK}
+        ${IOSURFACE_FRAMEWORK}
+        ${METAL_FRAMEWORK}
+        ${METALKIT_FRAMEWORK}
         ${AVFOUNDATION_FRAMEWORK}
         ${COREAUDIO_FRAMEWORK}
         ${AUDIOTOOLBOX_FRAMEWORK}
         ${COREVIDEO_FRAMEWORK}
         ${COREMEDIA_FRAMEWORK}
         ${COREGRAPHICS_FRAMEWORK}
+        ${SCREENCAPTUREKIT_FRAMEWORK}
+        ${VIDEOTOOLBOX_FRAMEWORK}
         ${SECURITY_FRAMEWORK}
         ${SYSTEMCONFIGURATION_FRAMEWORK}
         Boost::system
         pthread
         dl
     )
+    target_link_options(NativeWebRtcClient PRIVATE "-Wl,-ObjC")
 endif()
 
 if(UNIX AND NOT APPLE AND OpenSSL_FOUND)

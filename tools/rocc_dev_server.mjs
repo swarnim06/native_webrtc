@@ -191,9 +191,12 @@ function buildNativeArgs(params = {}) {
 
     if (params.origin) args.push('--origin', String(params.origin));
 
-    const source = params.source === 'device' ? 'device' : 'synthetic';
+    const source = ['device', 'screen'].includes(params.source) ? params.source : 'synthetic';
     if (source === 'synthetic') {
         args.push('--synthetic');
+    } else if (source === 'screen') {
+        const displayIdx = Number.isInteger(Number(params.displayIndex)) ? Number(params.displayIndex) : 0;
+        args.push('--screen', '--display', String(displayIdx));
     } else {
         const idx = Number.isInteger(Number(params.deviceIndex)) ? Number(params.deviceIndex) : 0;
         args.push('--device', String(idx));

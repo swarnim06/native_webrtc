@@ -78,7 +78,9 @@ void PrintUsage(const char* argv0) {
         << "  --track-name <name>     ROCC track metadata name (default: 'Display 1')\n"
         << "  --stats-interval <sec>  RTCStats print interval in seconds (0 = off, default: 5)\n"
         << "  --synthetic             Use synthetic high-contrast test pattern generator\n"
-        << "  --device <index>        Capture device index for VCM/DirectShow (default: 0)\n"
+        << "  --screen                Capture desktop display (macOS ScreenCaptureKit)\n"
+        << "  --display <index>       Display index for --screen (default: 0)\n"
+        << "  --device <index>        Camera/capture device index (default: 0)\n"
         << "  --stun <url>            Extra STUN server URL\n"
         << "  --turn <url>            Extra TURN server URL\n"
         << "  --turn-user <user>      Extra TURN username\n"
@@ -155,8 +157,22 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
             if (const char* v = need_val(arg)) { opts.rtc_config.stream.stats_interval_sec = std::stoi(v); } else return false;
         } else if (arg == "--synthetic") {
             opts.rtc_config.use_synthetic_capture = true;
+            opts.rtc_config.use_screen_capture = false;
+        } else if (arg == "--screen") {
+            opts.rtc_config.use_screen_capture = true;
+            opts.rtc_config.use_synthetic_capture = false;
+        } else if (arg == "--display") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.screen_display_index = static_cast<size_t>(std::stoul(v));
+                opts.rtc_config.use_screen_capture = true;
+                opts.rtc_config.use_synthetic_capture = false;
+            } else return false;
         } else if (arg == "--device") {
-            if (const char* v = need_val(arg)) { opts.rtc_config.capture_device_index = static_cast<size_t>(std::stoul(v)); } else return false;
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.capture_device_index = static_cast<size_t>(std::stoul(v));
+                opts.rtc_config.use_synthetic_capture = false;
+                opts.rtc_config.use_screen_capture = false;
+            } else return false;
         } else if (arg == "--stun") {
             if (const char* v = need_val(arg)) { opts.rtc_config.stun_url = v; } else return false;
         } else if (arg == "--turn") {

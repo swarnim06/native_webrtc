@@ -345,7 +345,8 @@
                         <label for="cmdSource">Capture Source</label>
                         <select id="cmdSource" onchange="updateNativeCommand()">
                             <option value="synthetic">Synthetic 4K/1080p Pattern (--synthetic)</option>
-                            <option value="device0">Capture Card / Camera (--device 0)</option>
+                            <option value="device0">Camera / Capture Device (--device 0)</option>
+                            <option value="screen">macOS Screen Capture (--screen)</option>
                         </select>
                     </div>
                 </div>
@@ -616,7 +617,7 @@ function updateNativeCommand() {
     const forceRelay = document.getElementById('chkForceRelay').checked;
 
     const bin = platform === 'win' ? '.\\build\\Release\\NativeWebRtcClient.exe' : './build/NativeWebRtcClient';
-    const srcFlag = source === 'synthetic' ? '--synthetic' : '--device 0';
+    const srcFlag = source === 'synthetic' ? '--synthetic' : (source === 'screen' ? '--screen --display 0' : '--device 0');
     const parts = [
         bin,
         `--token "${tok}"`,
@@ -704,13 +705,15 @@ async function launchNativeApp() {
         return;
     }
     const [width, height] = document.getElementById('cmdRes').value.split('x').map(Number);
+    const selectedSource = document.getElementById('cmdSource').value;
     const payload = {
         token,
         roomId,
         signalingUrl: document.getElementById('signalingUrl').value.trim(),
         origin: document.getElementById('nginxOrigin').value.trim(),
-        source: document.getElementById('cmdSource').value === 'synthetic' ? 'synthetic' : 'device',
+        source: selectedSource === 'screen' ? 'screen' : (selectedSource === 'device0' ? 'device' : 'synthetic'),
         deviceIndex: 0,
+        displayIndex: 0,
         width,
         height,
         fps: Number(document.getElementById('cmdFps').value) || 30,

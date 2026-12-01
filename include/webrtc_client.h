@@ -27,7 +27,9 @@ class VideoRenderer;
 struct WebRtcClientConfig {
     rocc::VideoStreamConfig stream;
     bool use_synthetic_capture{false};
+    bool use_screen_capture{false};
     size_t capture_device_index{0};
+    size_t screen_display_index{0};
     std::string stun_url;
     std::string turn_url;
     std::string turn_user;
