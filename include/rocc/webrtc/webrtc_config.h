@@ -5,17 +5,16 @@
  * @brief Top-level SDK initialization configuration.
  */
 
-#include "rocc/webrtc/webrtc_export.h"
 #include "rocc/webrtc/webrtc_types.h"
 
 namespace rocc::webrtc {
 
-struct ROCC_WEBRTC_API LogConfig {
+struct LogConfig {
     LogLevel min_level{LogLevel::Info};
     LogSink sink;
 };
 
-struct ROCC_WEBRTC_API WebRtcClientConfig {
+struct WebRtcClientConfig {
     LogConfig log;
     bool enable_audio{true};
     bool enable_video{true};

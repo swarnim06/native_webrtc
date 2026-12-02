@@ -81,8 +81,13 @@ endfunction()
 if(ROCC_BUILD_STATIC)
     add_library(rocc_webrtc_static STATIC)
     rocc_configure_sdk_target(rocc_webrtc_static FALSE)
+    if(WIN32)
+        set(_rocc_static_output_name rocc_webrtc_static)
+    else()
+        set(_rocc_static_output_name rocc_webrtc)
+    endif()
     set_target_properties(rocc_webrtc_static PROPERTIES
-        OUTPUT_NAME rocc_webrtc
+        OUTPUT_NAME ${_rocc_static_output_name}
         EXPORT_NAME webrtc_static
     )
     add_library(rocc::webrtc_static ALIAS rocc_webrtc_static)

@@ -36,7 +36,7 @@ ROCC_WEBRTC_API const char* ToString(ErrorCode code) noexcept;
 /**
  * @brief Lightweight error value carrying a typed code and diagnostic message.
  */
-struct ROCC_WEBRTC_API Error {
+struct Error {
     ErrorCode code{ErrorCode::Ok};
     std::string message;
 

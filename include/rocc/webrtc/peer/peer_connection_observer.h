@@ -17,7 +17,7 @@ namespace rocc::webrtc {
 /**
  * @brief Lightweight metadata emitted when a remote track is negotiated (expanded in Milestone 2).
  */
-struct ROCC_WEBRTC_API RemoteTrackInfo {
+struct RemoteTrackInfo {
     std::string track_id;
     std::string mid;
     MediaKind kind{MediaKind::Video};

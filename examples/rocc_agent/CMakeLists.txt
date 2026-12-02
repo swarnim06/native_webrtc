@@ -196,7 +196,7 @@ if(WIN32)
         crypt32.lib       # Windows Cryptography API
         iphlpapi.lib      # IP Helper API (network adapter discovery)
         dmoguids.lib      # DirectX Media Objects GUIDs
-        wmcodecdsuuid.lib # Windows Media Codec UUIDs
+        wmcodecdspuuid.lib # Windows Media Codec DSP UUIDs
         amstrmid.lib      # ActiveMovie stream interfaces
         msdmo.lib         # DMO runtime
         strmiids.lib      # DirectShow filter & interface GUIDs

@@ -69,7 +69,7 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             crypt32.lib
             iphlpapi.lib
             dmoguids.lib
-            wmcodecdsuuid.lib
+            wmcodecdspuuid.lib
             amstrmid.lib
             msdmo.lib
             strmiids.lib

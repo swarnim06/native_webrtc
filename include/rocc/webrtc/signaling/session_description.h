@@ -5,14 +5,13 @@
  * @brief Pure SDP value type exchanged across PeerConnection signaling methods.
  */
 
-#include "rocc/webrtc/webrtc_export.h"
 #include "rocc/webrtc/webrtc_types.h"
 
 #include <string>
 
 namespace rocc::webrtc {
 
-struct ROCC_WEBRTC_API SessionDescription {
+struct SessionDescription {
     SdpType type{SdpType::Offer};
     std::string sdp;
 };
