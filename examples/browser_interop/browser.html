@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>rocc-webrtc-sdk Milestone 1 Browser Interop</title>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; background: #0f172a; color: #f8fafc; }
+        textarea, input { width: 100%; box-sizing: border-box; background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 8px; font-family: monospace; font-size: 12px; }
+        button { padding: 8px 14px; border: 0; border-radius: 6px; background: #38bdf8; color: #082f49; font-weight: 600; cursor: pointer; margin: 8px 4px 16px 0; }
+        pre { background: #020617; border: 1px solid #1e293b; padding: 10px; border-radius: 6px; max-height: 220px; overflow-y: auto; font-size: 12px; }
+    </style>
+</head>
+<body>
+    <h2>rocc-webrtc-sdk Browser Interop (Chrome &lt;-&gt; Native C++ SDK)</h2>
+    <p>1. Paste the JSON Offer printed by <code>rocc_browser_interop</code>:</p>
+    <textarea id="offerBox" rows="5" placeholder='{"type":"offer","sdp":"...","candidates":[...]}'></textarea>
+    <button onclick="acceptOffer()">Accept Offer &amp; Generate Answer</button>
+
+    <p>2. Copy this Answer JSON back into <code>rocc_browser_interop</code>:</p>
+    <textarea id="answerBox" rows="4" readonly></textarea>
+
+    <p>3. DataChannel Messaging:</p>
+    <input id="msgInput" type="text" placeholder="Type message to send to C++ SDK">
+    <button onclick="sendMsg()">Send DataChannel Message</button>
+    <pre id="logBox"></pre>
+
+    <script>
+        let pc = null;
+        let dc = null;
+        const log = (m) => { document.getElementById('logBox').textContent += m + '\n'; };
+
+        async function acceptOffer() {
+            const bundle = JSON.parse(document.getElementById('offerBox').value.trim());
+            pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+            pc.onconnectionstatechange = () => log('ConnectionState: ' + pc.connectionState);
+            pc.ondatachannel = (ev) => {
+                dc = ev.channel;
+                dc.onopen = () => log('DataChannel open: ' + dc.label);
+                dc.onmessage = (m) => log('Native SDK -> ' + m.data);
+            };
+            await pc.setRemoteDescription({ type: 'offer', sdp: bundle.sdp });
+            for (const c of (bundle.candidates || [])) {
+                await pc.addIceCandidate(c);
+            }
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            await new Promise((resolve) => {
+                if (pc.iceGatheringState === 'complete') return resolve();
+                pc.onicegatheringstatechange = () => {
+                    if (pc.iceGatheringState === 'complete') resolve();
+                };
+                setTimeout(resolve, 2000);
+            });
+            document.getElementById('answerBox').value = JSON.stringify({
+                type: 'answer',
+                sdp: pc.localDescription.sdp
+            });
+            log('Answer ready - paste into terminal.');
+        }
+
+        function sendMsg() {
+            const v = document.getElementById('msgInput').value;
+            if (dc && dc.readyState === 'open' && v) {
+                dc.send(v);
+                log('Browser -> ' + v);
+            }
+        }
+    </script>
+</body>
+</html>

@@ -2,6 +2,8 @@
 .env
 .env.local
 build/
+build*/
+examples/*/build/
 bin/
 obj/
 *.exe
@@ -16,7 +18,10 @@ obj/
 
 # WebRTC SDK Precompiled binaries (large binaries)
 third_party/webrtc/
+third_party/libwebrtc/
 third_party/nlohmann/
+third_party/googletest/
+examples/*/third_party/
 
 # IDE & OS files
 .DS_Store

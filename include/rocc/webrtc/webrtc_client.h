@@ -1,0 +1,65 @@
+#pragma once
+
+/**
+ * @file webrtc_client.h
+ * @brief Top-level SDK entry point managing shared WebRTC threads, factory, and PeerConnections.
+ */
+
+#include "rocc/webrtc/peer/peer_connection.h"
+#include "rocc/webrtc/peer/peer_connection_config.h"
+#include "rocc/webrtc/peer/peer_connection_observer.h"
+#include "rocc/webrtc/webrtc_config.h"
+#include "rocc/webrtc/webrtc_error.h"
+#include "rocc/webrtc/webrtc_export.h"
+
+#include <cstddef>
+#include <memory>
+
+namespace webrtc {
+class PeerConnectionFactoryInterface;
+}  // namespace webrtc
+
+namespace rocc::webrtc {
+
+/**
+ * @brief Owns the libwebrtc PeerConnectionFactory and internal execution threads.
+ *
+ * Typical lifecycle:
+ *   auto client = WebRtcClient::Create(config);
+ *   auto err = client->Initialize();
+ *   auto pc = client->CreatePeerConnection(pc_cfg, observer);
+ *   ...
+ *   client->Shutdown();
+ */
+class ROCC_WEBRTC_API WebRtcClient {
+public:
+    class Impl;
+
+    ~WebRtcClient();
+
+    WebRtcClient(const WebRtcClient&) = delete;
+    WebRtcClient& operator=(const WebRtcClient&) = delete;
+    WebRtcClient(WebRtcClient&&) = delete;
+    WebRtcClient& operator=(WebRtcClient&&) = delete;
+
+    [[nodiscard]] static std::unique_ptr<WebRtcClient> Create(const WebRtcClientConfig& config = {});
+
+    [[nodiscard]] Error Initialize();
+    void Shutdown();
+
+    [[nodiscard]] Result<std::shared_ptr<PeerConnection>> CreatePeerConnection(
+        const PeerConnectionConfig& config,
+        std::shared_ptr<PeerConnectionObserver> observer = nullptr);
+
+    [[nodiscard]] bool IsInitialized() const noexcept;
+    [[nodiscard]] size_t ActivePeerConnectionCount() const noexcept;
+
+    [[nodiscard]] ::webrtc::PeerConnectionFactoryInterface* NativeFactoryHandle() const noexcept;
+
+private:
+    explicit WebRtcClient(const WebRtcClientConfig& config);
+
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rocc::webrtc

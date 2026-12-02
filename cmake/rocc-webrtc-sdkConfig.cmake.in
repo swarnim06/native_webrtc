@@ -1,0 +1,17 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/rocc-webrtc-sdkTargets.cmake")
+
+if(TARGET rocc::webrtc_shared AND NOT TARGET rocc::webrtc)
+    add_library(rocc::webrtc INTERFACE IMPORTED)
+    set_target_properties(rocc::webrtc PROPERTIES
+        INTERFACE_LINK_LIBRARIES "rocc::webrtc_shared"
+    )
+elseif(TARGET rocc::webrtc_static AND NOT TARGET rocc::webrtc AND TARGET LibWebRTC::LibWebRTC)
+    add_library(rocc::webrtc INTERFACE IMPORTED)
+    set_target_properties(rocc::webrtc PROPERTIES
+        INTERFACE_LINK_LIBRARIES "rocc::webrtc_static"
+    )
+endif()
+
+check_required_components(rocc-webrtc-sdk)

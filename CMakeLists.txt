@@ -1,300 +1,123 @@
-cmake_minimum_required(VERSION 3.16)
-project(NativeWebRtcClient LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.21)
+project(rocc_webrtc_sdk VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Add Homebrew search paths on macOS
 if(APPLE)
     list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew" "/usr/local")
 endif()
 
-# ==============================================================================
-# Configuration Options
-# ==============================================================================
-option(ENABLE_UI "Build with Win32 UI video display (Windows only, disable for headless mode)" ON)
-set(WEBRTC_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc" CACHE PATH "Path to precompiled libwebrtc SDK directory")
+option(ROCC_BUILD_STATIC "Build static rocc_webrtc_static library" ON)
+option(ROCC_BUILD_SHARED "Build shared rocc_webrtc_shared library" ON)
+option(ROCC_BUILD_TESTS "Build GoogleTest unit and integration suite" ON)
+option(ROCC_BUILD_EXAMPLES "Build example applications (including examples/rocc_agent)" OFF)
+option(ROCC_ENABLE_SANITIZERS "Enable ASan/UBSan on non-MSVC targets" OFF)
 
-# ==============================================================================
-# Platform Definitions & Compiler Flags
-# ==============================================================================
-if(WIN32)
-    # Critical WebRTC flags for Windows MSVC:
-    # 1. WEBRTC_WIN: Required for WebRTC platform abstraction layers.
-    # 2. NOMINMAX & WIN32_LEAN_AND_MEAN: Prevent Windows.h from defining min/max macros that break std::min/std::max.
-    # 3. _ITERATOR_DEBUG_LEVEL=0: WebRTC precompiled static binaries (e.g. from Shiguredo)
-    #    are almost universally compiled with _ITERATOR_DEBUG_LEVEL=0. Mixing IDL levels causes link-time mismatch errors (LNK2038).
-    # 4. _CRT_SECURE_NO_WARNINGS: Suppress MSVC deprecation warnings for standard C functions.
-    add_compile_definitions(
-        WEBRTC_WIN
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-        _CRT_SECURE_NO_WARNINGS
-    )
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-    if(MSVC)
-        # Match runtime library to your libwebrtc build (Typically /MT for static standalone WebRTC builds or /MD for dynamic)
-        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
-        # Enable multi-processor compilation and standards conformance
-        add_compile_options(/MP /permissive- /utf-8)
-    endif()
-elseif(APPLE)
-    # Critical WebRTC flags for macOS:
-    add_compile_definitions(
-        WEBRTC_POSIX
-        WEBRTC_MAC
-    )
-    add_compile_options(
-        -fvisibility=hidden 
-        -Wno-deprecated-declarations 
-        -Wno-nullability-completeness
-        -include ${CMAKE_CURRENT_SOURCE_DIR}/include/mac_libcxx_abi.h
-    )
-    if(EXISTS "/opt/homebrew/opt/openssl@3")
-        set(OPENSSL_ROOT_DIR "/opt/homebrew/opt/openssl@3")
-    endif()
-endif()
+include(PlatformConfig)
+include(CompilerOptions)
+include(Sanitizers)
+include(WebRtcDependency)
+include(ExportTargets)
+include(Packaging)
 
-# ==============================================================================
-# Dependency Resolution: WebRTC Precompiled SDK
-# ==============================================================================
-# Expected directory layout for WEBRTC_ROOT_DIR:
-#   WEBRTC_ROOT_DIR/
-#     ├── include/             (webrtc headers, e.g., api/, rtc_base/, etc.)
-#     │     └── third_party/   (abseil-cpp, libyuv, etc.)
-#     └── lib/
-#           └── webrtc.lib (Windows) or libwebrtc.a (macOS)
-
-find_path(WEBRTC_INCLUDE_DIR
-    NAMES "api/peer_connection_interface.h"
-    PATHS "${WEBRTC_ROOT_DIR}/include"
-    DOC "WebRTC headers directory"
+set(ROCC_WEBRTC_PUBLIC_CORE_SOURCES
+    src/common/logger.cpp
+    src/core/sdk_context.cpp
+    src/core/webrtc_client.cpp
+    src/core/webrtc_types.cpp
+    src/core/webrtc_version.cpp
+    src/peer/peer_connection.cpp
 )
 
-find_library(WEBRTC_LIBRARY
-    NAMES webrtc libwebrtc
-    PATHS 
-        "${WEBRTC_ROOT_DIR}/lib"
-        "${WEBRTC_ROOT_DIR}/lib/x64/$<CONFIG>"
-        "${WEBRTC_ROOT_DIR}/obj"
-    DOC "WebRTC static library"
-)
-
-# ==============================================================================
-# Dependencies: Boost (Beast/Asio), OpenSSL & nlohmann_json
-# ==============================================================================
-find_package(Boost 1.70 REQUIRED COMPONENTS system)
-find_package(nlohmann_json CONFIG QUIET)
-find_path(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR
-    NAMES "nlohmann/json.hpp"
-    PATHS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann/include"
-)
-if(UNIX AND NOT APPLE)
-    find_package(OpenSSL REQUIRED)
-endif()
-
-# ==============================================================================
-# Target Definition
-# ==============================================================================
-set(CORE_SOURCES
-    src/rocc_protocol.cpp
-    src/peer_session.cpp
-    src/capture_source.cpp
-    src/webrtc_client.cpp
-    src/vcm_capturer.cpp
-    src/video_renderer.cpp
-    src/signaling_client.cpp
+set(ROCC_WEBRTC_ADAPTER_SOURCES
+    src/signaling/sdp_ice_utils.cpp
+    src/adapters/libwebrtc/native_bridge.cpp
+    src/adapters/libwebrtc/peer/native_observer_bridge.cpp
 )
 
 if(APPLE)
-    list(APPEND CORE_SOURCES
-        src/signaling_macos.mm
-        src/capture_macos.mm
-        src/codec_factory_macos.mm
-    )
-    list(APPEND HEADERS
-        include/signaling_macos.h
-        include/capture_macos.h
-        include/codec_factory_macos.h
-    )
+    list(APPEND ROCC_WEBRTC_ADAPTER_SOURCES src/platform/macos/mac_codec_factory.mm)
     set_source_files_properties(
-        src/signaling_macos.mm
-        src/capture_macos.mm
-        src/codec_factory_macos.mm
+        src/platform/macos/mac_codec_factory.mm
         PROPERTIES COMPILE_FLAGS "-x objective-c++ -fobjc-arc"
     )
-elseif(WIN32)
-    list(APPEND CORE_SOURCES src/signaling_winhttp.cpp)
-    list(APPEND HEADERS include/signaling_winhttp.h)
-endif()
-
-set(SOURCES
-    src/main.cpp
-    ${CORE_SOURCES}
-)
-
-set(HEADERS
-    include/rocc_signaling_types.h
-    include/rocc_protocol.h
-    include/peer_session.h
-    include/capture_source.h
-    include/webrtc_client.h
-    include/vcm_capturer.h
-    include/video_renderer.h
-    include/signaling_client.h
-)
-
-if(WIN32 AND ENABLE_UI)
-    list(APPEND SOURCES src/win32_window.cpp)
-    list(APPEND HEADERS include/win32_window.h)
-    add_compile_definitions(ENABLE_WIN32_UI=1)
-else()
-    add_compile_definitions(ENABLE_WIN32_UI=0)
-endif()
-
-add_executable(NativeWebRtcClient ${SOURCES} ${HEADERS})
-
-target_include_directories(NativeWebRtcClient PRIVATE
-    include
-    ${WEBRTC_INCLUDE_DIR}
-    ${WEBRTC_INCLUDE_DIR}/third_party/abseil-cpp
-    ${WEBRTC_INCLUDE_DIR}/third_party/libyuv/include
-    ${Boost_INCLUDE_DIRS}
-)
-
-if(APPLE)
-    target_include_directories(NativeWebRtcClient PRIVATE
-        ${WEBRTC_INCLUDE_DIR}/sdk/objc
-        ${WEBRTC_INCLUDE_DIR}/sdk/objc/base
-        /opt/homebrew/include
-        /usr/local/include
-    )
-    target_link_directories(NativeWebRtcClient PRIVATE
-        /opt/homebrew/lib
-        /usr/local/lib
+    # Apply Chromium libc++ ABI namespace bridge strictly to adapter translation units.
+    set_source_files_properties(
+        ${ROCC_WEBRTC_ADAPTER_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/common/abi_compat.h"
     )
 endif()
 
-# ==============================================================================
-# Link Libraries
-# ==============================================================================
-if(WIN32)
-    set(WEBRTC_WIN_SYS_LIBS
-        ws2_32.lib        # Winsock networking
-        secur32.lib       # Security / TLS
-        crypt32.lib       # Windows Cryptography API
-        iphlpapi.lib      # IP Helper API (network adapter discovery)
-        dmoguids.lib      # DirectX Media Objects GUIDs
-        wmcodecdsuuid.lib # Windows Media Codec UUIDs
-        amstrmid.lib      # ActiveMovie stream interfaces
-        msdmo.lib         # DMO runtime
-        strmiids.lib      # DirectShow filter & interface GUIDs
-        d3d11.lib         # Direct3D 11 (hardware acceleration / capture)
-        dxgi.lib          # DirectX Graphics Infrastructure
-        user32.lib        # Win32 Windowing & messages
-        gdi32.lib         # Win32 GDI (used by renderer/window)
-        winmm.lib         # Windows Multimedia timer & audio
-        winhttp.lib       # Native Windows Schannel WebSocket client
+function(rocc_configure_sdk_target target_name is_shared)
+    target_sources(${target_name} PRIVATE
+        ${ROCC_WEBRTC_PUBLIC_CORE_SOURCES}
+        ${ROCC_WEBRTC_ADAPTER_SOURCES}
     )
 
-    target_link_libraries(NativeWebRtcClient PRIVATE
-        ${WEBRTC_LIBRARY}
-        ${WEBRTC_WIN_SYS_LIBS}
-        Boost::system
+    target_include_directories(${target_name}
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-elseif(APPLE)
-    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
-    find_library(AVFOUNDATION_FRAMEWORK AVFoundation REQUIRED)
-    find_library(COREAUDIO_FRAMEWORK CoreAudio REQUIRED)
-    find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
-    find_library(COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
-    find_library(COREMEDIA_FRAMEWORK CoreMedia REQUIRED)
-    find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
-    find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
-    find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
-    find_library(IOSURFACE_FRAMEWORK IOSurface REQUIRED)
-    find_library(METAL_FRAMEWORK Metal REQUIRED)
-    find_library(METALKIT_FRAMEWORK MetalKit REQUIRED)
-    find_library(SCREENCAPTUREKIT_FRAMEWORK ScreenCaptureKit REQUIRED)
-    find_library(VIDEOTOOLBOX_FRAMEWORK VideoToolbox REQUIRED)
-    find_library(SECURITY_FRAMEWORK Security REQUIRED)
-    find_library(SYSTEMCONFIGURATION_FRAMEWORK SystemConfiguration REQUIRED)
 
-    target_link_libraries(NativeWebRtcClient PRIVATE
-        ${WEBRTC_LIBRARY}
-        ${FOUNDATION_FRAMEWORK}
-        ${APPKIT_FRAMEWORK}
-        ${QUARTZCORE_FRAMEWORK}
-        ${IOSURFACE_FRAMEWORK}
-        ${METAL_FRAMEWORK}
-        ${METALKIT_FRAMEWORK}
-        ${AVFOUNDATION_FRAMEWORK}
-        ${COREAUDIO_FRAMEWORK}
-        ${AUDIOTOOLBOX_FRAMEWORK}
-        ${COREVIDEO_FRAMEWORK}
-        ${COREMEDIA_FRAMEWORK}
-        ${COREGRAPHICS_FRAMEWORK}
-        ${SCREENCAPTUREKIT_FRAMEWORK}
-        ${VIDEOTOOLBOX_FRAMEWORK}
-        ${SECURITY_FRAMEWORK}
-        ${SYSTEMCONFIGURATION_FRAMEWORK}
-        Boost::system
-        pthread
-        dl
+    if(is_shared)
+        target_compile_definitions(${target_name} PRIVATE ROCC_WEBRTC_EXPORTS)
+    else()
+        target_compile_definitions(${target_name} PUBLIC ROCC_WEBRTC_STATIC)
+    endif()
+
+    rocc_apply_compiler_options(${target_name})
+    rocc_apply_platform_options(${target_name})
+    rocc_apply_sanitizers(${target_name})
+
+    # LibWebRTC is linked strictly PRIVATE so no libwebrtc headers/macros leak to consumers.
+    target_link_libraries(${target_name} PRIVATE LibWebRTC::LibWebRTC)
+endfunction()
+
+if(ROCC_BUILD_STATIC)
+    add_library(rocc_webrtc_static STATIC)
+    rocc_configure_sdk_target(rocc_webrtc_static FALSE)
+    set_target_properties(rocc_webrtc_static PROPERTIES
+        OUTPUT_NAME rocc_webrtc
+        EXPORT_NAME webrtc_static
     )
-    target_link_options(NativeWebRtcClient PRIVATE "-Wl,-ObjC")
+    add_library(rocc::webrtc_static ALIAS rocc_webrtc_static)
 endif()
 
-if(UNIX AND NOT APPLE AND OpenSSL_FOUND)
-    target_link_libraries(NativeWebRtcClient PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    target_include_directories(NativeWebRtcClient PRIVATE ${OPENSSL_INCLUDE_DIR})
-    target_compile_definitions(NativeWebRtcClient PRIVATE HAVE_OPENSSL=1)
-endif()
-
-if(TARGET nlohmann_json::nlohmann_json)
-    target_link_libraries(NativeWebRtcClient PRIVATE nlohmann_json::nlohmann_json)
-elseif(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR)
-    target_include_directories(NativeWebRtcClient PRIVATE ${NLOHMANN_JSON_FALLBACK_INCLUDE_DIR})
-endif()
-
-enable_testing()
-add_executable(RoccUnitTests
-    tests/rocc_unit_tests.cpp
-    src/rocc_protocol.cpp
-    src/peer_session.cpp
-)
-target_include_directories(RoccUnitTests PRIVATE
-    include
-    ${WEBRTC_INCLUDE_DIR}
-    ${WEBRTC_INCLUDE_DIR}/third_party/abseil-cpp
-)
-if(APPLE)
-    target_include_directories(RoccUnitTests PRIVATE
-        /opt/homebrew/include
-        /usr/local/include
+if(ROCC_BUILD_SHARED)
+    add_library(rocc_webrtc_shared SHARED)
+    rocc_configure_sdk_target(rocc_webrtc_shared TRUE)
+    set_target_properties(rocc_webrtc_shared PROPERTIES
+        OUTPUT_NAME rocc_webrtc
+        EXPORT_NAME webrtc_shared
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
     )
-    target_link_libraries(RoccUnitTests PRIVATE
-        ${WEBRTC_LIBRARY}
-        ${FOUNDATION_FRAMEWORK}
-        ${AVFOUNDATION_FRAMEWORK}
-        ${COREAUDIO_FRAMEWORK}
-        ${AUDIOTOOLBOX_FRAMEWORK}
-        ${COREVIDEO_FRAMEWORK}
-        ${COREMEDIA_FRAMEWORK}
-        ${COREGRAPHICS_FRAMEWORK}
-        ${SECURITY_FRAMEWORK}
-        ${SYSTEMCONFIGURATION_FRAMEWORK}
-        pthread
-        dl
-    )
-elseif(WIN32)
-    target_link_libraries(RoccUnitTests PRIVATE ${WEBRTC_LIBRARY} ${WEBRTC_WIN_SYS_LIBS})
+    add_library(rocc::webrtc_shared ALIAS rocc_webrtc_shared)
 endif()
-if(TARGET nlohmann_json::nlohmann_json)
-    target_link_libraries(RoccUnitTests PRIVATE nlohmann_json::nlohmann_json)
-elseif(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR)
-    target_include_directories(RoccUnitTests PRIVATE ${NLOHMANN_JSON_FALLBACK_INCLUDE_DIR})
-endif()
-add_test(NAME RoccUnitTests COMMAND RoccUnitTests)
 
+if(TARGET rocc_webrtc_static)
+    add_library(rocc::webrtc ALIAS rocc_webrtc_static)
+elseif(TARGET rocc_webrtc_shared)
+    add_library(rocc::webrtc ALIAS rocc_webrtc_shared)
+endif()
+
+rocc_configure_install()
+
+if(ROCC_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(ROCC_BUILD_EXAMPLES)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/browser_interop/CMakeLists.txt")
+        add_subdirectory(examples/browser_interop)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/rocc_agent/CMakeLists.txt")
+        add_subdirectory(examples/rocc_agent)
+    endif()
+endif()

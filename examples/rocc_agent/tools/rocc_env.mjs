@@ -38,7 +38,9 @@ function parseEnvFile(filePath) {
 export function loadRoccDotEnv() {
     const loadedFrom = [];
     const localEnv = path.join(ROOT_DIR, '.env');
+    const repoRootEnv = path.resolve(ROOT_DIR, '..', '..', '.env');
     if (parseEnvFile(localEnv)) loadedFrom.push(localEnv);
+    if (parseEnvFile(repoRootEnv)) loadedFrom.push(repoRootEnv);
     if (parseEnvFile(FALLBACK_PLAYWRIGHT_ENV)) loadedFrom.push(FALLBACK_PLAYWRIGHT_ENV);
     return loadedFrom;
 }

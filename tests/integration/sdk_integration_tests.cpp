@@ -1,0 +1,254 @@
+#include <gtest/gtest.h>
+
+#include "rocc/webrtc/webrtc.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace rocc::webrtc;
+
+class LoopbackObserver : public PeerConnectionObserver {
+public:
+    void SetRemotePeer(std::weak_ptr<PeerConnection> remote) {
+        std::lock_guard<std::mutex> lock(mu_);
+        remote_ = std::move(remote);
+    }
+
+    void OnIceCandidate(const IceCandidate& candidate) override {
+        std::weak_ptr<PeerConnection> target;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            target = remote_;
+        }
+        if (auto peer = target.lock()) {
+            (void)peer->AddIceCandidate(candidate);
+        }
+    }
+
+    void OnConnectionStateChanged(PeerConnectionState state) override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            state_ = state;
+        }
+        cv_.notify_all();
+    }
+
+    void OnDataChannelStateChanged(const std::string& label, bool is_open) override {
+        if (label == "interop" && is_open) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                dc_open_ = true;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    void OnDataChannelMessage(const std::string& label, const std::string& message) override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            messages_.emplace_back(label + ":" + message);
+        }
+        cv_.notify_all();
+    }
+
+    bool WaitConnected(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout, [&]() {
+            return state_ == PeerConnectionState::Connected;
+        });
+    }
+
+    bool WaitDataChannelOpen(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout, [&]() { return dc_open_; });
+    }
+
+    bool WaitMessage(const std::string& expected, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout, [&]() {
+            for (const auto& m : messages_) {
+                if (m == expected) return true;
+            }
+            return false;
+        });
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::weak_ptr<PeerConnection> remote_;
+    PeerConnectionState state_{PeerConnectionState::New};
+    bool dc_open_{false};
+    std::vector<std::string> messages_;
+};
+
+class CountingObserver : public PeerConnectionObserver {
+public:
+    explicit CountingObserver(std::atomic<int>& counter) : counter_(counter) {}
+
+    void OnSignalingStateChanged(SignalingState) override { ++counter_; }
+    void OnIceConnectionStateChanged(IceConnectionState) override { ++counter_; }
+    void OnConnectionStateChanged(PeerConnectionState) override { ++counter_; }
+    void OnIceCandidate(const IceCandidate&) override { ++counter_; }
+
+private:
+    std::atomic<int>& counter_;
+};
+
+TEST(SdkIntegrationTest, RepeatedInitializeAndShutdownWithLogSink) {
+    for (int i = 0; i < 3; ++i) {
+        std::atomic<int> log_count{0};
+        WebRtcClientConfig cfg;
+        cfg.log.min_level = LogLevel::Debug;
+        cfg.log.sink = [&](LogLevel, const std::string&) { ++log_count; };
+
+        auto client = WebRtcClient::Create(cfg);
+        ASSERT_TRUE(client->Initialize().ok());
+        EXPECT_TRUE(client->IsInitialized());
+        EXPECT_EQ(client->ActivePeerConnectionCount(), 0u);
+        client->Shutdown();
+        EXPECT_FALSE(client->IsInitialized());
+        EXPECT_GT(log_count.load(), 0);
+    }
+}
+
+TEST(SdkIntegrationTest, LoopbackOfferAnswerIceExchangeAndIceRestart) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::Warning;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<LoopbackObserver>();
+    auto obs2 = std::make_shared<LoopbackObserver>();
+
+    auto r1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1);
+    auto r2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2);
+    ASSERT_TRUE(r1.ok());
+    ASSERT_TRUE(r2.ok());
+    auto pc1 = r1.value();
+    auto pc2 = r2.value();
+    EXPECT_EQ(client->ActivePeerConnectionCount(), 2u);
+
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    ASSERT_TRUE(pc1->CreateDataChannel("interop").ok());
+
+    // 1. Create Offer on pc1
+    std::promise<Result<SessionDescription>> offer_p;
+    auto offer_f = offer_p.get_future();
+    pc1->CreateOffer([&](Result<SessionDescription> res) { offer_p.set_value(std::move(res)); });
+    auto offer_res = offer_f.get();
+    ASSERT_TRUE(offer_res.ok()) << offer_res.error().message;
+
+    auto extract_ufrag = [](const std::string& sdp) {
+        auto pos = sdp.find("a=ice-ufrag:");
+        if (pos == std::string::npos) return std::string{};
+        auto end = sdp.find('\n', pos);
+        return sdp.substr(pos, end - pos);
+    };
+    const std::string initial_ufrag = extract_ufrag(offer_res.value().sdp);
+
+    // 2. Apply Offer locally & remotely
+    {
+        std::promise<Error> p1, p2;
+        auto f1 = p1.get_future();
+        auto f2 = p2.get_future();
+        pc1->SetLocalDescription(offer_res.value(), [&](Error e) { p1.set_value(std::move(e)); });
+        pc2->SetRemoteDescription(offer_res.value(), [&](Error e) { p2.set_value(std::move(e)); });
+        ASSERT_TRUE(f1.get().ok());
+        ASSERT_TRUE(f2.get().ok());
+    }
+
+    // 3. Create Answer on pc2 and apply both sides
+    std::promise<Result<SessionDescription>> ans_p;
+    auto ans_f = ans_p.get_future();
+    pc2->CreateAnswer([&](Result<SessionDescription> res) { ans_p.set_value(std::move(res)); });
+    auto ans_res = ans_f.get();
+    ASSERT_TRUE(ans_res.ok()) << ans_res.error().message;
+
+    {
+        std::promise<Error> p1, p2;
+        auto f1 = p1.get_future();
+        auto f2 = p2.get_future();
+        pc2->SetLocalDescription(ans_res.value(), [&](Error e) { p2.set_value(std::move(e)); });
+        pc1->SetRemoteDescription(ans_res.value(), [&](Error e) { p1.set_value(std::move(e)); });
+        ASSERT_TRUE(f2.get().ok());
+        ASSERT_TRUE(f1.get().ok());
+    }
+
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs1->WaitDataChannelOpen(std::chrono::seconds(5)));
+
+    // 4. Verify DataChannel traffic
+    ASSERT_TRUE(pc1->SendData("interop", "ping").ok());
+    ASSERT_TRUE(obs2->WaitMessage("interop:ping", std::chrono::seconds(5)));
+
+    // 5. Verify ICE restart changes ice-ufrag
+    ASSERT_TRUE(pc1->RestartIce().ok());
+    std::promise<Result<SessionDescription>> restart_p;
+    auto restart_f = restart_p.get_future();
+    pc1->CreateOffer(
+        [&](Result<SessionDescription> res) { restart_p.set_value(std::move(res)); },
+        /*ice_restart=*/true);
+    auto restart_res = restart_f.get();
+    ASSERT_TRUE(restart_res.ok());
+    EXPECT_NE(extract_ufrag(restart_res.value().sdp), initial_ufrag);
+
+    pc1->Close();
+    pc2->Close();
+    EXPECT_EQ(client->ActivePeerConnectionCount(), 0u);
+    client->Shutdown();
+}
+
+TEST(SdkIntegrationTest, NoCallbacksAfterObserverDestroyedAndCleanShutdown) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    std::atomic<int> callback_count{0};
+    auto obs = std::make_shared<CountingObserver>(callback_count);
+    auto pc_res = client->CreatePeerConnection(PeerConnectionConfig{}, obs);
+    ASSERT_TRUE(pc_res.ok());
+    auto pc = pc_res.value();
+
+    auto extra1 = client->CreatePeerConnection(PeerConnectionConfig{});
+    auto extra2 = client->CreatePeerConnection(PeerConnectionConfig{});
+    ASSERT_TRUE(extra1.ok());
+    ASSERT_TRUE(extra2.ok());
+    EXPECT_EQ(client->ActivePeerConnectionCount(), 3u);
+
+    // Drop observer before triggering SDP & Close.
+    obs.reset();
+    const int count_at_drop = callback_count.load();
+
+    ASSERT_TRUE(pc->CreateDataChannel("dc").ok());
+    std::promise<Result<SessionDescription>> offer_p;
+    auto offer_f = offer_p.get_future();
+    pc->CreateOffer([&](Result<SessionDescription> res) { offer_p.set_value(std::move(res)); });
+    auto offer_res = offer_f.get();
+    ASSERT_TRUE(offer_res.ok());
+
+    std::promise<Error> set_p;
+    auto set_f = set_p.get_future();
+    pc->SetLocalDescription(offer_res.value(), [&](Error e) { set_p.set_value(std::move(e)); });
+    ASSERT_TRUE(set_f.get().ok());
+
+    client->Shutdown();
+    EXPECT_EQ(callback_count.load(), count_at_drop);
+    EXPECT_TRUE(pc->IsClosed());
+    EXPECT_TRUE(extra1.value()->IsClosed());
+    EXPECT_TRUE(extra2.value()->IsClosed());
+    EXPECT_EQ(client->ActivePeerConnectionCount(), 0u);
+}
+
+}  // namespace

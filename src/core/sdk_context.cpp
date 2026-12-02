@@ -1,0 +1,129 @@
+#include "core/sdk_context.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace rocc::webrtc {
+Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
+    internal::RoccNativeFactory* factory,
+    const PeerConnectionConfig& config,
+    std::shared_ptr<PeerConnectionObserver> observer);
+}  // namespace rocc::webrtc
+
+namespace rocc::webrtc::internal {
+namespace {
+
+void ForwardNativeLog(void* ctx, int level, const char* msg) {
+    auto* logger = static_cast<SdkLogger*>(ctx);
+    if (logger && msg) {
+        logger->Log(static_cast<LogLevel>(level), msg);
+    }
+}
+
+}  // namespace
+
+SdkContext::SdkContext(WebRtcClientConfig config)
+    : config_(std::move(config)),
+      logger_(std::make_shared<SdkLogger>(config_.log)) {}
+
+SdkContext::~SdkContext() {
+    Shutdown();
+}
+
+Error SdkContext::Initialize() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (native_factory_) {
+        return Error::Make(ErrorCode::AlreadyInitialized, "WebRtcClient already initialized");
+    }
+
+    char err_buf[512] = {0};
+    native_factory_ = NativeFactory_Create(
+        config_.enable_audio,
+        config_.enable_video,
+        config_.prefer_hardware_codecs,
+        &ForwardNativeLog,
+        logger_.get(),
+        err_buf,
+        sizeof(err_buf));
+
+    if (!native_factory_) {
+        return Error::Make(ErrorCode::InternalError, err_buf);
+    }
+    return Error::Ok();
+}
+
+void SdkContext::Shutdown() {
+    std::vector<std::shared_ptr<PeerConnection>> active_peers;
+    {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        for (const auto& wp : peers_) {
+            if (auto sp = wp.lock()) {
+                active_peers.push_back(std::move(sp));
+            }
+        }
+        peers_.clear();
+    }
+
+    for (const auto& pc : active_peers) {
+        if (pc) pc->Close();
+    }
+    active_peers.clear();
+
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (native_factory_) {
+        NativeFactory_Destroy(native_factory_);
+        native_factory_ = nullptr;
+    }
+}
+
+Result<std::shared_ptr<PeerConnection>> SdkContext::CreatePeerConnection(
+    const PeerConnectionConfig& config,
+    std::shared_ptr<PeerConnectionObserver> observer) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Result<std::shared_ptr<PeerConnection>>::Err(
+            ErrorCode::NotInitialized,
+            "WebRtcClient must be initialized before CreatePeerConnection");
+    }
+
+    auto pc_res = CreatePeerConnectionInstance(native_factory_, config, std::move(observer));
+    if (!pc_res.ok()) {
+        return pc_res;
+    }
+
+    auto pc = pc_res.value();
+    {
+        std::lock_guard<std::mutex> peers_lock(peers_mutex_);
+        peers_.erase(
+            std::remove_if(peers_.begin(), peers_.end(), [](const std::weak_ptr<PeerConnection>& w) {
+                auto s = w.lock();
+                return !s || s->IsClosed();
+            }),
+            peers_.end());
+        peers_.push_back(pc);
+    }
+    return Result<std::shared_ptr<PeerConnection>>::Ok(std::move(pc));
+}
+
+bool SdkContext::IsInitialized() const noexcept {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return native_factory_ != nullptr;
+}
+
+size_t SdkContext::ActivePeerConnectionCount() const noexcept {
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    size_t count = 0;
+    for (const auto& wp : peers_) {
+        if (auto sp = wp.lock()) {
+            if (!sp->IsClosed()) ++count;
+        }
+    }
+    return count;
+}
+
+::webrtc::PeerConnectionFactoryInterface* SdkContext::NativeFactoryHandle() const noexcept {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return NativeFactory_Raw(native_factory_);
+}
+
+}  // namespace rocc::webrtc::internal
