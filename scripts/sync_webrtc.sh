@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Downloads pinned prebuilt libwebrtc (Shiguredo m157.8103.4.0) for macOS arm64 / Linux x64.
+# Downloads pinned prebuilt libwebrtc (Shiguredo m155.8059.1.0) for macOS arm64 / Linux x64.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET_DIR="${ROOT_DIR}/third_party/webrtc"
-RELEASE_TAG="m157.8103.4.0"
+RELEASE_TAG="m155.8059.1.0"
 
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"

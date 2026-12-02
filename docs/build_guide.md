@@ -8,7 +8,7 @@ By default, `ROCC_BUILD_EXAMPLES=OFF`, so configuring and building the root proj
 # 1. Install build tools & GoogleTest
 brew install cmake googletest
 
-# 2. Fetch pinned prebuilt libwebrtc (M157.8103.4.0) if not already in third_party/webrtc/
+# 2. Fetch pinned prebuilt libwebrtc (M155.8059.1.0) if not already in third_party/webrtc/
 ./scripts/sync_webrtc.sh
 
 # 3. Configure, build (static + shared), and run tests
@@ -26,7 +26,7 @@ ctest --preset linux-x64-release
 ```
 
 ```powershell
-# Windows x64: download prebuilt webrtc.windows_x86_64.zip into third_party\webrtc and build + test
+# Windows x64: download prebuilt webrtc.windows_x86_64.zip (m155.8059.1.0) into third_party\webrtc and build + test
 .\scripts\build_sdk.ps1
 
 # Or step by step:

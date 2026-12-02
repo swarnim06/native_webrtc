@@ -40,7 +40,17 @@ if (-not (Get-Command "cmake" -ErrorAction SilentlyContinue)) {
     throw "CMake not found in PATH. Run from Developer PowerShell for Visual Studio or install CMake."
 }
 
+$versionsFile = Join-Path $rootDir "third_party\webrtc\VERSIONS"
+$expectedVersion = "WEBRTC_BUILD_VERSION=155.8059.1.0"
+$hadExpectedVersion = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^$([regex]::Escape($expectedVersion))$" -Quiet)
+
 & (Join-Path $scriptDir "sync_webrtc.ps1") -Force:$ForceWebRtcDownload
+
+$windowsBuildDir = Join-Path $rootDir "build\windows-x64-release"
+if ((-not $hadExpectedVersion) -and (Test-Path $windowsBuildDir)) {
+    Write-Host "Clearing stale build/windows-x64-release after libwebrtc update..." -ForegroundColor Yellow
+    Remove-Item -Recurse -Force $windowsBuildDir
+}
 
 $examplesFlag = if ($WithExamples) { "ON" } else { "OFF" }
 cmake --preset windows-x64-release "-DROCC_BUILD_EXAMPLES=$examplesFlag"

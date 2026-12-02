@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET_DIR="${PROJECT_ROOT}/third_party/webrtc"
 
-WEBRTC_RELEASE="m157.8103.4.0"
+WEBRTC_RELEASE="m155.8059.1.0"
 ARCH="$(uname -m)"
 
 if [[ "${OSTYPE}" == "darwin"* ]]; then

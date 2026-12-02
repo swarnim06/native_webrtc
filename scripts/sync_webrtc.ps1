@@ -1,5 +1,5 @@
 # ==============================================================================
-# Downloads pinned prebuilt libwebrtc (Shiguredo m157.8103.4.0) for Windows x64.
+# Downloads pinned prebuilt libwebrtc (Shiguredo m155.8059.1.0) for Windows x64.
 # ==============================================================================
 param(
     [switch]$Force
@@ -12,14 +12,26 @@ $rootDir = Split-Path -Parent $scriptDir
 $thirdPartyDir = Join-Path $rootDir "third_party"
 $targetDir = Join-Path $thirdPartyDir "webrtc"
 $webrtcLib = Join-Path $targetDir "lib\webrtc.lib"
+$versionsFile = Join-Path $targetDir "VERSIONS"
 
-if ((-not $Force) -and (Test-Path $webrtcLib)) {
-    Write-Host "Found existing libwebrtc at $webrtcLib (use -Force to re-download)." -ForegroundColor Green
+$expectedBuildVersion = "155.8059.1.0"
+$releaseTag = "m$expectedBuildVersion"
+$archiveName = "webrtc.windows_x86_64.zip"
+
+$versionMatches = $false
+if (Test-Path $versionsFile) {
+    $versionMatches = [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=$([regex]::Escape($expectedBuildVersion))$" -Quiet)
+}
+
+if ((-not $Force) -and (Test-Path $webrtcLib) -and $versionMatches) {
+    Write-Host "Found libwebrtc ($releaseTag) at $webrtcLib (use -Force to re-download)." -ForegroundColor Green
     exit 0
 }
 
-$releaseTag = "m157.8103.4.0"
-$archiveName = "webrtc.windows_x86_64.zip"
+if ((Test-Path $targetDir) -and (-not $versionMatches)) {
+    Write-Host "Existing libwebrtc does not match $releaseTag; replacing with $releaseTag..." -ForegroundColor Yellow
+}
+
 $url = "https://github.com/shiguredo-webrtc-build/webrtc-build/releases/download/$releaseTag/$archiveName"
 
 Write-Host "Downloading $url -> $targetDir" -ForegroundColor Cyan

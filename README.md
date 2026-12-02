@@ -1,6 +1,6 @@
 # ROCC Native C++ WebRTC SDK (`rocc-webrtc-sdk`)
 
-A lightweight, cross-platform C++20 WebRTC SDK built as a thin PImpl abstraction over Google's prebuilt `libwebrtc` (`M157.8103.4.0`), targeting Windows x64, Linux x64, and macOS (Apple Silicon).
+A lightweight, cross-platform C++20 WebRTC SDK built as a thin PImpl abstraction over Google's prebuilt `libwebrtc` (`M155.8059.1.0`), targeting Windows x64, Linux x64, and macOS (Apple Silicon).
 
 The core SDK builds **static (`rocc::webrtc_static`)** and **shared (`rocc::webrtc_shared`)** libraries with zero signaling/WebSocket/UI coupling. Complete consumer applications live separately under [`examples/`](examples/) so they can be built and tested independently (`ROCC_BUILD_EXAMPLES=OFF` by default).
 
@@ -53,7 +53,7 @@ Configuring at the repository root builds **only** the SDK libraries and GoogleT
 # 1. Install dependencies (GoogleTest & CMake)
 brew install cmake googletest
 
-# 2. Fetch prebuilt libwebrtc (M157.8103.4.0) if not already in third_party/webrtc/
+# 2. Fetch prebuilt libwebrtc (M155.8059.1.0) if not already in third_party/webrtc/
 ./scripts/sync_webrtc.sh
 
 # 3. Configure, build (static + shared), and run tests

@@ -19,7 +19,7 @@ inline constexpr int kVersionPatch = 0;
 ROCC_WEBRTC_API const char* GetVersionString() noexcept;
 
 /**
- * @brief Returns the pinned upstream libwebrtc milestone string (e.g. "M157.8103.4.0").
+ * @brief Returns the pinned upstream libwebrtc milestone string (e.g. "M155.8059.1.0").
  */
 ROCC_WEBRTC_API const char* GetLibWebRtcVersionString() noexcept;
 
