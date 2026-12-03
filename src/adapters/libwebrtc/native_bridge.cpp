@@ -22,6 +22,10 @@
 #include "platform/macos/mac_codec_factory.h"
 #endif
 
+#ifdef WEBRTC_WIN
+#include "rtc_base/win32_socket_init.h"
+#endif
+
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -157,6 +161,9 @@ private:
 }  // namespace
 
 struct RoccNativeFactory {
+#ifdef WEBRTC_WIN
+    std::unique_ptr<::webrtc::WinsockInitializer> winsock;
+#endif
     std::unique_ptr<::webrtc::Thread> network_thread;
     std::unique_ptr<::webrtc::Thread> signaling_thread;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
@@ -179,10 +186,20 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                         void* log_ctx,
                                         char* err_buf,
                                         size_t err_cap) {
-    ::webrtc::InitializeSSL();
     auto* f = new RoccNativeFactory();
     f->log_fn = log_fn;
     f->log_ctx = log_ctx;
+
+#ifdef WEBRTC_WIN
+    f->winsock = std::make_unique<::webrtc::WinsockInitializer>();
+    if (f->winsock->error() != 0) {
+        WriteErr(err_buf, err_cap, "WSAStartup failed in WinsockInitializer");
+        NativeFactory_Destroy(f);
+        return nullptr;
+    }
+#endif
+
+    ::webrtc::InitializeSSL();
 
     f->network_thread = ::webrtc::Thread::CreateWithSocketServer();
     if (!f->network_thread || !f->network_thread->SetName("rocc_webrtc_net", nullptr) ||
@@ -293,6 +310,9 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         f->network_thread->Stop();
         f->network_thread.reset();
     }
+#ifdef WEBRTC_WIN
+    f->winsock.reset();
+#endif
     if (f->log_fn) {
         f->log_fn(f->log_ctx, static_cast<int>(LogLevel::Debug), "FactoryManager shut down");
     }
