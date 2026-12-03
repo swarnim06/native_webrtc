@@ -73,6 +73,8 @@ const nativeState = {
     signal: null,
     startedAt: null,
     command: '',
+    sdkVersion: '',
+    audioEnabled: false,
     logs: [],
     sseClients: new Set(),
     partialStdout: '',
@@ -88,6 +90,8 @@ function getNativeStatusSummary() {
         signal: nativeState.signal,
         startedAt: nativeState.startedAt,
         command: nativeState.command,
+        sdkVersion: nativeState.sdkVersion,
+        audioEnabled: nativeState.audioEnabled,
         binaryPath: path.relative(ROOT_DIR, binPath),
         binaryExists: fs.existsSync(binPath)
     };
@@ -122,6 +126,11 @@ function feedNativeOutput(stream, chunk) {
     nativeState[key] = lines.pop() || '';
     for (const line of lines) {
         if (line.length > 0) {
+            const sdkMatch = line.match(/\[WebRTC\]\s+SDK\s+(v[^\s]+(?:\s+\([^)]+\))?)\s+initialized/);
+            if (sdkMatch) {
+                nativeState.sdkVersion = sdkMatch[1];
+                broadcastSse('status', getNativeStatusSummary());
+            }
             appendNativeLog(stream, line);
         }
     }
@@ -209,9 +218,28 @@ function buildNativeArgs(params = {}) {
     args.push('--width', String(width), '--height', String(height), '--fps', String(fps), '--codec', codec);
 
     if (params.headless !== false) args.push('--headless');
+    if (params.audio === true) args.push('--audio');
     if (params.forceRelay === true) args.push('--force-relay');
     if (params.insecureTls === true) args.push('--insecure-tls');
     return args;
+}
+
+function sendNativeControl(command) {
+    if (!nativeState.running || !nativeState.child || !nativeState.child.stdin || nativeState.child.stdin.destroyed) {
+        const err = new Error('NativeWebRtcClient is not running.');
+        err.statusCode = 409;
+        throw err;
+    }
+    const clean = String(command || '').trim();
+    const allowed = /^(video:(on|off)|audio:(on|off)|source:(synthetic|device|screen)|bitrate:\d+)$/;
+    if (!allowed.test(clean)) {
+        const err = new Error(`Unsupported control command: ${clean}`);
+        err.statusCode = 400;
+        throw err;
+    }
+    nativeState.child.stdin.write(`${clean}\n`);
+    appendNativeLog('system', `[Control -> Native] ${clean}`);
+    return getNativeStatusSummary();
 }
 
 async function startNativeAgent(params = {}) {
@@ -241,12 +269,14 @@ async function startNativeAgent(params = {}) {
     nativeState.partialStderr = '';
     nativeState.exitCode = null;
     nativeState.signal = null;
+    nativeState.sdkVersion = '';
+    nativeState.audioEnabled = params.audio === true;
     nativeState.startedAt = new Date().toISOString();
     nativeState.command = `${path.relative(ROOT_DIR, binPath)} ${displayArgs.join(' ')}`;
 
     const child = spawn(binPath, args, {
         cwd: ROOT_DIR,
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe']
     });
     nativeState.child = child;
     nativeState.running = true;
@@ -634,6 +664,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && reqUrl.pathname === '/api/native/stop') {
         const status = await stopNativeAgent();
         sendJson(res, 200, status);
+        return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/api/native/control') {
+        try {
+            const parsed = await readJsonBody(req);
+            const status = sendNativeControl(parsed.command);
+            sendJson(res, 200, status);
+        } catch (err) {
+            sendJson(res, err.statusCode || 500, { error: err.message });
+        }
         return;
     }
 

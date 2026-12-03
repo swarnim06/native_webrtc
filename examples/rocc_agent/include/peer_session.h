@@ -1,13 +1,7 @@
 #pragma once
 
+#include "rocc/webrtc/webrtc.h"
 #include "rocc_signaling_types.h"
-#include "webrtc_compat.h"
-
-#include "api/data_channel_interface.h"
-#include "api/media_stream_interface.h"
-#include "api/peer_connection_interface.h"
-#include "api/scoped_refptr.h"
-#include "rtc_base/thread.h"
 
 #include <atomic>
 #include <cstdint>
@@ -27,7 +21,6 @@ enum class IncomingSdpDecision {
 };
 
 // Pure-C++ W3C Perfect Negotiation state machine + ICE candidate buffer.
-// Isolated from libwebrtc objects so transitions are deterministically unit-testable.
 class PerfectNegotiationState {
 public:
     explicit PerfectNegotiationState(bool polite);
@@ -43,16 +36,10 @@ public:
 
     IncomingSdpDecision EvaluateIncomingSdp(
         const std::string& type,
-        webrtc::PeerConnectionInterface::SignalingState signaling_state);
+        rocc::webrtc::SignalingState signaling_state);
 
-    // Marks remote description applied (answer pending cleared) and returns
-    // queued ICE candidates to add immediately.
     std::vector<rocc::IceCandidateInfo> OnRemoteDescriptionApplied();
-
-    // Clears ignore_offer when finishing processing a remote offer cleanly.
     void ResetIgnoreOffer() { ignore_offer_ = false; }
-
-    // Returns true if caller should add immediately; false if ignored or buffered.
     bool OnIceCandidateReceived(const rocc::IceCandidateInfo& candidate);
 
     size_t PendingIceCount() const { return pending_ice_candidates_.size(); }
@@ -80,9 +67,8 @@ struct PeerSessionStats {
     std::uint64_t packets_lost{0};
 };
 
-// Manages one PeerConnection per remote ROCC participant (EU browser).
-class PeerSession : public webrtc::PeerConnectionObserver,
-                    public std::enable_shared_from_this<PeerSession> {
+// Manages one rocc::webrtc::PeerConnection per remote ROCC participant.
+class PeerSession : public std::enable_shared_from_this<PeerSession> {
 public:
     using SendSdpFn = std::function<void(const rocc::SdpMessagePayload& sdp)>;
     using SendIceFn = std::function<void(const rocc::IceMessagePayload& ice)>;
@@ -91,7 +77,7 @@ public:
                                          const std::string& payload)>;
     using StatsReportFn = std::function<void(const PeerSessionStats& stats)>;
     using RemoteVideoTrackFn = std::function<void(const std::string& participant_id,
-                                                  webrtc::scoped_refptr<webrtc::VideoTrackInterface> track)>;
+                                                  std::shared_ptr<rocc::webrtc::VideoTrack> track)>;
 
     struct Callbacks {
         SendSdpFn on_send_sdp;
@@ -105,15 +91,18 @@ public:
                 std::string my_unique_name,
                 rocc::ParticipantInfo remote_participant,
                 rocc::VideoStreamConfig stream_config,
-                webrtc::Thread* signaling_thread,
                 Callbacks callbacks);
-    ~PeerSession() override;
+    ~PeerSession();
 
-    bool Initialize(const webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface>& factory,
-                    const webrtc::scoped_refptr<webrtc::VideoTrackInterface>& local_video_track,
+    bool Initialize(rocc::webrtc::WebRtcClient& sdk_client,
+                    const std::shared_ptr<rocc::webrtc::VideoTrack>& local_video_track,
+                    const std::shared_ptr<rocc::webrtc::AudioTrack>& local_audio_track,
                     const std::vector<rocc::IceServerConfig>& ice_servers,
                     bool force_relay,
                     bool initiate_offer);
+
+    bool ReplaceVideoTrack(const std::shared_ptr<rocc::webrtc::VideoTrack>& new_track);
+    bool UpdateMaxBitrate(int max_bitrate_bps);
 
     void HandleRemoteSdp(const rocc::SdpMessagePayload& sdp);
     void HandleRemoteIceCandidate(const rocc::IceCandidateInfo& candidate);
@@ -123,31 +112,21 @@ public:
 
     const std::string& participant_id() const { return remote_participant_.id; }
     const std::string& participant_name() const { return remote_participant_.unique_name; }
-    bool is_polite() const { return negotiation_.polite(); }
-
-    // PeerConnectionObserver overrides
-    void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState new_state) override;
-    void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface> data_channel) override;
-    void OnRenegotiationNeeded() override;
-    void OnNegotiationNeededEvent(uint32_t event_id) override;
-    void OnIceConnectionChange(webrtc::PeerConnectionInterface::IceConnectionState new_state) override;
-    void OnConnectionChange(webrtc::PeerConnectionInterface::PeerConnectionState new_state) override;
-    void OnIceGatheringChange(webrtc::PeerConnectionInterface::IceGatheringState new_state) override;
-    void OnIceCandidate(const webrtc::IceCandidate* candidate) override;
-    void OnTrack(webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver) override;
+    bool is_polite() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return negotiation_.polite();
+    }
 
 private:
-    class DcObserver;
-    friend class DcObserver;
+    class ObserverAdapter;
+    friend class ObserverAdapter;
 
     void CreateAndSendOffer();
     void CreateAndSendAnswer();
-    void ApplyRemoteDescriptionOnSignalingThread(rocc::SdpMessagePayload sdp);
+    void ApplyRemoteDescription(rocc::SdpMessagePayload sdp);
     void DrainPendingIceCandidates();
     void ApplyIceCandidateNow(const rocc::IceCandidateInfo& cand);
-    void ConfigureVideoTransceiver(
-        const webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface>& factory,
-        const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& sender);
+    void ConfigureVideoTransceiver(const std::shared_ptr<rocc::webrtc::RtpSender>& sender);
     std::vector<rocc::TrackMetadata> BuildLocalTracksMetadata() const;
     void SendLocalDescription(const std::string& type, const std::string& sdp_str);
 
@@ -155,19 +134,19 @@ private:
     const std::string my_unique_name_;
     const rocc::ParticipantInfo remote_participant_;
     const rocc::VideoStreamConfig stream_config_;
-    webrtc::Thread* signaling_thread_{nullptr};
     Callbacks callbacks_;
 
+    mutable std::mutex state_mutex_;
     PerfectNegotiationState negotiation_;
-    bool auto_negotiate_{false};
+    std::atomic<bool> auto_negotiate_{false};
     std::atomic<bool> closed_{false};
+    std::atomic<bool> heartbeat_open_{false};
 
-    webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc_;
-    webrtc::scoped_refptr<webrtc::RtpSenderInterface> video_sender_;
-    webrtc::scoped_refptr<webrtc::DataChannelInterface> heartbeat_dc_;
-    std::unique_ptr<DcObserver> heartbeat_dc_observer_;
-    std::vector<webrtc::scoped_refptr<webrtc::DataChannelInterface>> remote_dcs_;
-    std::vector<std::unique_ptr<DcObserver>> remote_dc_observers_;
+    std::shared_ptr<ObserverAdapter> observer_;
+    std::shared_ptr<rocc::webrtc::PeerConnection> pc_;
+    std::shared_ptr<rocc::webrtc::RtpSender> video_sender_;
+    std::shared_ptr<rocc::webrtc::RtpSender> audio_sender_;
+    std::vector<std::shared_ptr<rocc::webrtc::VideoTrack>> remote_video_tracks_;
 };
 
 } // namespace webrtc_demo

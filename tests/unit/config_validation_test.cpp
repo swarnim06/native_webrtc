@@ -56,6 +56,13 @@ TEST(ConfigValidationTest, RejectsInvalidPoolSizeAndEmptyIceUrls) {
     EXPECT_FALSE(r3.ok());
     EXPECT_EQ(r3.error().code, ErrorCode::InvalidArgument);
 
+    PeerConnectionConfig with_stun;
+    with_stun.ice_servers.push_back(IceServer{{"stun:stun.l.google.com:19302"}, "", ""});
+    with_stun.network.ice_candidate_pool_size = 1;
+    auto r4 = client->CreatePeerConnection(with_stun);
+    ASSERT_TRUE(r4.ok()) << r4.error().message;
+    r4.value()->Close();
+
     client->Shutdown();
 }
 

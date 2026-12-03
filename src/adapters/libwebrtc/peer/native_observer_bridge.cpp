@@ -1,4 +1,6 @@
 #include "adapters/libwebrtc/peer/native_observer_bridge.h"
+#include "adapters/libwebrtc/native_internal_handles.h"
+#include "rocc/webrtc/webrtc_types.h"
 #include "signaling/sdp_ice_utils.h"
 
 #include "api/media_stream_interface.h"
@@ -112,7 +114,11 @@ private:
     std::string label_;
 };
 
-NativeObserverBridge::NativeObserverBridge(NativePcCallbacks callbacks) : callbacks_(callbacks) {}
+NativeObserverBridge::NativeObserverBridge(
+    NativePcCallbacks callbacks,
+    ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory,
+    std::shared_ptr<FactoryResourceRegistry> registry)
+    : callbacks_(callbacks), factory_(std::move(factory)), registry_(std::move(registry)) {}
 
 NativeObserverBridge::~NativeObserverBridge() {
     DetachAllDataChannels();
@@ -120,6 +126,10 @@ NativeObserverBridge::~NativeObserverBridge() {
 
 void NativeObserverBridge::MarkClosed() {
     closed_.store(true, std::memory_order_release);
+}
+
+void NativeObserverBridge::ReleaseFactory() {
+    factory_ = nullptr;
 }
 
 void NativeObserverBridge::AttachDataChannel(
@@ -202,16 +212,28 @@ void NativeObserverBridge::OnTrack(
     std::string mid;
     std::string track_id;
     int kind = static_cast<int>(MediaKind::Video);
+    RoccNativeTrack* wrapped_track = nullptr;
+    RoccNativeReceiver* wrapped_receiver = nullptr;
+    RoccNativeTransceiver* wrapped_tx = WrapNativeTransceiverHandle(transceiver, factory_, registry_);
+
     if (auto m = transceiver->mid()) mid = *m;
     if (auto receiver = transceiver->receiver()) {
+        wrapped_receiver = WrapNativeReceiverHandle(receiver, registry_);
         if (auto track = receiver->track()) {
             track_id = track->id();
             kind = (track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
                        ? static_cast<int>(MediaKind::Audio)
                        : static_cast<int>(MediaKind::Video);
+            wrapped_track = WrapNativeMediaTrack(track, registry_);
         }
     }
-    callbacks_.on_track(callbacks_.user_data, track_id.c_str(), mid.c_str(), kind);
+    callbacks_.on_track(callbacks_.user_data,
+                        track_id.c_str(),
+                        mid.c_str(),
+                        kind,
+                        wrapped_track,
+                        wrapped_receiver,
+                        wrapped_tx);
 }
 
 }  // namespace rocc::webrtc::internal

@@ -308,6 +308,28 @@
                     <label class="checkbox-line">
                         <input type="checkbox" id="chkSendCam"> Also Share Browser Cam
                     </label>
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkSendMic" onchange="onMicToggleChanged()"> Also Share Browser Mic
+                    </label>
+                </div>
+
+                <div class="row">
+                    <div>
+                        <label for="micSelect">Browser Microphone</label>
+                        <select id="micSelect" onchange="onMicSelectionChanged()">
+                            <option value="">System Default Microphone</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="speakerSelect">Browser Speaker (Output)</label>
+                        <select id="speakerSelect" onchange="onSpeakerSelectionChanged()">
+                            <option value="">System Default Speaker</option>
+                        </select>
+                    </div>
+                    <div class="shrink">
+                        <label>&nbsp;</label>
+                        <button class="secondary" onclick="refreshAudioDevices(true)">Detect Mics &amp; Speakers</button>
+                    </div>
                 </div>
 
                 <div class="row">
@@ -325,7 +347,10 @@
             <div class="card">
                 <h2>
                     2. Native Agent Token & Launch Command
-                    <span class="badge-info" id="osTag">Windows / macOS</span>
+                    <span class="row shrink" style="gap:6px;">
+                        <span class="badge-info" id="sdkBadge" style="color:#4ade80;">rocc-webrtc-sdk</span>
+                        <span class="badge-info" id="osTag">Windows / macOS</span>
+                    </span>
                 </h2>
 
                 <div>
@@ -382,6 +407,9 @@
                         <input type="checkbox" id="chkHeadless" checked onchange="updateNativeCommand()"> Headless (--headless)
                     </label>
                     <label class="checkbox-line">
+                        <input type="checkbox" id="chkAudioTrack" onchange="updateNativeCommand()"> Send Audio Tone (--audio)
+                    </label>
+                    <label class="checkbox-line">
                         <input type="checkbox" id="chkInsecureTls" onchange="updateNativeCommand()"> Insecure TLS (--insecure-tls)
                     </label>
                 </div>
@@ -392,6 +420,32 @@
                     <button class="danger shrink" id="btnStopNative" onclick="stopNativeApp()" disabled>Stop</button>
                     <button class="secondary shrink" onclick="copyNativeCommand()">Copy Cmd</button>
                 </div>
+
+                <div style="border-top: 1px solid var(--border); padding-top: 10px; margin-top: 4px; display: flex; flex-direction: column; gap: 8px;">
+                    <label style="margin: 0;">Live SDK Media Controls (Milestone 2)</label>
+                    <div class="row">
+                        <button class="secondary" id="btnToggleNativeVideo" onclick="toggleNativeVideo()" disabled>Mute Video</button>
+                        <button class="secondary" id="btnToggleNativeAudio" onclick="toggleNativeAudio()" disabled>Mute Audio</button>
+                    </div>
+                    <div class="row">
+                        <select id="liveSourceSelect">
+                            <option value="synthetic">Synthetic Pattern</option>
+                            <option value="device">Camera (--device 0)</option>
+                            <option value="screen">macOS Screen</option>
+                        </select>
+                        <button class="secondary shrink" id="btnApplySource" onclick="applyLiveSource()" disabled>Switch Source (SetTrack)</button>
+                    </div>
+                    <div class="row">
+                        <select id="liveBitrateSelect">
+                            <option value="0">Bitrate: Auto Ladder</option>
+                            <option value="2000000">Bitrate: 2 Mbps</option>
+                            <option value="5000000">Bitrate: 5 Mbps</option>
+                            <option value="10000000">Bitrate: 10 Mbps</option>
+                            <option value="20000000">Bitrate: 20 Mbps</option>
+                        </select>
+                        <button class="secondary shrink" id="btnApplyBitrate" onclick="applyLiveBitrate()" disabled>Set Bitrate (Encoding)</button>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -401,6 +455,7 @@
                 <h2>
                     <span>Remote Native Console Stream <span class="badge-info" id="trackMetaBadge">Waiting for track...</span></span>
                     <div class="row shrink" style="gap: 6px;">
+                        <button class="secondary" id="btnToggleRemoteAudio" onclick="toggleRemoteAudio()">Unmute Audio</button>
                         <button class="secondary" onclick="togglePixelated()">Sharp Pixels</button>
                         <button class="secondary" onclick="toggleFullscreen()">Fullscreen</button>
                     </div>
@@ -408,6 +463,7 @@
 
                 <div class="video-stage">
                     <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
+                    <audio id="remoteAudio" autoplay playsinline muted controls style="width: 100%; height: 34px; display: block; background: #0b1120;"></audio>
                 </div>
 
                 <div class="stats-bar">
@@ -415,6 +471,7 @@
                     <div class="stat-tile"><div class="k">FPS</div><div class="v" id="stFps">-</div></div>
                     <div class="stat-tile"><div class="k">Bitrate</div><div class="v" id="stBitrate">-</div></div>
                     <div class="stat-tile"><div class="k">Codec</div><div class="v" id="stCodec">-</div></div>
+                    <div class="stat-tile"><div class="k">Audio RX</div><div class="v" id="stAudio">-</div></div>
                     <div class="stat-tile"><div class="k">RTT</div><div class="v" id="stRtt">-</div></div>
                     <div class="stat-tile"><div class="k">Packets Lost</div><div class="v" id="stLost">-</div></div>
                 </div>
@@ -525,6 +582,213 @@ function onBrowserTokenChanged() {
 
 let defaultRoccOrigin = '';
 let nativeEventSource = null;
+let nativeVideoMuted = false;
+let nativeAudioMuted = false;
+
+function setLiveMediaControlsEnabled(running, audioEnabled) {
+    document.getElementById('btnToggleNativeVideo').disabled = !running;
+    document.getElementById('btnApplySource').disabled = !running;
+    document.getElementById('btnApplyBitrate').disabled = !running;
+    document.getElementById('btnToggleNativeAudio').disabled = !(running && audioEnabled);
+    if (!running) {
+        nativeVideoMuted = false;
+        nativeAudioMuted = false;
+        document.getElementById('btnToggleNativeVideo').textContent = 'Mute Video';
+        document.getElementById('btnToggleNativeAudio').textContent = 'Mute Audio';
+    }
+}
+
+async function sendNativeControl(command) {
+    try {
+        const res = await fetch('/api/native/control', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        return true;
+    } catch (err) {
+        log(`Native control '${command}' failed: ${err.message}`, 'error');
+        return false;
+    }
+}
+
+async function toggleNativeVideo() {
+    const nextMuted = !nativeVideoMuted;
+    if (await sendNativeControl(nextMuted ? 'video:off' : 'video:on')) {
+        nativeVideoMuted = nextMuted;
+        document.getElementById('btnToggleNativeVideo').textContent = nextMuted ? 'Resume Video' : 'Mute Video';
+    }
+}
+
+async function toggleNativeAudio() {
+    const nextMuted = !nativeAudioMuted;
+    if (await sendNativeControl(nextMuted ? 'audio:off' : 'audio:on')) {
+        nativeAudioMuted = nextMuted;
+        document.getElementById('btnToggleNativeAudio').textContent = nextMuted ? 'Unmute Native Audio' : 'Mute Audio';
+    }
+}
+
+async function applyLiveSource() {
+    const src = document.getElementById('liveSourceSelect').value;
+    await sendNativeControl(`source:${src}`);
+}
+
+async function applyLiveBitrate() {
+    const bps = document.getElementById('liveBitrateSelect').value;
+    await sendNativeControl(`bitrate:${bps}`);
+}
+
+function syncRemoteAudioButton() {
+    const a = document.getElementById('remoteAudio');
+    const btn = document.getElementById('btnToggleRemoteAudio');
+    const hasAudio = Boolean(a.srcObject && a.srcObject.getAudioTracks().length);
+    if (a.muted) {
+        btn.textContent = hasAudio ? 'Unmute Audio (Ready)' : 'Unmute Audio';
+    } else {
+        btn.textContent = 'Mute Audio';
+    }
+}
+
+async function applySelectedSpeaker() {
+    const a = document.getElementById('remoteAudio');
+    const select = document.getElementById('speakerSelect');
+    if (!a || !select) return;
+    if (typeof a.setSinkId !== 'function') {
+        if (select.value) {
+            log('This browser does not support setSinkId() speaker switching; change system/browser audio output.', 'warn');
+        }
+        return;
+    }
+    try {
+        await a.setSinkId(select.value || '');
+        const label = select.options[select.selectedIndex]?.textContent || 'System Default Speaker';
+        log(`Speaker output set to: ${label}`, 'ok');
+    } catch (err) {
+        log(`Failed to switch speaker output (${err.message}).`, 'warn');
+    }
+}
+
+async function refreshAudioDevices(requestPermission = false) {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    if (requestPermission && navigator.mediaDevices.getUserMedia) {
+        try {
+            const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+            probe.getTracks().forEach(t => t.stop());
+        } catch (err) {
+            log(`Microphone permission prompt declined/unavailable (${err.message}).`, 'warn');
+        }
+    }
+    try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const micSelect = document.getElementById('micSelect');
+        const speakerSelect = document.getElementById('speakerSelect');
+        const prevMic = micSelect.value;
+        const prevSpeaker = speakerSelect.value;
+
+        micSelect.innerHTML = '<option value="">System Default Microphone</option>';
+        speakerSelect.innerHTML = '<option value="">System Default Speaker</option>';
+
+        let micIdx = 1;
+        let spkIdx = 1;
+        for (const d of devices) {
+            if (d.kind === 'audioinput') {
+                const opt = document.createElement('option');
+                opt.value = d.deviceId;
+                opt.textContent = d.label || `Microphone ${micIdx++}${d.deviceId ? '' : ' (click Detect to unlock names)'}`;
+                micSelect.appendChild(opt);
+            } else if (d.kind === 'audiooutput') {
+                const opt = document.createElement('option');
+                opt.value = d.deviceId;
+                opt.textContent = d.label || `Speaker ${spkIdx++}${d.deviceId ? '' : ' (click Detect to unlock names)'}`;
+                speakerSelect.appendChild(opt);
+            }
+        }
+        if (prevMic && [...micSelect.options].some(o => o.value === prevMic)) micSelect.value = prevMic;
+        if (prevSpeaker && [...speakerSelect.options].some(o => o.value === prevSpeaker)) speakerSelect.value = prevSpeaker;
+
+        const remoteAudio = document.getElementById('remoteAudio');
+        if (typeof remoteAudio.setSinkId !== 'function') {
+            speakerSelect.title = 'Speaker selection via setSinkId() requires Chrome/Edge/HTTPS or localhost.';
+        }
+    } catch (err) {
+        log(`Audio device enumeration warning: ${err.message}`, 'warn');
+    }
+}
+
+async function onSpeakerSelectionChanged() {
+    await applySelectedSpeaker();
+}
+
+async function captureSelectedMicTrack() {
+    const micId = document.getElementById('micSelect').value;
+    const audioConstraint = micId ? { deviceId: { exact: micId } } : true;
+    const stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: audioConstraint });
+    await refreshAudioDevices(false);
+    return stream.getAudioTracks()[0] || null;
+}
+
+async function updateLiveMicTrack(enabled) {
+    if (!localStream) localStream = new MediaStream();
+    localStream.getAudioTracks().forEach(t => {
+        localStream.removeTrack(t);
+        t.stop();
+    });
+
+    let newTrack = null;
+    if (enabled) {
+        try {
+            newTrack = await captureSelectedMicTrack();
+            if (newTrack) localStream.addTrack(newTrack);
+        } catch (err) {
+            log(`Could not open selected microphone (${err.message}).`, 'warn');
+        }
+    }
+
+    for (const peer of peers.values()) {
+        let tr = peer.pc.getTransceivers().find(t => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio');
+        if (tr) {
+            await tr.sender.replaceTrack(newTrack);
+            if (newTrack && tr.direction !== 'sendrecv' && tr.direction !== 'sendonly') {
+                tr.direction = 'sendrecv';
+            } else if (!newTrack && tr.direction === 'sendrecv') {
+                tr.direction = 'recvonly';
+            }
+        } else if (newTrack) {
+            peer.pc.addTrack(newTrack, localStream);
+        }
+    }
+    if (newTrack) log(`Browser microphone active: ${newTrack.label || 'default'}`, 'ok');
+}
+
+async function onMicSelectionChanged() {
+    if (document.getElementById('chkSendMic').checked || (localStream && localStream.getAudioTracks().length > 0)) {
+        await updateLiveMicTrack(true);
+    }
+}
+
+async function onMicToggleChanged() {
+    const checked = document.getElementById('chkSendMic').checked;
+    if (peers.size > 0 || (localStream && localStream.getAudioTracks().length > 0)) {
+        await updateLiveMicTrack(checked);
+    }
+}
+
+async function toggleRemoteAudio() {
+    const a = document.getElementById('remoteAudio');
+    const nextMuted = !a.muted;
+    a.muted = nextMuted;
+    if (!nextMuted) {
+        a.removeAttribute('muted');
+        a.volume = 1.0;
+        await applySelectedSpeaker();
+        a.play().catch((err) => log(`Audio playback blocked: ${err.message}`, 'warn'));
+    }
+    syncRemoteAudioButton();
+}
+
+document.getElementById('remoteAudio').addEventListener('volumechange', syncRemoteAudioButton);
 
 function appendNativeConsoleLine(entry) {
     const box = document.getElementById('nativeLogBox');
@@ -542,6 +806,13 @@ function appendNativeConsoleLine(entry) {
 
 function applyNativeStatus(st) {
     if (!st) return;
+    const sdkBadge = document.getElementById('sdkBadge');
+    if (st.sdkVersion) {
+        sdkBadge.textContent = `SDK ${st.sdkVersion}`;
+    } else {
+        sdkBadge.textContent = 'rocc-webrtc-sdk';
+    }
+    setLiveMediaControlsEnabled(Boolean(st.running), Boolean(st.audioEnabled));
     if (st.running) {
         setStatus('native', true, `Native: Running (PID ${st.pid})`);
         document.getElementById('btnLaunchNative').textContent = 'Restart Native App';
@@ -609,6 +880,7 @@ function updateNativeCommand() {
     const fps = document.getElementById('cmdFps').value;
     const codec = document.getElementById('cmdCodec').value;
     const headless = document.getElementById('chkHeadless').checked;
+    const audioTrack = document.getElementById('chkAudioTrack').checked;
     const insecureTls = document.getElementById('chkInsecureTls').checked;
     const tok = document.getElementById('nativeToken').value.trim() || '<NATIVE_JWT_TOKEN>';
     const rId = document.getElementById('roomId').value.trim() || '<ROOM_ID>';
@@ -629,6 +901,7 @@ function updateNativeCommand() {
         `--codec ${codec}`
     ];
     if (headless) parts.push('--headless');
+    if (audioTrack) parts.push('--audio');
     if (originVal) {
         parts.push(`--origin "${originVal}"`);
     }
@@ -719,6 +992,7 @@ async function launchNativeApp() {
         fps: Number(document.getElementById('cmdFps').value) || 30,
         codec: document.getElementById('cmdCodec').value,
         headless: document.getElementById('chkHeadless').checked,
+        audio: document.getElementById('chkAudioTrack').checked,
         forceRelay: document.getElementById('chkForceRelay').checked,
         insecureTls: document.getElementById('chkInsecureTls').checked,
         restart: true
@@ -829,6 +1103,12 @@ function closeAllPeers() {
         try { peer.pc.close(); } catch {}
     }
     peers.clear();
+    prevAudioStats = { bytesReceived: 0, timestamp: 0 };
+    const remoteAudio = document.getElementById('remoteAudio');
+    if (remoteAudio) remoteAudio.srcObject = null;
+    const stAudio = document.getElementById('stAudio');
+    if (stAudio) stAudio.textContent = '-';
+    syncRemoteAudioButton();
     updatePeerStatus();
     setKmButtonsEnabled(false);
 }
@@ -857,12 +1137,17 @@ async function connectRoom() {
         return;
     }
 
-    if (document.getElementById('chkSendCam').checked && !localStream) {
+    const wantCam = document.getElementById('chkSendCam').checked;
+    const wantMic = document.getElementById('chkSendMic').checked;
+    if ((wantCam || wantMic) && !localStream) {
         try {
-            localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-            log('Captured local browser camera for optional back-channel.', 'info');
+            const micId = document.getElementById('micSelect').value;
+            const audioOpt = wantMic ? (micId ? { deviceId: { exact: micId } } : true) : false;
+            localStream = await navigator.mediaDevices.getUserMedia({ video: wantCam, audio: audioOpt });
+            await refreshAudioDevices(false);
+            log(`Captured local browser media (cam=${wantCam}, mic=${wantMic}).`, 'info');
         } catch (err) {
-            log(`Could not access local camera (${err.message}); continuing receive-only.`, 'warn');
+            log(`Could not access local browser media (${err.message}); continuing receive-only.`, 'warn');
         }
     }
 
@@ -1021,13 +1306,16 @@ function getOrCreatePeer(remoteId, remoteName, initiateDataTrack = false) {
         log(`[Peer:${remoteId}] heartbeat DC init failed: ${e.message}`, 'warn');
     }
 
-    // Receive-only video transceiver so browser can receive Native Agent console stream cleanly
-    pc.addTransceiver('video', { direction: localStream ? 'sendrecv' : 'recvonly' });
-    if (localStream) {
-        localStream.getVideoTracks().forEach(t => pc.addTrack(t, localStream));
-    }
-
+    // Only pre-create transceivers when the browser is initiating the call;
+    // when answering an incoming offer, setRemoteDescription() creates exact matching transceivers cleanly.
     if (initiateDataTrack) {
+        const localVideo = localStream?.getVideoTracks()[0] || null;
+        const localAudio = localStream?.getAudioTracks()[0] || null;
+        const vTr = pc.addTransceiver('video', { direction: localVideo ? 'sendrecv' : 'recvonly' });
+        const aTr = pc.addTransceiver('audio', { direction: localAudio ? 'sendrecv' : 'recvonly' });
+        if (localVideo) vTr.sender.replaceTrack(localVideo).catch(() => {});
+        if (localAudio) aTr.sender.replaceTrack(localAudio).catch(() => {});
+
         const kmDc = pc.createDataChannel('km_control', { ordered: true });
         attachKmChannel(peer, kmDc);
     }
@@ -1047,13 +1335,17 @@ function getOrCreatePeer(remoteId, remoteName, initiateDataTrack = false) {
             document.getElementById('trackMetaBadge').textContent = `${meta.name} (${remoteName})`;
         }
 
-        const remoteVideo = document.getElementById('remoteVideo');
-        if (ev.streams && ev.streams[0]) {
-            remoteVideo.srcObject = ev.streams[0];
-        } else {
-            const ms = new MediaStream([ev.track]);
-            remoteVideo.srcObject = ms;
+        if (ev.track.kind === 'audio') {
+            const remoteAudio = document.getElementById('remoteAudio');
+            remoteAudio.srcObject = new MediaStream([ev.track]);
+            applySelectedSpeaker().catch(() => {});
+            remoteAudio.play().catch(() => {});
+            syncRemoteAudioButton();
+            return;
         }
+
+        const remoteVideo = document.getElementById('remoteVideo');
+        remoteVideo.srcObject = new MediaStream([ev.track]);
         remoteVideo.play().catch(() => {});
     };
 
@@ -1179,6 +1471,20 @@ async function handleIncomingSdp(payload) {
         }
 
         if (description.type === 'offer') {
+            if (localStream) {
+                const localVideo = localStream.getVideoTracks()[0] || null;
+                const localAudio = localStream.getAudioTracks()[0] || null;
+                for (const tr of pc.getTransceivers()) {
+                    const kind = tr.receiver?.track?.kind;
+                    if (kind === 'video' && localVideo) {
+                        await tr.sender.replaceTrack(localVideo);
+                        tr.direction = 'sendrecv';
+                    } else if (kind === 'audio' && localAudio) {
+                        await tr.sender.replaceTrack(localAudio);
+                        tr.direction = 'sendrecv';
+                    }
+                }
+            }
             if (!peer.kmDc) {
                 const kmDc = pc.createDataChannel('km_control', { ordered: true });
                 attachKmChannel(peer, kmDc);
@@ -1265,16 +1571,20 @@ remoteVideoEl.addEventListener('keydown', (e) => {
     broadcastKmPayload({ type: 'KM_EVENT', event: 'keyDown', code: e.code, key: e.key });
 });
 
+let prevAudioStats = { bytesReceived: 0, timestamp: 0 };
+
 async function pollWebRtcStats() {
     const firstPeer = peers.values().next().value;
     if (!firstPeer) return;
     const report = await firstPeer.pc.getStats();
     let inbound = null;
+    let audioInbound = null;
     let codecMime = '-';
     let activePair = null;
 
     report.forEach((stat) => {
         if (stat.type === 'inbound-rtp' && stat.kind === 'video') inbound = stat;
+        if (stat.type === 'inbound-rtp' && stat.kind === 'audio') audioInbound = stat;
         if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) activePair = stat;
     });
     if (inbound && inbound.codecId && report.has(inbound.codecId)) {
@@ -1297,6 +1607,19 @@ async function pollWebRtcStats() {
         }
         prevStats = { bytesReceived: inbound.bytesReceived || 0, timestamp: inbound.timestamp };
     }
+    if (audioInbound) {
+        let audioRate = '';
+        if (prevAudioStats.timestamp > 0 && audioInbound.timestamp > prevAudioStats.timestamp) {
+            const dtSec = (audioInbound.timestamp - prevAudioStats.timestamp) / 1000;
+            const dBytes = (audioInbound.bytesReceived || 0) - prevAudioStats.bytesReceived;
+            const kbps = Math.max(0, Math.round((dBytes * 8) / dtSec / 1000));
+            audioRate = `${kbps} kbps · `;
+        }
+        prevAudioStats = { bytesReceived: audioInbound.bytesReceived || 0, timestamp: audioInbound.timestamp };
+        document.getElementById('stAudio').textContent = `${audioRate}${audioInbound.packetsReceived ?? 0} pkts`;
+    } else {
+        document.getElementById('stAudio').textContent = '-';
+    }
     if (activePair && typeof activePair.currentRoundTripTime === 'number') {
         document.getElementById('stRtt').textContent = `${Math.round(activePair.currentRoundTripTime * 1000)} ms`;
     }
@@ -1313,6 +1636,10 @@ function toggleFullscreen() {
 loadFromQueryParams();
 loadServerConfig();
 subscribeNativeLogs();
+refreshAudioDevices(false);
+if (navigator.mediaDevices?.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => refreshAudioDevices(false));
+}
 </script>
 </body>
 </html>

@@ -173,7 +173,7 @@ void TestPerfectNegotiationState() {
     webrtc_demo::PerfectNegotiationState polite(true);
     polite.BeginCreateOffer();
     auto d_polite = polite.EvaluateIncomingSdp(
-        "offer", webrtc::PeerConnectionInterface::kHaveLocalOffer);
+        "offer", rocc::webrtc::SignalingState::HaveLocalOffer);
     EXPECT_EQ(d_polite, webrtc_demo::IncomingSdpDecision::RollbackThenApplyOffer);
 
     rocc::IceCandidateInfo c1{"cand1", "0", 0, ""};
@@ -189,7 +189,7 @@ void TestPerfectNegotiationState() {
     webrtc_demo::PerfectNegotiationState impolite(false);
     impolite.BeginCreateOffer();
     auto d_impolite = impolite.EvaluateIncomingSdp(
-        "offer", webrtc::PeerConnectionInterface::kHaveLocalOffer);
+        "offer", rocc::webrtc::SignalingState::HaveLocalOffer);
     EXPECT_EQ(d_impolite, webrtc_demo::IncomingSdpDecision::IgnoreGlare);
     EXPECT_FALSE(impolite.OnIceCandidateReceived(c1));
     EXPECT_EQ(impolite.PendingIceCount(), static_cast<size_t>(0));
@@ -197,7 +197,7 @@ void TestPerfectNegotiationState() {
     // When valid answer arrives, IgnoreGlare is cleared and answer is applied.
     impolite.EndCreateOffer();
     auto d_ans = impolite.EvaluateIncomingSdp(
-        "answer", webrtc::PeerConnectionInterface::kHaveLocalOffer);
+        "answer", rocc::webrtc::SignalingState::HaveLocalOffer);
     EXPECT_EQ(d_ans, webrtc_demo::IncomingSdpDecision::ApplyRemoteAnswer);
     EXPECT_TRUE(impolite.is_setting_remote_answer_pending());
     impolite.OnRemoteDescriptionApplied();

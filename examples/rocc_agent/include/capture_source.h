@@ -1,9 +1,7 @@
 #pragma once
 
-#include "api/scoped_refptr.h"
-#include "api/video/adapted_video_track_source.h"
-#include "api/video/video_frame.h"
-#include "api/video/video_sink_interface.h"
+#include "rocc/webrtc/media/video_frame.h"
+#include "rocc/webrtc/media/video_source.h"
 
 #include <atomic>
 #include <cstdint>
@@ -13,61 +11,48 @@
 
 namespace webrtc_demo {
 
-class VcmCapturer;
+class ICaptureFrameSink {
+public:
+    virtual ~ICaptureFrameSink() = default;
+    virtual void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) = 0;
+};
 
-// Abstract video capture backend (synthetic pattern, VCM/DirectShow, Media Foundation, etc.).
+// Abstract video capture backend (synthetic pattern, macOS AVFoundation/ScreenCaptureKit, Win32 MF).
 class ICaptureBackend {
 public:
     virtual ~ICaptureBackend() = default;
-    virtual bool Start(int width,
-                       int height,
-                       int fps,
-                       webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) = 0;
+    virtual bool Start(int width, int height, int fps, ICaptureFrameSink* sink) = 0;
     virtual void Stop() = 0;
     virtual std::string Name() const = 0;
 };
 
-// WebRTC VideoTrackSourceInterface tailored for ROCC console screen/capture-card streams.
-// Uses AdaptedVideoTrackSource (is_screencast() == true, needs_denoising() == false)
-// and zero-copy fast path when input matches adapted output dimensions.
-class ScreencastTrackSource : public webrtc::AdaptedVideoTrackSource,
-                              public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
+// Wraps rocc::webrtc::VideoSource and manages an active ICaptureBackend.
+class ScreencastTrackSource final : public ICaptureFrameSink {
 public:
-    explicit ScreencastTrackSource(bool is_screencast = true);
-    ~ScreencastTrackSource() override = default;
+    explicit ScreencastTrackSource(std::shared_ptr<rocc::webrtc::VideoSource> sdk_source);
+    ~ScreencastTrackSource() override;
 
     bool AttachBackend(std::unique_ptr<ICaptureBackend> backend, int width, int height, int fps);
     void StopBackend();
 
-    std::uint64_t GetDeliveredFrames() const { return delivered_frames_.load(); }
-    std::uint64_t GetDroppedFrames() const { return dropped_frames_.load(); }
+    std::shared_ptr<rocc::webrtc::VideoSource> SdkSource() const { return sdk_source_; }
+    std::uint64_t GetDeliveredFrames() const;
+    std::uint64_t GetDroppedFrames() const;
 
-    // VideoTrackSourceInterface
-    bool is_screencast() const override { return is_screencast_; }
-    std::optional<bool> needs_denoising() const override { return false; }
-    SourceState state() const override { return kLive; }
-    bool remote() const override { return false; }
-
-    // VideoSinkInterface<VideoFrame>
-    void OnFrame(const webrtc::VideoFrame& frame) override;
+    void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) override;
 
 private:
-    bool is_screencast_{true};
+    std::shared_ptr<rocc::webrtc::VideoSource> sdk_source_;
     std::unique_ptr<ICaptureBackend> backend_;
-    std::atomic<std::uint64_t> delivered_frames_{0};
-    std::atomic<std::uint64_t> dropped_frames_{0};
 };
 
 // Deterministic high-contrast console pattern generator (1080p/4K CI & interop testing).
-class SyntheticPatternCaptureBackend : public ICaptureBackend {
+class SyntheticPatternCaptureBackend final : public ICaptureBackend {
 public:
     SyntheticPatternCaptureBackend() = default;
     ~SyntheticPatternCaptureBackend() override;
 
-    bool Start(int width,
-               int height,
-               int fps,
-               webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) override;
+    bool Start(int width, int height, int fps, ICaptureFrameSink* sink) override;
     void Stop() override;
     std::string Name() const override { return "SyntheticPattern"; }
 
@@ -77,28 +62,26 @@ private:
     int width_{1920};
     int height_{1080};
     int fps_{30};
-    webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink_{nullptr};
+    ICaptureFrameSink* sink_{nullptr};
     std::atomic<bool> running_{false};
     std::thread worker_;
 };
 
-// Wraps WebRTC's VcmCapturer (DirectShow on Windows / AVFoundation on macOS).
-class VcmCaptureBackend : public ICaptureBackend {
+#ifdef _WIN32
+// Windows camera capture backend via Media Foundation (IMFSourceReader).
+class WinCameraCaptureBackend final : public ICaptureBackend {
 public:
-    explicit VcmCaptureBackend(size_t device_index = 0);
-    ~VcmCaptureBackend() override;
+    explicit WinCameraCaptureBackend(size_t device_index = 0);
+    ~WinCameraCaptureBackend() override;
 
-    bool Start(int width,
-               int height,
-               int fps,
-               webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) override;
+    bool Start(int width, int height, int fps, ICaptureFrameSink* sink) override;
     void Stop() override;
-    std::string Name() const override { return "VcmCapturer"; }
+    std::string Name() const override { return "WinMediaFoundationCamera"; }
 
 private:
-    size_t device_index_{0};
-    webrtc::scoped_refptr<VcmCapturer> vcm_;
-    webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink_{nullptr};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
+#endif
 
 } // namespace webrtc_demo

@@ -81,6 +81,8 @@ void PrintUsage(const char* argv0) {
         << "  --screen                Capture desktop display (macOS ScreenCaptureKit)\n"
         << "  --display <index>       Display index for --screen (default: 0)\n"
         << "  --device <index>        Camera/capture device index (default: 0)\n"
+        << "  --audio                 Publish a 440Hz PCM16 test audio track via SDK AudioSource\n"
+        << "  --tone-hz <hz>          Audio test tone frequency in Hz (default: 440)\n"
         << "  --stun <url>            Extra STUN server URL\n"
         << "  --turn <url>            Extra TURN server URL\n"
         << "  --turn-user <user>      Extra TURN username\n"
@@ -172,6 +174,13 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
                 opts.rtc_config.capture_device_index = static_cast<size_t>(std::stoul(v));
                 opts.rtc_config.use_synthetic_capture = false;
                 opts.rtc_config.use_screen_capture = false;
+            } else return false;
+        } else if (arg == "--audio") {
+            opts.rtc_config.enable_audio_track = true;
+        } else if (arg == "--tone-hz") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.audio_tone_hz = std::stoi(v);
+                opts.rtc_config.enable_audio_track = true;
             } else return false;
         } else if (arg == "--stun") {
             if (const char* v = need_val(arg)) { opts.rtc_config.stun_url = v; } else return false;
@@ -276,43 +285,75 @@ int main(int argc, char* argv[]) {
         signaling.SetRoccAuth(opts.room_id, opts.token, opts.user_name);
     }
 
-    std::unique_ptr<webrtc_demo::VideoRenderer> renderer;
+    std::shared_ptr<webrtc_demo::VideoRenderer> renderer;
 #if defined(_WIN32) && ENABLE_WIN32_UI
     if (!opts.headless) {
-        renderer = std::make_unique<webrtc_demo::VideoRenderer>();
+        renderer = std::make_shared<webrtc_demo::VideoRenderer>();
     }
 #endif
 
-    webrtc_demo::WebRtcClient rtc_client(opts.rtc_config);
-    if (!rtc_client.Initialize(&signaling, renderer.get())) {
+    auto rtc_client = std::make_shared<webrtc_demo::WebRtcClient>(opts.rtc_config);
+    if (!rtc_client->Initialize(&signaling, renderer)) {
         std::cerr << "[Main] Failed to initialize WebRtcClient" << std::endl;
         return 1;
     }
 
+    std::thread([weak_client = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)]() {
+        std::string line;
+        while (!g_shutdown_requested && std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (line.empty()) continue;
+            auto c = weak_client.lock();
+            if (!c) break;
+            if (line == "video:on") {
+                c->SetVideoEnabled(true);
+            } else if (line == "video:off") {
+                c->SetVideoEnabled(false);
+            } else if (line == "audio:on") {
+                c->SetAudioEnabled(true);
+            } else if (line == "audio:off") {
+                c->SetAudioEnabled(false);
+            } else if (line == "source:synthetic") {
+                c->SwitchVideoSource("synthetic", 0);
+            } else if (line == "source:device") {
+                c->SwitchVideoSource("device", 0);
+            } else if (line == "source:screen") {
+                c->SwitchVideoSource("screen", 0);
+            } else if (line.rfind("bitrate:", 0) == 0) {
+                try {
+                    const int bps = std::stoi(line.substr(8));
+                    c->SetLiveMaxBitrate(bps);
+                } catch (...) {}
+            }
+        }
+    }).detach();
+
     if (!opts.token.empty()) {
-        signaling.SetOnRoccAuthenticated([&rtc_client](const rocc::AuthResponsePayload& auth) {
-            rtc_client.OnRoccAuthenticated(auth);
+        signaling.SetOnRoccAuthenticated([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)](const rocc::AuthResponsePayload& auth) {
+            if (auto c = weak.lock()) c->OnRoccAuthenticated(auth);
         });
-        signaling.SetOnRoccSdp([&rtc_client](const rocc::SdpMessagePayload& sdp) {
-            rtc_client.OnRoccSdp(sdp);
+        signaling.SetOnRoccSdp([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)](const rocc::SdpMessagePayload& sdp) {
+            if (auto c = weak.lock()) c->OnRoccSdp(sdp);
         });
-        signaling.SetOnRoccIce([&rtc_client](const rocc::IceMessagePayload& ice) {
-            rtc_client.OnRoccIce(ice);
+        signaling.SetOnRoccIce([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)](const rocc::IceMessagePayload& ice) {
+            if (auto c = weak.lock()) c->OnRoccIce(ice);
         });
-        signaling.SetOnParticipantDisconnected([&rtc_client](const std::string& pid) {
-            rtc_client.OnParticipantDisconnected(pid);
+        signaling.SetOnParticipantDisconnected([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)](const std::string& pid) {
+            if (auto c = weak.lock()) c->OnParticipantDisconnected(pid);
         });
     } else {
-        signaling.SetOnConnected([&rtc_client, caller = opts.caller]() {
+        signaling.SetOnConnected([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client), caller = opts.caller]() {
             if (caller) {
-                rtc_client.StartCall();
+                if (auto c = weak.lock()) c->StartCall();
             }
         });
-        signaling.SetOnSdp([&rtc_client](const std::string& type, const std::string& sdp) {
-            rtc_client.OnRemoteSdp(type, sdp);
+        signaling.SetOnSdp([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)](const std::string& type, const std::string& sdp) {
+            if (auto c = weak.lock()) c->OnRemoteSdp(type, sdp);
         });
-        signaling.SetOnIceCandidate([&rtc_client](const std::string& mid, int mline, const std::string& cand) {
-            rtc_client.OnRemoteIceCandidate(mid, mline, cand);
+        signaling.SetOnIceCandidate([weak = std::weak_ptr<webrtc_demo::WebRtcClient>(rtc_client)](const std::string& mid, int mline, const std::string& cand) {
+            if (auto c = weak.lock()) c->OnRemoteIceCandidate(mid, mline, cand);
         });
     }
 
@@ -368,6 +409,6 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[Main] Shutting down cleanly..." << std::endl;
     signaling.Disconnect();
-    rtc_client.Shutdown();
+    rtc_client->Shutdown();
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "adapters/libwebrtc/native_bridge.h"
+#include "adapters/libwebrtc/native_internal_handles.h"
 #include "adapters/libwebrtc/peer/native_observer_bridge.h"
 #include "signaling/sdp_ice_utils.h"
 
@@ -12,6 +13,8 @@
 #include "api/scoped_refptr.h"
 #include "api/set_local_description_observer_interface.h"
 #include "api/set_remote_description_observer_interface.h"
+#include "api/stats/rtc_stats_collector_callback.h"
+#include "api/stats/rtcstats_objects.h"
 #include "api/video_codecs/builtin_video_decoder_factory.h"
 #include "api/video_codecs/builtin_video_encoder_factory.h"
 #include "rtc_base/copy_on_write_buffer.h"
@@ -43,8 +46,7 @@ namespace rocc::webrtc::internal {
 namespace {
 
 void WriteErr(char* buf, size_t cap, const std::string& msg) {
-    if (!buf || cap == 0) return;
-    std::snprintf(buf, cap, "%s", msg.c_str());
+    WriteNativeErr(buf, cap, msg);
 }
 
 class BridgeCreateSdpObserver : public ::webrtc::CreateSessionDescriptionObserver {
@@ -93,6 +95,87 @@ public:
 private:
     std::weak_ptr<NativeObserverBridge> bridge_;
     NativeSdpResultFn cb_{nullptr};
+    void* ctx_{nullptr};
+};
+
+class BridgeStatsSummaryObserver : public ::webrtc::RTCStatsCollectorCallback {
+public:
+    BridgeStatsSummaryObserver(std::weak_ptr<NativeObserverBridge> bridge,
+                               NativeStatsSummaryFn cb,
+                               void* ctx)
+        : bridge_(std::move(bridge)), cb_(cb), ctx_(ctx) {}
+
+    ~BridgeStatsSummaryObserver() override {
+        if (cb_) {
+            cb_(ctx_, nullptr);
+            cb_ = nullptr;
+        }
+    }
+
+    void OnStatsDelivered(
+        const ::webrtc::scoped_refptr<const ::webrtc::RTCStatsReport>& report) override {
+        auto cb = cb_;
+        cb_ = nullptr;
+        if (!cb) return;
+        auto bridge = bridge_.lock();
+        if (!bridge || bridge->IsClosed() || !report) {
+            cb(ctx_, nullptr);
+            return;
+        }
+
+        NativeStatsSummary summary{};
+        std::string qlr;
+        std::string impl;
+
+        for (const ::webrtc::RTCStats& stats : *report) {
+            if (stats.type() == ::webrtc::RTCOutboundRtpStreamStats::kType) {
+                const auto& s = stats.cast_to<::webrtc::RTCOutboundRtpStreamStats>();
+                if (s.kind.has_value() && *s.kind == "video") {
+                    if (s.bytes_sent) summary.bytes_sent = *s.bytes_sent;
+                    if (s.frames_encoded) summary.frames_encoded = *s.frames_encoded;
+                    if (s.frames_per_second) summary.frames_per_second = *s.frames_per_second;
+                    if (s.frame_width) summary.frame_width = *s.frame_width;
+                    if (s.frame_height) summary.frame_height = *s.frame_height;
+                    if (s.quality_limitation_reason) qlr = *s.quality_limitation_reason;
+                    if (s.encoder_implementation) impl = *s.encoder_implementation;
+                } else if (s.kind.has_value() && *s.kind == "audio") {
+                    if (s.bytes_sent) summary.audio_bytes_sent += *s.bytes_sent;
+                    if (s.packets_sent) summary.audio_packets_sent += *s.packets_sent;
+                }
+            } else if (stats.type() == ::webrtc::RTCInboundRtpStreamStats::kType) {
+                const auto& in = stats.cast_to<::webrtc::RTCInboundRtpStreamStats>();
+                if (in.kind.has_value() && *in.kind == "audio") {
+                    if (in.bytes_received) summary.audio_bytes_received += *in.bytes_received;
+                    if (in.packets_received) {
+                        summary.audio_packets_received += static_cast<uint64_t>(*in.packets_received);
+                    }
+                }
+            } else if (stats.type() == ::webrtc::RTCIceCandidatePairStats::kType) {
+                const auto& pair = stats.cast_to<::webrtc::RTCIceCandidatePairStats>();
+                if (pair.nominated.value_or(false) ||
+                    (pair.state.has_value() && *pair.state == "succeeded")) {
+                    if (pair.current_round_trip_time) {
+                        summary.current_rtt_ms = (*pair.current_round_trip_time) * 1000.0;
+                    }
+                    if (pair.available_outgoing_bitrate) {
+                        summary.available_outgoing_bitrate_bps = *pair.available_outgoing_bitrate;
+                    }
+                }
+            } else if (stats.type() == ::webrtc::RTCRemoteInboundRtpStreamStats::kType) {
+                const auto& remote_in = stats.cast_to<::webrtc::RTCRemoteInboundRtpStreamStats>();
+                if (remote_in.packets_lost.has_value() && *remote_in.packets_lost > 0) {
+                    summary.packets_lost += static_cast<uint64_t>(*remote_in.packets_lost);
+                }
+            }
+        }
+        summary.quality_limitation_reason = qlr.c_str();
+        summary.encoder_implementation = impl.c_str();
+        cb(ctx_, &summary);
+    }
+
+private:
+    std::weak_ptr<NativeObserverBridge> bridge_;
+    NativeStatsSummaryFn cb_{nullptr};
     void* ctx_{nullptr};
 };
 
@@ -164,23 +247,6 @@ private:
 
 }  // namespace
 
-struct RoccNativeFactory {
-    std::unique_ptr<::webrtc::Thread> network_thread;
-    std::unique_ptr<::webrtc::Thread> worker_thread;
-    std::unique_ptr<::webrtc::Thread> signaling_thread;
-    ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
-    NativeLogFn log_fn{nullptr};
-    void* log_ctx{nullptr};
-};
-
-struct RoccNativePc {
-    std::shared_ptr<NativeObserverBridge> bridge;
-    ::webrtc::scoped_refptr<::webrtc::PeerConnectionInterface> pc;
-    std::atomic<bool> closed{false};
-    std::mutex dc_mutex;
-    std::map<std::string, ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>> dcs;
-};
-
 #ifdef WEBRTC_WIN
 namespace {
 bool EnsureWinsockInitialized(char* err_buf, size_t err_cap) {
@@ -231,6 +297,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
 #endif
 
     auto* f = new RoccNativeFactory();
+    f->registry = std::make_shared<FactoryResourceRegistry>();
     f->log_fn = log_fn;
     f->log_ctx = log_ctx;
 
@@ -275,6 +342,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     auto create_pc_factory = [f]<typename ThreadPtr>(
                                  ThreadPtr net_thread,
                                  ThreadPtr sig_thread,
+                                 ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> adm,
                                  ::webrtc::scoped_refptr<::webrtc::AudioEncoderFactory> a_enc,
                                  ::webrtc::scoped_refptr<::webrtc::AudioDecoderFactory> a_dec,
                                  std::unique_ptr<::webrtc::VideoEncoderFactory> v_enc,
@@ -284,7 +352,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                           ::webrtc::CreatePeerConnectionFactory(
                               t,
                               t,
-                              nullptr,
+                              adm,
                               a_enc,
                               a_dec,
                               std::move(v_enc),
@@ -295,7 +363,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
             return ::webrtc::CreatePeerConnectionFactory(
                 net_thread,
                 sig_thread,
-                nullptr,
+                std::move(adm),
                 std::move(a_enc),
                 std::move(a_dec),
                 std::move(v_enc),
@@ -313,7 +381,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                 net_thread,
                 f->worker_thread.get(),
                 sig_thread,
-                nullptr,
+                std::move(adm),
                 std::move(a_enc),
                 std::move(a_dec),
                 std::move(v_enc),
@@ -323,11 +391,15 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
         }
     };
 
+    // WebRtcVoiceEngine dereferences AudioEncoderFactory during PeerConnectionFactory creation,
+    // and AudioSource::PushPcm16 feeds WebRTC RTP encoding via our custom AudioDeviceModule.
+    f->adm = enable_audio ? CreateSdkAudioDeviceModule() : nullptr;
     f->factory = create_pc_factory(
         f->network_thread.get(),
         f->signaling_thread.get(),
-        enable_audio ? ::webrtc::CreateBuiltinAudioEncoderFactory() : nullptr,
-        enable_audio ? ::webrtc::CreateBuiltinAudioDecoderFactory() : nullptr,
+        f->adm,
+        ::webrtc::CreateBuiltinAudioEncoderFactory(),
+        ::webrtc::CreateBuiltinAudioDecoderFactory(),
         std::move(video_enc),
         std::move(video_dec));
 
@@ -351,7 +423,11 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
 
 void NativeFactory_Destroy(RoccNativeFactory* f) {
     if (!f) return;
+    if (f->registry) {
+        f->registry->ReleaseAllBeforeThreadShutdown();
+    }
     f->factory = nullptr;
+    f->adm = nullptr;
     if (f->signaling_thread) {
         f->signaling_thread->BlockingCall([] {});
         f->signaling_thread->Stop();
@@ -411,13 +487,12 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
         return nullptr;
     }
 
-    auto bridge = std::make_shared<NativeObserverBridge>(*callbacks);
+    auto bridge = std::make_shared<NativeObserverBridge>(*callbacks, factory->factory, factory->registry);
     auto rtc_cfg = BuildNativeRtcConfig(sdk_cfg);
     ConvertRtcConfigToChromium(rtc_cfg);
 
     ::webrtc::PeerConnectionDependencies deps(bridge.get());
     auto pc_or_err = factory->factory->CreatePeerConnectionOrError(rtc_cfg, std::move(deps));
-    ConvertRtcConfigToApple(rtc_cfg);
 
     if (!pc_or_err.ok()) {
         if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::OperationFailed);
@@ -426,8 +501,15 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
     }
 
     auto* native_pc = new RoccNativePc();
+    native_pc->registry = factory->registry;
+    native_pc->factory = factory->factory;
     native_pc->bridge = std::move(bridge);
     native_pc->pc = pc_or_err.MoveValue();
+    if (native_pc->registry) {
+        native_pc->registry->Register(native_pc, [](void* p) {
+            NativePc_Close(static_cast<RoccNativePc*>(p));
+        });
+    }
     return native_pc;
 }
 
@@ -445,10 +527,19 @@ void NativePc_Close(RoccNativePc* pc) {
         pc->pc->Close();
         pc->pc = nullptr;
     }
+    if (pc->bridge) {
+        pc->bridge->ReleaseFactory();
+    }
+    pc->factory = nullptr;
 }
 
 void NativePc_Destroy(RoccNativePc* pc) {
     if (!pc) return;
+    auto registry = pc->registry;
+    if (registry) {
+        registry->DestroyHandle(pc, [](void* p) { NativePc_Close(static_cast<RoccNativePc*>(p)); });
+        return;
+    }
     NativePc_Close(pc);
     delete pc;
 }
@@ -543,11 +634,13 @@ int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap) {
     return 0;
 }
 
-int NativePc_CreateDataChannel(RoccNativePc* pc,
-                               const char* label,
-                               bool ordered,
-                               char* err_buf,
-                               size_t err_cap) {
+int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
+                                         const char* label,
+                                         bool ordered,
+                                         bool negotiated,
+                                         int id,
+                                         char* err_buf,
+                                         size_t err_cap) {
     if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
         WriteErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
@@ -558,6 +651,10 @@ int NativePc_CreateDataChannel(RoccNativePc* pc,
     }
     ::webrtc::DataChannelInit init;
     init.ordered = ordered;
+    init.negotiated = negotiated;
+    if (id >= 0) {
+        init.id = id;
+    }
     auto dc_or_err = pc->pc->CreateDataChannelOrError(label, &init);
     if (!dc_or_err.ok()) {
         WriteErr(err_buf, err_cap, dc_or_err.error().message());
@@ -568,6 +665,14 @@ int NativePc_CreateDataChannel(RoccNativePc* pc,
     std::lock_guard<std::mutex> lock(pc->dc_mutex);
     pc->dcs[label] = std::move(dc);
     return 0;
+}
+
+int NativePc_CreateDataChannel(RoccNativePc* pc,
+                               const char* label,
+                               bool ordered,
+                               char* err_buf,
+                               size_t err_cap) {
+    return NativePc_CreateDataChannelWithConfig(pc, label, ordered, false, -1, err_buf, err_cap);
 }
 
 int NativePc_SendData(RoccNativePc* pc,
@@ -604,6 +709,15 @@ int NativePc_SendData(RoccNativePc* pc,
 
 ::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc) {
     return pc ? pc->pc.get() : nullptr;
+}
+
+void NativePc_GetStatsSummary(RoccNativePc* pc, NativeStatsSummaryFn cb, void* ctx) {
+    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+        if (cb) cb(ctx, nullptr);
+        return;
+    }
+    auto obs = ::webrtc::make_ref_counted<BridgeStatsSummaryObserver>(pc->bridge, cb, ctx);
+    pc->pc->GetStats(obs.get());
 }
 
 }  // namespace rocc::webrtc::internal

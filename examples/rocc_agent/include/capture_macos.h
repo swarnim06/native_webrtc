@@ -10,16 +10,13 @@
 
 namespace webrtc_demo {
 
-// macOS camera capture backend via AVFoundation (works when libwebrtc C++ VCM is stubbed).
-class MacCameraCaptureBackend : public ICaptureBackend {
+// macOS camera capture backend via AVFoundation.
+class MacCameraCaptureBackend final : public ICaptureBackend {
 public:
     explicit MacCameraCaptureBackend(size_t device_index = 0);
     ~MacCameraCaptureBackend() override;
 
-    bool Start(int width,
-               int height,
-               int fps,
-               webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) override;
+    bool Start(int width, int height, int fps, ICaptureFrameSink* sink) override;
     void Stop() override;
     std::string Name() const override { return "MacCamera"; }
 
@@ -29,15 +26,12 @@ private:
 };
 
 // macOS desktop/display capture backend via ScreenCaptureKit (macOS 12.3+).
-class MacScreenCaptureBackend : public ICaptureBackend {
+class MacScreenCaptureBackend final : public ICaptureBackend {
 public:
     explicit MacScreenCaptureBackend(size_t display_index = 0);
     ~MacScreenCaptureBackend() override;
 
-    bool Start(int width,
-               int height,
-               int fps,
-               webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) override;
+    bool Start(int width, int height, int fps, ICaptureFrameSink* sink) override;
     void Stop() override;
     std::string Name() const override { return "MacScreenCapture"; }
 

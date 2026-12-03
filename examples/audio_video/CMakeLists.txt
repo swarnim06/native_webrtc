@@ -1,0 +1,34 @@
+cmake_minimum_required(VERSION 3.21)
+project(rocc_audio_video_example LANGUAGES CXX)
+
+if(NOT TARGET rocc::webrtc)
+    find_package(rocc-webrtc-sdk CONFIG REQUIRED)
+endif()
+
+add_executable(rocc_audio_video main.cpp)
+target_link_libraries(rocc_audio_video PRIVATE rocc::webrtc)
+set_target_properties(rocc_audio_video PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+if(WIN32 AND TARGET rocc::webrtc_shared)
+    if(NOT TARGET rocc::webrtc_static)
+        set_target_properties(rocc_audio_video PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        )
+    endif()
+    add_custom_command(TARGET rocc_audio_video POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:rocc::webrtc_shared>
+            $<TARGET_FILE_DIR:rocc_audio_video>
+    )
+    if(TARGET rocc_webrtc_native)
+        add_custom_command(TARGET rocc_audio_video POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:rocc_webrtc_native>
+                $<TARGET_FILE_DIR:rocc_audio_video>
+        )
+    endif()
+endif()

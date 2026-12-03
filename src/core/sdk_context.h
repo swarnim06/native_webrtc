@@ -2,6 +2,10 @@
 
 #include "adapters/libwebrtc/native_bridge.h"
 #include "common/logger.h"
+#include "rocc/webrtc/media/audio_source.h"
+#include "rocc/webrtc/media/audio_track.h"
+#include "rocc/webrtc/media/video_source.h"
+#include "rocc/webrtc/media/video_track.h"
 #include "rocc/webrtc/peer/peer_connection.h"
 #include "rocc/webrtc/peer/peer_connection_config.h"
 #include "rocc/webrtc/peer/peer_connection_observer.h"
@@ -11,6 +15,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace rocc::webrtc::internal {
@@ -29,6 +34,17 @@ public:
     [[nodiscard]] Result<std::shared_ptr<PeerConnection>> CreatePeerConnection(
         const PeerConnectionConfig& config,
         std::shared_ptr<PeerConnectionObserver> observer);
+
+    [[nodiscard]] Result<std::shared_ptr<VideoSource>> CreateVideoSource(
+        const VideoSourceConfig& config);
+    [[nodiscard]] Result<std::shared_ptr<VideoTrack>> CreateVideoTrack(
+        const std::string& track_id,
+        const std::shared_ptr<VideoSource>& source);
+    [[nodiscard]] Result<std::shared_ptr<AudioSource>> CreateAudioSource(
+        const AudioSourceConfig& config);
+    [[nodiscard]] Result<std::shared_ptr<AudioTrack>> CreateAudioTrack(
+        const std::string& track_id,
+        const std::shared_ptr<AudioSource>& source);
 
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] size_t ActivePeerConnectionCount() const noexcept;

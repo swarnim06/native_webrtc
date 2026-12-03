@@ -5,18 +5,10 @@
 
 #ifdef __APPLE__
 #include "capture_macos.h"
-#include "codec_factory_macos.h"
 #endif
 
-#include "api/audio_codecs/builtin_audio_decoder_factory.h"
-#include "api/audio_codecs/builtin_audio_encoder_factory.h"
-#include "api/create_peerconnection_factory.h"
-#include "api/make_ref_counted.h"
-#include "api/video_codecs/builtin_video_decoder_factory.h"
-#include "api/video_codecs/builtin_video_encoder_factory.h"
-#include "rtc_base/ssl_adapter.h"
-
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -68,138 +60,137 @@ void WebRtcClient::SetKmEventSink(std::shared_ptr<IKmEventSink> sink) {
     }
 }
 
-bool WebRtcClient::Initialize(SignalingClient* signaling, VideoRenderer* remote_renderer) {
+std::shared_ptr<ScreencastTrackSource> WebRtcClient::CreateVideoCapturePipeline(
+    const std::string& mode,
+    size_t index) {
+    if (!sdk_client_) return nullptr;
+
+    const bool is_screencast = (mode == "screen") || (mode == "synthetic") ||
+                               (mode.empty() && config_.stream.is_screencast);
+    auto vsrc_res = sdk_client_->CreateVideoSource(
+        rocc::webrtc::VideoSourceConfig{
+            .is_screencast = is_screencast,
+            .needs_denoising = false,
+        });
+    if (!vsrc_res.ok()) {
+        std::cerr << "[WebRTC] Failed to create VideoSource: "
+                  << vsrc_res.error().message << std::endl;
+        return nullptr;
+    }
+
+    auto src = std::make_shared<ScreencastTrackSource>(vsrc_res.value());
+    std::unique_ptr<ICaptureBackend> backend;
+    if (mode == "synthetic") {
+        backend = std::make_unique<SyntheticPatternCaptureBackend>();
+    } else if (mode == "screen") {
+#ifdef __APPLE__
+        backend = std::make_unique<MacScreenCaptureBackend>(index);
+#else
+        std::cerr << "[WebRTC] Screen capture (--screen) is currently implemented for macOS only."
+                  << std::endl;
+#endif
+    } else {
+#ifdef __APPLE__
+        backend = std::make_unique<MacCameraCaptureBackend>(index);
+#elif defined(_WIN32)
+        backend = std::make_unique<WinCameraCaptureBackend>(index);
+#endif
+    }
+
+    if (!src->AttachBackend(std::move(backend),
+                            config_.stream.width,
+                            config_.stream.height,
+                            config_.stream.fps)) {
+        if (mode != "synthetic") {
+            std::cerr << "[WebRTC] Hardware capture failed; falling back to SyntheticPattern backend."
+                      << std::endl;
+            if (!src->AttachBackend(std::make_unique<SyntheticPatternCaptureBackend>(),
+                                    config_.stream.width,
+                                    config_.stream.height,
+                                    config_.stream.fps)) {
+                std::cerr << "[WebRTC] Fallback synthetic capture also failed!" << std::endl;
+                return nullptr;
+            }
+        } else {
+            return nullptr;
+        }
+    }
+    return src;
+}
+
+bool WebRtcClient::Initialize(SignalingClient* signaling,
+                              std::shared_ptr<VideoRenderer> remote_renderer) {
     if (initialized_) {
         return true;
     }
     signaling_ = signaling;
-    remote_renderer_ = remote_renderer;
+    remote_renderer_ = std::move(remote_renderer);
 
-    webrtc::InitializeSSL();
+    rocc::webrtc::WebRtcClientConfig sdk_cfg;
+    sdk_cfg.enable_audio = true;
+    sdk_cfg.enable_video = true;
+    sdk_cfg.prefer_hardware_codecs = true;
+    sdk_cfg.log.min_level = rocc::webrtc::LogLevel::Warning;
 
-    network_thread_ = webrtc::Thread::CreateWithSocketServer();
-    network_thread_->SetName("webrtc_network", nullptr);
-    network_thread_->Start();
-
-    signaling_thread_ = webrtc::Thread::Create();
-    signaling_thread_->SetName("webrtc_signaling", nullptr);
-    signaling_thread_->Start();
-
-#ifdef __APPLE__
-    auto video_encoder_factory = CreateMacVideoEncoderFactory(config_.stream.codec);
-    auto video_decoder_factory = CreateMacVideoDecoderFactory();
-#else
-    auto video_encoder_factory = webrtc::CreateBuiltinVideoEncoderFactory();
-    auto video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
-#endif
-
-    auto create_pc_factory = []<typename ThreadPtr>(
-                                 ThreadPtr net_thread,
-                                 ThreadPtr sig_thread,
-                                 webrtc::scoped_refptr<webrtc::AudioEncoderFactory> a_enc,
-                                 webrtc::scoped_refptr<webrtc::AudioDecoderFactory> a_dec,
-                                 std::unique_ptr<webrtc::VideoEncoderFactory> v_enc,
-                                 std::unique_ptr<webrtc::VideoDecoderFactory> v_dec) {
-        if constexpr (requires(ThreadPtr t) {
-                          webrtc::CreatePeerConnectionFactory(
-                              t,
-                              t,
-                              nullptr,
-                              a_enc,
-                              a_dec,
-                              std::move(v_enc),
-                              std::move(v_dec),
-                              nullptr,
-                              nullptr);
-                      }) {
-            return webrtc::CreatePeerConnectionFactory(
-                net_thread,
-                sig_thread,
-                nullptr,
-                std::move(a_enc),
-                std::move(a_dec),
-                std::move(v_enc),
-                std::move(v_dec),
-                nullptr,
-                nullptr);
-        } else {
-            return webrtc::CreatePeerConnectionFactory(
-                net_thread,
-                nullptr,
-                sig_thread,
-                nullptr,
-                std::move(a_enc),
-                std::move(a_dec),
-                std::move(v_enc),
-                std::move(v_dec),
-                nullptr,
-                nullptr);
-        }
-    };
-
-    peer_connection_factory_ = create_pc_factory(
-        network_thread_.get(),
-        signaling_thread_.get(),
-        webrtc::CreateBuiltinAudioEncoderFactory(),
-        webrtc::CreateBuiltinAudioDecoderFactory(),
-        std::move(video_encoder_factory),
-        std::move(video_decoder_factory));
-
-    if (!peer_connection_factory_) {
-        std::cerr << "[WebRTC] Failed to create PeerConnectionFactory!" << std::endl;
+    sdk_client_ = rocc::webrtc::WebRtcClient::Create(sdk_cfg);
+    if (!sdk_client_) {
+        std::cerr << "[WebRTC] Failed to create rocc::webrtc::WebRtcClient!" << std::endl;
+        return false;
+    }
+    if (auto err = sdk_client_->Initialize(); !err.ok()) {
+        std::cerr << "[WebRTC] Failed to initialize rocc::webrtc::WebRtcClient: "
+                  << err.message << std::endl;
         return false;
     }
 
-    // Create shared local console video track source.
-    video_source_ = webrtc::make_ref_counted<ScreencastTrackSource>(config_.stream.is_screencast);
-    std::unique_ptr<ICaptureBackend> backend;
-    if (config_.use_synthetic_capture) {
-        backend = std::make_unique<SyntheticPatternCaptureBackend>();
-    } else if (config_.use_screen_capture) {
-#ifdef __APPLE__
-        backend = std::make_unique<MacScreenCaptureBackend>(config_.screen_display_index);
-#else
-        std::cerr << "[WebRTC] Screen capture (--screen) is currently implemented for macOS only." << std::endl;
-#endif
-    } else {
-#ifdef __APPLE__
-        backend = std::make_unique<MacCameraCaptureBackend>(config_.capture_device_index);
-#else
-        backend = std::make_unique<VcmCaptureBackend>(config_.capture_device_index);
-#endif
-    }
+    const std::string initial_mode =
+        config_.use_synthetic_capture ? "synthetic"
+        : (config_.use_screen_capture ? "screen" : "device");
+    const size_t initial_idx =
+        config_.use_screen_capture ? config_.screen_display_index : config_.capture_device_index;
 
-    if (!video_source_->AttachBackend(std::move(backend),
-                                      config_.stream.width,
-                                      config_.stream.height,
-                                      config_.stream.fps)) {
-        if (!config_.use_synthetic_capture) {
-            std::cerr << "[WebRTC] Hardware/VCM capture failed; falling back to SyntheticPattern backend."
-                      << std::endl;
-            if (!video_source_->AttachBackend(std::make_unique<SyntheticPatternCaptureBackend>(),
-                                              config_.stream.width,
-                                              config_.stream.height,
-                                              config_.stream.fps)) {
-                std::cerr << "[WebRTC] Fallback synthetic capture also failed!" << std::endl;
-                return false;
-            }
-        } else {
-            return false;
-        }
+    video_source_ = CreateVideoCapturePipeline(initial_mode, initial_idx);
+    if (!video_source_) {
+        return false;
     }
 
     const std::string track_id = GenerateUuidV4();
-    local_video_track_ = peer_connection_factory_->CreateVideoTrack(video_source_, track_id);
-    if (!local_video_track_) {
-        std::cerr << "[WebRTC] Failed to create local VideoTrack!" << std::endl;
+    auto vtrack_res = sdk_client_->CreateVideoTrack(track_id, video_source_->SdkSource());
+    if (!vtrack_res.ok()) {
+        std::cerr << "[WebRTC] Failed to create local VideoTrack: "
+                  << vtrack_res.error().message << std::endl;
         return false;
     }
-    local_video_track_->set_content_hint(webrtc::VideoTrackInterface::ContentHint::kDetailed);
-    local_video_track_->set_enabled(true);
+    local_video_track_ = vtrack_res.value();
+    (void)local_video_track_->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
+    (void)local_video_track_->SetEnabled(true);
 
-    std::cout << "[WebRTC] Factory initialized. trackId=" << track_id
+    if (config_.enable_audio_track) {
+        auto asrc_res = sdk_client_->CreateAudioSource();
+        if (asrc_res.ok()) {
+            audio_source_ = asrc_res.value();
+            auto atrack_res = sdk_client_->CreateAudioTrack("rocc-audio-" + GenerateUuidV4(), audio_source_);
+            if (atrack_res.ok()) {
+                local_audio_track_ = atrack_res.value();
+                (void)local_audio_track_->SetEnabled(true);
+                stop_audio_ = false;
+                audio_thread_ = std::thread(&WebRtcClient::AudioToneLoop, this);
+            } else {
+                std::cerr << "[WebRTC] Failed to create AudioTrack: "
+                          << atrack_res.error().message << std::endl;
+            }
+        } else {
+            std::cerr << "[WebRTC] Failed to create AudioSource: "
+                      << asrc_res.error().message << std::endl;
+        }
+    }
+
+    std::cout << "[WebRTC] SDK v" << rocc::webrtc::GetVersionString()
+              << " (" << rocc::webrtc::GetLibWebRtcVersionString() << ") initialized."
+              << " trackId=" << track_id
               << " (" << config_.stream.width << "x" << config_.stream.height
               << "@" << config_.stream.fps << "fps codec=" << config_.stream.codec
+              << " audio=" << (local_audio_track_ ? "on" : "off")
               << " maxBps=" << rocc::ComputeTargetBitrateBps(
                                    config_.stream.width,
                                    config_.stream.height,
@@ -221,22 +212,27 @@ void WebRtcClient::Shutdown() {
         stats_thread_.join();
     }
 
+    stop_audio_ = true;
+    if (audio_thread_.joinable()) {
+        audio_thread_.join();
+    }
+
     CloseAllSessions();
 
-    if (video_source_) {
-        video_source_->StopBackend();
-        video_source_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(media_mutex_);
+        if (video_source_) {
+            video_source_->StopBackend();
+            video_source_.reset();
+        }
+        local_video_track_.reset();
+        local_audio_track_.reset();
+        audio_source_.reset();
     }
-    local_video_track_ = nullptr;
-    peer_connection_factory_ = nullptr;
 
-    if (signaling_thread_) {
-        signaling_thread_->Stop();
-        signaling_thread_.reset();
-    }
-    if (network_thread_) {
-        network_thread_->Stop();
-        network_thread_.reset();
+    if (sdk_client_) {
+        sdk_client_->Shutdown();
+        sdk_client_.reset();
     }
     initialized_ = false;
 }
@@ -280,7 +276,7 @@ std::vector<rocc::IceServerConfig> WebRtcClient::BuildIceServers() const {
 
 std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::ParticipantInfo& remote,
                                                               bool initiate_offer) {
-    if (!initialized_ || remote.id.empty()) {
+    if (!initialized_ || !sdk_client_ || remote.id.empty()) {
         return nullptr;
     }
     if (remote.id == config_.my_user_id) {
@@ -327,12 +323,13 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
                   << std::endl;
     };
     if (remote_renderer_) {
-        cb.on_remote_video_track = [this](const std::string&,
-                                          webrtc::scoped_refptr<webrtc::VideoTrackInterface> track) {
-            if (remote_renderer_ && track) {
-                track->AddOrUpdateSink(remote_renderer_, webrtc::VideoSinkWants());
-            }
-        };
+        cb.on_remote_video_track =
+            [renderer = remote_renderer_](const std::string&,
+                                          std::shared_ptr<rocc::webrtc::VideoTrack> track) {
+                if (renderer && track) {
+                    track->AddSink(renderer);
+                }
+            };
     }
 
     auto session = std::make_shared<PeerSession>(
@@ -340,11 +337,17 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
         config_.my_unique_name,
         remote,
         config_.stream,
-        signaling_thread_.get(),
         std::move(cb));
 
     auto ice_servers = BuildIceServers();
-    if (!session->Initialize(peer_connection_factory_, local_video_track_, ice_servers,
+    std::shared_ptr<rocc::webrtc::VideoTrack> video_track;
+    std::shared_ptr<rocc::webrtc::AudioTrack> audio_track;
+    {
+        std::lock_guard<std::mutex> lock(media_mutex_);
+        video_track = local_video_track_;
+        audio_track = local_audio_track_;
+    }
+    if (!session->Initialize(*sdk_client_, video_track, audio_track, ice_servers,
                              config_.force_relay, initiate_offer)) {
         return nullptr;
     }
@@ -404,8 +407,6 @@ void WebRtcClient::OnRoccAuthenticated(const rocc::AuthResponsePayload& auth) {
 
 void WebRtcClient::OnRoccSdp(const rocc::SdpMessagePayload& sdp) {
     if (!initialized_) return;
-    // Lazy session creation when a remote participant joins after our AUTH response.
-    // Do not race a brand-new local offer ahead of answering an incoming offer.
     const bool should_initiate_offer = (sdp.type != "offer");
     auto session = GetOrCreateSession(sdp.sender, should_initiate_offer);
     if (session) {
@@ -415,7 +416,6 @@ void WebRtcClient::OnRoccSdp(const rocc::SdpMessagePayload& sdp) {
 
 void WebRtcClient::OnRoccIce(const rocc::IceMessagePayload& ice) {
     if (!initialized_) return;
-    // Lazy creation guarantees ICE candidates arriving ahead of SDP are buffered cleanly.
     auto session = GetOrCreateSession(ice.sender, /*initiate_offer=*/true);
     if (session) {
         session->HandleRemoteIceCandidate(ice.ice_candidate);
@@ -433,7 +433,8 @@ void WebRtcClient::OnParticipantDisconnected(const std::string& participant_id) 
         }
     }
     if (session) {
-        std::cout << "[WebRTC] Participant disconnected; closing session " << participant_id << std::endl;
+        std::cout << "[WebRTC] Participant disconnected; closing session "
+                  << participant_id << std::endl;
         session->Close();
     }
 }
@@ -464,6 +465,121 @@ void WebRtcClient::OnRemoteIceCandidate(const std::string& mid,
     OnRoccIce(payload);
 }
 
+void WebRtcClient::AudioToneLoop() {
+    constexpr int kSampleRate = 48000;
+    constexpr size_t kFrames = 480; // 10ms
+    std::vector<int16_t> pcm(kFrames);
+    double phase = 0.0;
+    const double phase_inc = 2.0 * 3.14159265358979323846 *
+                             static_cast<double>(std::max(100, config_.audio_tone_hz)) /
+                             static_cast<double>(kSampleRate);
+    auto next_tick = std::chrono::steady_clock::now();
+
+    while (!stop_audio_) {
+        for (size_t i = 0; i < kFrames; ++i) {
+            pcm[i] = static_cast<int16_t>(std::sin(phase) * 8000.0);
+            phase += phase_inc;
+            if (phase >= 2.0 * 3.14159265358979323846) {
+                phase -= 2.0 * 3.14159265358979323846;
+            }
+        }
+        std::shared_ptr<rocc::webrtc::AudioSource> src;
+        {
+            std::lock_guard<std::mutex> lock(media_mutex_);
+            src = audio_source_;
+        }
+        if (src) {
+            (void)src->PushPcm16(pcm.data(), kSampleRate, 1, kFrames);
+        }
+        next_tick += std::chrono::milliseconds(10);
+        std::this_thread::sleep_until(next_tick);
+    }
+}
+
+bool WebRtcClient::SetVideoEnabled(bool enabled) {
+    std::shared_ptr<rocc::webrtc::VideoTrack> track;
+    {
+        std::lock_guard<std::mutex> lock(media_mutex_);
+        track = local_video_track_;
+    }
+    if (!track) return false;
+    const auto err = track->SetEnabled(enabled);
+    std::cout << "[MediaControl] Video track " << (enabled ? "enabled" : "muted")
+              << (err.ok() ? "" : " (warn: " + err.message + ")") << std::endl;
+    return err.ok();
+}
+
+bool WebRtcClient::SetAudioEnabled(bool enabled) {
+    std::shared_ptr<rocc::webrtc::AudioTrack> track;
+    {
+        std::lock_guard<std::mutex> lock(media_mutex_);
+        track = local_audio_track_;
+    }
+    if (!track) {
+        std::cerr << "[MediaControl] Audio track is not enabled (launch with --audio)." << std::endl;
+        return false;
+    }
+    const auto err = track->SetEnabled(enabled);
+    std::cout << "[MediaControl] Audio track " << (enabled ? "enabled" : "muted")
+              << (err.ok() ? "" : " (warn: " + err.message + ")") << std::endl;
+    return err.ok();
+}
+
+bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
+    if (!initialized_ || !sdk_client_) return false;
+    auto new_src = CreateVideoCapturePipeline(mode, index);
+    if (!new_src) return false;
+
+    const std::string track_id = "rocc-video-" + GenerateUuidV4();
+    auto track_res = sdk_client_->CreateVideoTrack(track_id, new_src->SdkSource());
+    if (!track_res.ok()) {
+        new_src->StopBackend();
+        std::cerr << "[MediaControl] CreateVideoTrack failed: "
+                  << track_res.error().message << std::endl;
+        return false;
+    }
+    auto new_track = track_res.value();
+    (void)new_track->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
+    (void)new_track->SetEnabled(true);
+
+    std::vector<std::shared_ptr<PeerSession>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        for (const auto& [id, s] : sessions_) snapshot.push_back(s);
+    }
+    for (const auto& s : snapshot) {
+        if (s) (void)s->ReplaceVideoTrack(new_track);
+    }
+
+    std::shared_ptr<ScreencastTrackSource> old_src;
+    {
+        std::lock_guard<std::mutex> lock(media_mutex_);
+        old_src = std::move(video_source_);
+        video_source_ = std::move(new_src);
+        local_video_track_ = std::move(new_track);
+    }
+    if (old_src) old_src->StopBackend();
+
+    std::cout << "[MediaControl] Live switched video source -> " << mode
+              << " via RtpSender::SetTrack()" << std::endl;
+    return true;
+}
+
+bool WebRtcClient::SetLiveMaxBitrate(int max_bitrate_bps) {
+    if (!initialized_) return false;
+    std::vector<std::shared_ptr<PeerSession>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        for (const auto& [id, s] : sessions_) snapshot.push_back(s);
+    }
+    for (const auto& s : snapshot) {
+        if (s) (void)s->UpdateMaxBitrate(max_bitrate_bps);
+    }
+    std::cout << "[MediaControl] Live updated max bitrate -> " << max_bitrate_bps
+              << " bps via RtpSender::SetEncodingConfig()" << std::endl;
+    return true;
+}
+
 void WebRtcClient::StatsLoop() {
     const int interval_sec = std::max(1, config_.stream.stats_interval_sec);
     while (!stop_stats_) {
@@ -483,7 +599,6 @@ void WebRtcClient::StatsLoop() {
         for (const auto& s : snapshot) {
             if (s) {
                 s->CollectStats();
-                s->SendHeartbeatDataChannelMessage("{\"type\":\"HEARTBEAT\"}");
             }
         }
     }

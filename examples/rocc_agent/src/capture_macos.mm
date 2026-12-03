@@ -7,20 +7,23 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
-#include "api/video/i420_buffer.h"
-#include "libyuv/convert.h"
-#include "rtc_base/time_utils.h"
-
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 
 namespace webrtc_demo {
 namespace {
 
-void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
-                                webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) {
+int64_t NowSteadyMicros() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    return us > 0 ? us : 1;
+}
+
+void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer, ICaptureFrameSink* sink) {
     if (!pixel_buffer || !sink) return;
 
     const int width = static_cast<int>(CVPixelBufferGetWidth(pixel_buffer));
@@ -32,7 +35,8 @@ void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
     }
 
     const OSType fmt = CVPixelBufferGetPixelFormatType(pixel_buffer);
-    webrtc::scoped_refptr<webrtc::I420Buffer> i420_buf = webrtc::I420Buffer::Create(width, height);
+    const int64_t ts_us = NowSteadyMicros();
+    rocc::webrtc::VideoFrame out_frame;
     bool converted = false;
 
     if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
@@ -42,41 +46,46 @@ void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
         const uint8_t* uv_ptr = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
         const int uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1));
         if (y_ptr && uv_ptr) {
-            libyuv::NV12ToI420(
-                y_ptr, y_stride,
-                uv_ptr, uv_stride,
-                i420_buf->MutableDataY(), i420_buf->StrideY(),
-                i420_buf->MutableDataU(), i420_buf->StrideU(),
-                i420_buf->MutableDataV(), i420_buf->StrideV(),
-                width, height);
+            out_frame = rocc::webrtc::VideoFrame::CreateI420(width, height, ts_us);
+            uint8_t* dst_y = out_frame.MutablePlaneY();
+            uint8_t* dst_u = out_frame.MutablePlaneU();
+            uint8_t* dst_v = out_frame.MutablePlaneV();
+            for (int r = 0; r < height; ++r) {
+                std::memcpy(dst_y + r * out_frame.stride_y, y_ptr + r * y_stride, static_cast<size_t>(width));
+            }
+            const int uv_h = (height + 1) / 2;
+            const int uv_w = (width + 1) / 2;
+            for (int r = 0; r < uv_h; ++r) {
+                const uint8_t* src_uv = uv_ptr + r * uv_stride;
+                uint8_t* row_u = dst_u + r * out_frame.stride_u;
+                uint8_t* row_v = dst_v + r * out_frame.stride_v;
+                for (int c = 0; c < uv_w; ++c) {
+                    row_u[c] = src_uv[c * 2 + 0];
+                    row_v[c] = src_uv[c * 2 + 1];
+                }
+            }
             converted = true;
         }
     } else if (fmt == kCVPixelFormatType_32BGRA) {
         const uint8_t* bgra_ptr = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixel_buffer));
         const int bgra_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(pixel_buffer));
         if (bgra_ptr) {
-            libyuv::ARGBToI420(
-                bgra_ptr, bgra_stride,
-                i420_buf->MutableDataY(), i420_buf->StrideY(),
-                i420_buf->MutableDataU(), i420_buf->StrideU(),
-                i420_buf->MutableDataV(), i420_buf->StrideV(),
-                width, height);
+            out_frame = rocc::webrtc::VideoFrame::CreatePacked(
+                rocc::webrtc::PixelFormat::BGRA, width, height, ts_us);
+            uint8_t* dst = out_frame.MutablePlaneY();
+            const size_t row_bytes = static_cast<size_t>(width) * 4;
+            for (int r = 0; r < height; ++r) {
+                std::memcpy(dst + r * out_frame.stride_y, bgra_ptr + r * bgra_stride, row_bytes);
+            }
             converted = true;
         }
     }
 
     CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
 
-    if (!converted) {
-        return;
+    if (converted && out_frame.IsValid()) {
+        sink->OnCapturedFrame(out_frame);
     }
-
-    webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
-        .set_video_frame_buffer(i420_buf)
-        .set_timestamp_us(webrtc::TimeMicros())
-        .set_rotation(webrtc::kVideoRotation_0)
-        .build();
-    sink->OnFrame(frame);
 }
 
 bool EnsureCameraPermission() {
@@ -112,7 +121,7 @@ bool EnsureCameraPermission() {
 
 @interface RoccMacCameraDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(nonatomic, assign) std::mutex* sinkMutex;
-@property(nonatomic, assign) webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink;
+@property(nonatomic, assign) webrtc_demo::ICaptureFrameSink* sink;
 @end
 
 @implementation RoccMacCameraDelegate
@@ -135,7 +144,7 @@ bool EnsureCameraPermission() {
 API_AVAILABLE(macos(12.3))
 @interface RoccMacScreenDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, assign) std::mutex* sinkMutex;
-@property(nonatomic, assign) webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink;
+@property(nonatomic, assign) webrtc_demo::ICaptureFrameSink* sink;
 @end
 
 @implementation RoccMacScreenDelegate
@@ -188,7 +197,7 @@ namespace webrtc_demo {
 struct MacCameraCaptureBackend::Impl {
     size_t device_index{0};
     std::mutex sink_mutex;
-    webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink{nullptr};
+    webrtc_demo::ICaptureFrameSink* sink{nullptr};
     AVCaptureSession* session{nil};
     RoccMacCameraDelegate* delegate{nil};
     dispatch_queue_t queue{nil};
@@ -206,7 +215,7 @@ MacCameraCaptureBackend::~MacCameraCaptureBackend() {
 bool MacCameraCaptureBackend::Start(int width,
                                     int height,
                                     int fps,
-                                    webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) {
+                                    ICaptureFrameSink* sink) {
     Stop();
     if (!sink) return false;
 
@@ -346,7 +355,7 @@ void MacCameraCaptureBackend::Stop() {
 struct MacScreenCaptureBackend::Impl {
     size_t display_index{0};
     std::mutex sink_mutex;
-    webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink{nullptr};
+    webrtc_demo::ICaptureFrameSink* sink{nullptr};
     id stream{nil};
     id delegate{nil};
     dispatch_queue_t queue{nil};
@@ -364,7 +373,7 @@ MacScreenCaptureBackend::~MacScreenCaptureBackend() {
 bool MacScreenCaptureBackend::Start(int width,
                                     int height,
                                     int fps,
-                                    webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) {
+                                    ICaptureFrameSink* sink) {
     Stop();
     if (!sink) return false;
 

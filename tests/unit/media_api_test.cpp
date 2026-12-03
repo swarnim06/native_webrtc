@@ -1,0 +1,298 @@
+#include <gtest/gtest.h>
+
+#include "rocc/webrtc/advanced/native_media_access.h"
+#include "rocc/webrtc/webrtc.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace rocc::webrtc;
+
+class CountingVideoSink : public VideoSink {
+public:
+    void OnFrame(const VideoFrame& frame) override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++count_;
+            last_width_ = frame.width;
+            last_height_ = frame.height;
+        }
+        cv_.notify_all();
+    }
+
+    bool WaitFrames(int target, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout, [&] { return count_ >= target; });
+    }
+
+    int Count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return count_;
+    }
+
+    int LastWidth() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return last_width_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    int count_{0};
+    int last_width_{0};
+    int last_height_{0};
+};
+
+class CountingAudioSink : public AudioSink {
+public:
+    void OnAudioData(const int16_t* pcm16,
+                     int sample_rate_hz,
+                     size_t channels,
+                     size_t frames_per_channel) override {
+        if (!pcm16) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        ++calls_;
+        last_rate_ = sample_rate_hz;
+        last_channels_ = channels;
+        last_frames_ = frames_per_channel;
+    }
+
+    int Calls() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return calls_;
+    }
+
+    int LastRate() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return last_rate_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    int calls_{0};
+    int last_rate_{0};
+    size_t last_channels_{0};
+    size_t last_frames_{0};
+};
+
+TEST(VideoFrameTest, CreateI420AndPackedValidatePlanesAndStrides) {
+    auto i420 = VideoFrame::CreateI420(64, 48, 12345);
+    ASSERT_TRUE(i420.IsValid());
+    EXPECT_EQ(i420.width, 64);
+    EXPECT_EQ(i420.height, 48);
+    EXPECT_EQ(i420.format, PixelFormat::I420);
+    EXPECT_EQ(i420.timestamp_us, 12345);
+    EXPECT_EQ(i420.stride_y, 64);
+    EXPECT_EQ(i420.stride_u, 32);
+    EXPECT_EQ(i420.stride_v, 32);
+    EXPECT_NE(i420.PlaneY(), nullptr);
+    EXPECT_NE(i420.PlaneU(), nullptr);
+    EXPECT_NE(i420.PlaneV(), nullptr);
+    EXPECT_EQ(i420.PlaneU() - i420.PlaneY(), 64 * 48);
+    EXPECT_EQ(i420.PlaneV() - i420.PlaneU(), 32 * 24);
+
+    auto bgra = VideoFrame::CreatePacked(PixelFormat::BGRA, 32, 24, 99);
+    ASSERT_TRUE(bgra.IsValid());
+    EXPECT_EQ(bgra.stride_y, 32 * 4);
+    EXPECT_NE(bgra.PlaneY(), nullptr);
+    EXPECT_EQ(bgra.PlaneU(), nullptr);
+    EXPECT_EQ(bgra.PlaneV(), nullptr);
+
+    VideoFrame bad;
+    EXPECT_FALSE(bad.IsValid());
+    EXPECT_EQ(bad.PlaneY(), nullptr);
+    bad.width = 16;
+    bad.height = 16;
+    bad.data.resize(10);
+    EXPECT_FALSE(bad.IsValid());
+}
+
+TEST(MediaApiTest, OperationsBeforeInitializeFailCleanly) {
+    auto client = WebRtcClient::Create();
+    EXPECT_EQ(client->CreateVideoSource().error().code, ErrorCode::NotInitialized);
+    EXPECT_EQ(client->CreateAudioSource().error().code, ErrorCode::NotInitialized);
+    EXPECT_EQ(client->CreateVideoTrack("v0", nullptr).error().code, ErrorCode::NotInitialized);
+    EXPECT_EQ(client->CreateAudioTrack("a0", nullptr).error().code, ErrorCode::NotInitialized);
+}
+
+TEST(MediaApiTest, VideoAndAudioSourceTrackSinksAndMediaStreamWork) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc_res = client->CreateVideoSource({.is_screencast = true, .needs_denoising = false});
+    ASSERT_TRUE(vsrc_res.ok());
+    auto vsrc = vsrc_res.value();
+    EXPECT_TRUE(vsrc->Config().is_screencast);
+    EXPECT_NE(advanced::GetNativeVideoSource(*vsrc), nullptr);
+
+    auto vtrack_res = client->CreateVideoTrack("video-0", vsrc);
+    ASSERT_TRUE(vtrack_res.ok());
+    auto vtrack = vtrack_res.value();
+    EXPECT_EQ(vtrack->Id(), "video-0");
+    EXPECT_EQ(vtrack->Kind(), MediaKind::Video);
+    EXPECT_EQ(vtrack->GetState(), TrackState::Live);
+    EXPECT_TRUE(vtrack->IsEnabled());
+    EXPECT_TRUE(vtrack->SetEnabled(false).ok());
+    EXPECT_FALSE(vtrack->IsEnabled());
+    EXPECT_TRUE(vtrack->SetEnabled(true).ok());
+    EXPECT_TRUE(vtrack->SetContentHint(VideoContentHint::Detailed).ok());
+    EXPECT_EQ(vtrack->GetContentHint(), VideoContentHint::Detailed);
+    EXPECT_NE(advanced::GetNativeTrack(*vtrack), nullptr);
+    EXPECT_NE(advanced::GetNativeVideoTrack(*vtrack), nullptr);
+
+    auto vsink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(vsink);
+
+    // Push invalid frame -> error
+    VideoFrame empty;
+    EXPECT_EQ(vsrc->PushFrame(empty).code, ErrorCode::InvalidArgument);
+
+    // Push valid I420, BGRA, and RGBA frames
+    auto f1 = VideoFrame::CreateI420(64, 48, 33000);
+    std::memset(f1.MutablePlaneY(), 120, static_cast<size_t>(64 * 48));
+    ASSERT_TRUE(vsrc->PushFrame(f1).ok());
+
+    auto f2 = VideoFrame::CreatePacked(PixelFormat::BGRA, 64, 48, 66000);
+    ASSERT_TRUE(vsrc->PushFrame(f2).ok());
+
+    auto f3 = VideoFrame::CreatePacked(PixelFormat::RGBA, 64, 48, 99000);
+    ASSERT_TRUE(vsrc->PushFrame(f3).ok());
+
+    EXPECT_EQ(vsrc->DeliveredFrames(), 3u);
+    EXPECT_TRUE(vsink->WaitFrames(3, std::chrono::seconds(2)));
+    EXPECT_EQ(vsink->LastWidth(), 64);
+
+    // Removing / dropping sink stops further delivery cleanly
+    vtrack->RemoveSink(vsink);
+    auto f4 = VideoFrame::CreateI420(64, 48, 132000);
+    ASSERT_TRUE(vsrc->PushFrame(f4).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(vsink->Count(), 3);
+
+    // Audio source + track + local sink
+    auto asrc_res = client->CreateAudioSource({.echo_cancellation = false});
+    ASSERT_TRUE(asrc_res.ok());
+    auto asrc = asrc_res.value();
+    EXPECT_FALSE(asrc->Config().echo_cancellation);
+    EXPECT_NE(advanced::GetNativeAudioSource(*asrc), nullptr);
+
+    auto atrack_res = client->CreateAudioTrack("audio-0", asrc);
+    ASSERT_TRUE(atrack_res.ok());
+    auto atrack = atrack_res.value();
+    EXPECT_EQ(atrack->Id(), "audio-0");
+    EXPECT_EQ(atrack->Kind(), MediaKind::Audio);
+    EXPECT_NE(advanced::GetNativeAudioTrack(*atrack), nullptr);
+
+    auto asink = std::make_shared<CountingAudioSink>();
+    atrack->AddSink(asink);
+
+    std::vector<int16_t> pcm(480 * 2, 1000);
+    EXPECT_EQ(asrc->PushPcm16(nullptr, 48000, 2, 480).code, ErrorCode::InvalidArgument);
+    ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 2, 480).ok());
+    EXPECT_EQ(asrc->DeliveredSamples(), 480u);
+    EXPECT_GE(asink->Calls(), 1);
+    EXPECT_EQ(asink->LastRate(), 48000);
+
+    // MediaStream container semantics
+    auto stream = MediaStream::Create("stream-main");
+    EXPECT_EQ(stream->Id(), "stream-main");
+    ASSERT_TRUE(stream->AddTrack(vtrack).ok());
+    ASSERT_TRUE(stream->AddTrack(atrack).ok());
+    EXPECT_EQ(stream->AddTrack(vtrack).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(stream->GetTracks().size(), 2u);
+    EXPECT_EQ(stream->GetVideoTracks().size(), 1u);
+    EXPECT_EQ(stream->GetAudioTracks().size(), 1u);
+    EXPECT_TRUE(stream->RemoveTrack("video-0").ok());
+    EXPECT_EQ(stream->RemoveTrack("missing").code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(stream->GetTracks().size(), 1u);
+
+    vtrack->ClearSinks();
+    atrack->ClearSinks();
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, PeerConnectionTracksTransceiversAndCodecPreferencesWork) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto pc_res = client->CreatePeerConnection(PeerConnectionConfig{});
+    ASSERT_TRUE(pc_res.ok());
+    auto pc = pc_res.value();
+
+    auto vsrc = client->CreateVideoSource().value();
+    auto vtrack = client->CreateVideoTrack("cam-0", vsrc).value();
+
+    auto sender_res = pc->AddTrack(vtrack, {"stream-0"});
+    ASSERT_TRUE(sender_res.ok()) << sender_res.error().message;
+    auto sender = sender_res.value();
+    EXPECT_EQ(sender->Kind(), MediaKind::Video);
+    EXPECT_NE(sender->Track(), nullptr);
+    EXPECT_EQ(sender->Track()->Id(), "cam-0");
+    ASSERT_EQ(sender->StreamIds().size(), 1u);
+    EXPECT_EQ(sender->StreamIds()[0], "stream-0");
+    EXPECT_NE(advanced::GetNativeRtpSender(*sender), nullptr);
+
+    RtpEncodingConfig enc;
+    enc.max_bitrate_bps = 1'200'000;
+    enc.min_bitrate_bps = 150'000;
+    enc.max_framerate = 30.0;
+    enc.active = true;
+    EXPECT_TRUE(sender->SetEncodingConfig(enc, DegradationPreference::MaintainResolution).ok());
+
+    EXPECT_EQ(pc->GetSenders().size(), 1u);
+    EXPECT_EQ(pc->GetTransceivers().size(), 1u);
+    EXPECT_EQ(pc->GetReceivers().size(), 1u);
+
+    // Transceiver + CodecPreferences check
+    auto tx_list = pc->GetTransceivers();
+    ASSERT_EQ(tx_list.size(), 1u);
+    auto tx = tx_list[0];
+    EXPECT_NE(advanced::GetNativeRtpTransceiver(*tx), nullptr);
+    EXPECT_NE(tx->Receiver(), nullptr);
+    EXPECT_NE(advanced::GetNativeRtpReceiver(*tx->Receiver()), nullptr);
+    EXPECT_TRUE(tx->SetDirection(TransceiverDirection::SendOnly).ok());
+    EXPECT_EQ(tx->Direction(), TransceiverDirection::SendOnly);
+
+    EXPECT_TRUE(tx->SetCodecPreferences({"VP8"}).ok());
+    EXPECT_TRUE(tx->SetCodecPreferences({"H264"}).ok());
+
+    EXPECT_TRUE(pc->CreateDataChannel("heartbeat", {.ordered = true, .negotiated = true, .id = 0}).ok());
+    std::promise<PeerStatsSummary> stats_p;
+    auto stats_f = stats_p.get_future();
+    pc->GetStatsSummary([&](const PeerStatsSummary& s) { stats_p.set_value(s); });
+    ASSERT_EQ(stats_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    (void)stats_f.get();
+
+    // Add transceiver by kind + replace sender track
+    RtpTransceiverInit init;
+    init.direction = TransceiverDirection::RecvOnly;
+    auto atx_res = pc->AddTransceiver(MediaKind::Audio, init);
+    ASSERT_TRUE(atx_res.ok()) << atx_res.error().message;
+    EXPECT_EQ(atx_res.value()->Kind(), MediaKind::Audio);
+    EXPECT_EQ(atx_res.value()->Direction(), TransceiverDirection::RecvOnly);
+
+    auto vtrack2 = client->CreateVideoTrack("cam-1", vsrc).value();
+    EXPECT_TRUE(sender->SetTrack(vtrack2).ok());
+    EXPECT_EQ(sender->Track()->Id(), "cam-1");
+
+    EXPECT_TRUE(pc->RemoveTrack(sender).ok());
+
+    pc->Close();
+    client->Shutdown();
+}
+
+}  // namespace

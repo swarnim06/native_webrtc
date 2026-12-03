@@ -5,9 +5,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -99,6 +101,34 @@ public:
         cv_.notify_all();
     }
 
+    void AttachRemoteVideoSink(std::shared_ptr<VideoSink> sink) {
+        std::lock_guard<std::mutex> lock(mu_);
+        remote_video_sink_ = std::move(sink);
+    }
+
+    void OnTrack(const RemoteTrackInfo& info) override {
+        std::shared_ptr<VideoSink> sink;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            remote_tracks_.push_back(info);
+            sink = remote_video_sink_;
+        }
+        if (info.video_track && sink) {
+            info.video_track->AddSink(sink);
+        }
+        cv_.notify_all();
+    }
+
+    bool WaitRemoteTracks(size_t count, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout, [&]() { return remote_tracks_.size() >= count; });
+    }
+
+    std::vector<RemoteTrackInfo> RemoteTracks() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return remote_tracks_;
+    }
+
     bool WaitConnected(std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mu_);
         return cv_.wait_for(lock, timeout, [&]() {
@@ -165,7 +195,85 @@ private:
     std::vector<std::string> candidates_emitted_;
     std::vector<std::string> errors_;
     std::vector<std::string> messages_;
+    std::shared_ptr<VideoSink> remote_video_sink_;
+    std::vector<RemoteTrackInfo> remote_tracks_;
 };
+
+class DecodedVideoRecorder final : public VideoSink {
+public:
+    void OnFrame(const VideoFrame& frame) override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++frame_count_;
+            last_width_ = frame.width;
+            last_height_ = frame.height;
+        }
+        cv_.notify_all();
+    }
+
+    int Count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return frame_count_;
+    }
+
+    int LastWidth() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return last_width_;
+    }
+
+    int LastHeight() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return last_height_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    int frame_count_{0};
+    int last_width_{0};
+    int last_height_{0};
+};
+
+void RunOfferAnswerExchange(const std::shared_ptr<PeerConnection>& offerer,
+                            const std::shared_ptr<LoopbackObserver>& offer_obs,
+                            const std::shared_ptr<PeerConnection>& answerer,
+                            const std::shared_ptr<LoopbackObserver>& answer_obs,
+                            std::string* out_offer_sdp = nullptr) {
+    std::promise<Result<SessionDescription>> offer_p;
+    auto offer_f = offer_p.get_future();
+    offerer->CreateOffer([&](Result<SessionDescription> res) { offer_p.set_value(std::move(res)); });
+    auto offer_res = offer_f.get();
+    ASSERT_TRUE(offer_res.ok()) << offer_res.error().message;
+    if (out_offer_sdp) *out_offer_sdp = offer_res.value().sdp;
+
+    {
+        std::promise<Error> p1, p2;
+        auto f1 = p1.get_future();
+        auto f2 = p2.get_future();
+        offerer->SetLocalDescription(offer_res.value(), [&](Error e) { p1.set_value(std::move(e)); });
+        answerer->SetRemoteDescription(offer_res.value(), [&](Error e) { p2.set_value(std::move(e)); });
+        ASSERT_TRUE(f1.get().ok());
+        ASSERT_TRUE(f2.get().ok());
+        offer_obs->MarkRemoteReady();
+    }
+
+    std::promise<Result<SessionDescription>> ans_p;
+    auto ans_f = ans_p.get_future();
+    answerer->CreateAnswer([&](Result<SessionDescription> res) { ans_p.set_value(std::move(res)); });
+    auto ans_res = ans_f.get();
+    ASSERT_TRUE(ans_res.ok()) << ans_res.error().message;
+
+    {
+        std::promise<Error> p1, p2;
+        auto f1 = p1.get_future();
+        auto f2 = p2.get_future();
+        answerer->SetLocalDescription(ans_res.value(), [&](Error e) { p2.set_value(std::move(e)); });
+        offerer->SetRemoteDescription(ans_res.value(), [&](Error e) { p1.set_value(std::move(e)); });
+        ASSERT_TRUE(f2.get().ok());
+        ASSERT_TRUE(f1.get().ok());
+        answer_obs->MarkRemoteReady();
+    }
+}
 
 class CountingObserver : public PeerConnectionObserver {
 public:
@@ -335,6 +443,120 @@ TEST(SdkIntegrationTest, NoCallbacksAfterObserverDestroyedAndCleanShutdown) {
     EXPECT_TRUE(extra1.value()->IsClosed());
     EXPECT_TRUE(extra2.value()->IsClosed());
     EXPECT_EQ(client->ActivePeerConnectionCount(), 0u);
+}
+
+TEST(SdkIntegrationTest, LoopbackVideoAndAudioTracksDeliverDecodedFrames) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<LoopbackObserver>();
+    auto obs2 = std::make_shared<LoopbackObserver>();
+    auto remote_sink = std::make_shared<DecodedVideoRecorder>();
+    obs2->AttachRemoteVideoSink(remote_sink);
+
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto vsrc = client->CreateVideoSource().value();
+    auto vtrack = client->CreateVideoTrack("cam-loopback", vsrc).value();
+    auto asrc = client->CreateAudioSource().value();
+    auto atrack = client->CreateAudioTrack("mic-loopback", asrc).value();
+
+    auto vsender_res = pc1->AddTrack(vtrack, {"media-stream"});
+    ASSERT_TRUE(vsender_res.ok()) << vsender_res.error().message;
+    auto asender_res = pc1->AddTrack(atrack, {"media-stream"});
+    ASSERT_TRUE(asender_res.ok()) << asender_res.error().message;
+
+    RtpEncodingConfig enc;
+    enc.max_bitrate_bps = 800'000;
+    enc.min_bitrate_bps = 100'000;
+    enc.max_framerate = 30.0;
+    ASSERT_TRUE(vsender_res.value()->SetEncodingConfig(enc).ok());
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)))
+        << obs1->DebugSummary("pc1") << "\n"
+        << obs2->DebugSummary("pc2");
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)))
+        << obs1->DebugSummary("pc1") << "\n"
+        << obs2->DebugSummary("pc2");
+    ASSERT_TRUE(obs2->WaitRemoteTracks(2, std::chrono::seconds(5)));
+
+    bool saw_video = false;
+    bool saw_audio = false;
+    for (const auto& info : obs2->RemoteTracks()) {
+        EXPECT_NE(info.track, nullptr);
+        EXPECT_NE(info.receiver, nullptr);
+        EXPECT_NE(info.transceiver, nullptr);
+        if (info.kind == MediaKind::Video && info.video_track) saw_video = true;
+        if (info.kind == MediaKind::Audio && info.audio_track) saw_audio = true;
+    }
+    EXPECT_TRUE(saw_video);
+    EXPECT_TRUE(saw_audio);
+
+    // Push BGRA pattern frames until remote VideoSink receives decoded frames.
+    auto frame = VideoFrame::CreatePacked(PixelFormat::BGRA, 160, 120, 0);
+    std::vector<int16_t> pcm(480);
+    for (int k = 0; k < 480; ++k) {
+        pcm[k] = static_cast<int16_t>(((k % 109) < 54) ? 6000 : -6000);
+    }
+    for (int i = 1; i <= 90 && remote_sink->Count() < 2; ++i) {
+        frame.timestamp_us = static_cast<int64_t>(i) * 33'000;
+        uint8_t* px = frame.MutablePlaneY();
+        for (int p = 0; p < frame.width * frame.height; ++p) {
+            px[p * 4 + 0] = static_cast<uint8_t>((p + i * 11) % 255);
+            px[p * 4 + 1] = static_cast<uint8_t>((p / 160 + i * 7) % 255);
+            px[p * 4 + 2] = 200;
+            px[p * 4 + 3] = 255;
+        }
+        ASSERT_TRUE(vsrc->PushFrame(frame).ok());
+        for (int a = 0; a < 3; ++a) {
+            ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    // Keep pushing continuous 10ms audio frames briefly so Opus packets transmit and arrive.
+    for (int a = 0; a < 40; ++a) {
+        ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_GE(vsrc->DeliveredFrames(), 1u);
+    EXPECT_GE(asrc->DeliveredSamples(), 480u);
+    EXPECT_GE(remote_sink->Count(), 1);
+    EXPECT_EQ(remote_sink->LastWidth(), 160);
+    EXPECT_EQ(remote_sink->LastHeight(), 120);
+
+    std::promise<PeerStatsSummary> tx_stats_p;
+    auto tx_stats_f = tx_stats_p.get_future();
+    pc1->GetStatsSummary([&](const PeerStatsSummary& s) { tx_stats_p.set_value(s); });
+    ASSERT_EQ(tx_stats_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const PeerStatsSummary tx_stats = tx_stats_f.get();
+
+    std::promise<PeerStatsSummary> rx_stats_p;
+    auto rx_stats_f = rx_stats_p.get_future();
+    pc2->GetStatsSummary([&](const PeerStatsSummary& s) { rx_stats_p.set_value(s); });
+    ASSERT_EQ(rx_stats_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const PeerStatsSummary rx_stats = rx_stats_f.get();
+
+    EXPECT_GT(tx_stats.audio_packets_sent, 0u)
+        << "tx audio_bytes_sent=" << tx_stats.audio_bytes_sent;
+    EXPECT_GT(tx_stats.audio_bytes_sent, 0u);
+    EXPECT_GT(rx_stats.audio_packets_received, 0u)
+        << "rx audio_bytes_received=" << rx_stats.audio_bytes_received;
+    EXPECT_GT(rx_stats.audio_bytes_received, 0u);
+
+    EXPECT_TRUE(vtrack->SetEnabled(false).ok());
+    EXPECT_TRUE(pc1->RemoveTrack(vsender_res.value()).ok());
+
+    pc1->Close();
+    pc2->Close();
+    client->Shutdown();
 }
 
 }  // namespace

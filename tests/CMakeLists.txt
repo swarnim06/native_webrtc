@@ -24,6 +24,7 @@ if(TARGET rocc::webrtc_static)
         unit/webrtc_error_test.cpp
         unit/config_validation_test.cpp
         unit/sdp_ice_conversion_test.cpp
+        unit/media_api_test.cpp
     )
     target_link_libraries(rocc_sdk_unit_tests PRIVATE
         rocc::webrtc_static

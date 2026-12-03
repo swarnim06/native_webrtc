@@ -5,21 +5,53 @@
  * @brief RAII PImpl wrapper over a single RTCPeerConnection session.
  */
 
+#include "rocc/webrtc/media/media_track.h"
 #include "rocc/webrtc/peer/peer_connection_observer.h"
+#include "rocc/webrtc/peer/rtp_receiver.h"
+#include "rocc/webrtc/peer/rtp_sender.h"
+#include "rocc/webrtc/peer/rtp_transceiver.h"
 #include "rocc/webrtc/signaling/ice_candidate.h"
 #include "rocc/webrtc/signaling/session_description.h"
 #include "rocc/webrtc/webrtc_error.h"
 #include "rocc/webrtc/webrtc_export.h"
 #include "rocc/webrtc/webrtc_types.h"
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace webrtc {
 class PeerConnectionInterface;
 }  // namespace webrtc
 
 namespace rocc::webrtc {
+
+struct DataChannelConfig {
+    bool ordered{true};
+    bool negotiated{false};
+    int id{-1};
+};
+
+struct PeerStatsSummary {
+    uint64_t bytes_sent{0};
+    uint32_t frames_encoded{0};
+    double frames_per_second{0.0};
+    uint32_t frame_width{0};
+    uint32_t frame_height{0};
+    std::string quality_limitation_reason;
+    std::string encoder_implementation;
+    double current_rtt_ms{-1.0};
+    double available_outgoing_bitrate_bps{0.0};
+    uint64_t packets_lost{0};
+    uint64_t audio_bytes_sent{0};
+    uint64_t audio_packets_sent{0};
+    uint64_t audio_bytes_received{0};
+    uint64_t audio_packets_received{0};
+};
+
+using StatsSummaryCallback = std::function<void(const PeerStatsSummary&)>;
 
 /**
  * @brief Thread-safe asynchronous PeerConnection facade.
@@ -51,8 +83,26 @@ public:
     [[nodiscard]] Error AddIceCandidate(const IceCandidate& candidate);
     [[nodiscard]] Error RestartIce();
 
+    [[nodiscard]] Result<std::shared_ptr<RtpSender>> AddTrack(
+        const std::shared_ptr<MediaTrack>& track,
+        const std::vector<std::string>& stream_ids = {});
+    [[nodiscard]] Error RemoveTrack(const std::shared_ptr<RtpSender>& sender);
+
+    [[nodiscard]] Result<std::shared_ptr<RtpTransceiver>> AddTransceiver(
+        MediaKind kind,
+        const RtpTransceiverInit& init = {});
+    [[nodiscard]] Result<std::shared_ptr<RtpTransceiver>> AddTransceiver(
+        const std::shared_ptr<MediaTrack>& track,
+        const RtpTransceiverInit& init = {});
+
+    [[nodiscard]] std::vector<std::shared_ptr<RtpSender>> GetSenders() const;
+    [[nodiscard]] std::vector<std::shared_ptr<RtpReceiver>> GetReceivers() const;
+    [[nodiscard]] std::vector<std::shared_ptr<RtpTransceiver>> GetTransceivers() const;
+
     [[nodiscard]] Error CreateDataChannel(const std::string& label, bool ordered = true);
+    [[nodiscard]] Error CreateDataChannel(const std::string& label, const DataChannelConfig& config);
     [[nodiscard]] Error SendData(const std::string& label, const std::string& payload);
+    void GetStatsSummary(StatsSummaryCallback callback);
 
     void Close();
 

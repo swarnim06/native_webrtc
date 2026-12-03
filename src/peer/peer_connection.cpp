@@ -1,6 +1,7 @@
 #include "rocc/webrtc/peer/peer_connection.h"
 #include "rocc/webrtc/peer/peer_connection_config.h"
 #include "adapters/libwebrtc/native_bridge.h"
+#include "media/media_internal.h"
 
 #include <atomic>
 #include <memory>
@@ -37,6 +38,35 @@ struct PendingCompletionCtx {
     std::weak_ptr<ObserverState> state;
     CompletionCallback cb;
 };
+
+struct PendingStatsCtx {
+    std::weak_ptr<ObserverState> state;
+    StatsSummaryCallback cb;
+};
+
+void HandleNativeStatsSummary(void* raw_ctx, const internal::NativeStatsSummary* stats) {
+    std::unique_ptr<PendingStatsCtx> ctx(static_cast<PendingStatsCtx*>(raw_ctx));
+    auto state = ctx->state.lock();
+    if (!state || state->closed.load(std::memory_order_acquire) || !ctx->cb || !stats) return;
+    PeerStatsSummary out;
+    out.bytes_sent = stats->bytes_sent;
+    out.frames_encoded = stats->frames_encoded;
+    out.frames_per_second = stats->frames_per_second;
+    out.frame_width = stats->frame_width;
+    out.frame_height = stats->frame_height;
+    out.quality_limitation_reason =
+        stats->quality_limitation_reason ? stats->quality_limitation_reason : "";
+    out.encoder_implementation =
+        stats->encoder_implementation ? stats->encoder_implementation : "";
+    out.current_rtt_ms = stats->current_rtt_ms;
+    out.available_outgoing_bitrate_bps = stats->available_outgoing_bitrate_bps;
+    out.packets_lost = stats->packets_lost;
+    out.audio_bytes_sent = stats->audio_bytes_sent;
+    out.audio_packets_sent = stats->audio_packets_sent;
+    out.audio_bytes_received = stats->audio_bytes_received;
+    out.audio_packets_received = stats->audio_packets_received;
+    ctx->cb(out);
+}
 
 void HandleNativeSdpResult(void* raw_ctx,
                            bool ok,
@@ -105,11 +135,63 @@ void OnNativeRenegotiationNeeded(void* user_data) {
     if (auto obs = state->LockObserver()) obs->OnRenegotiationNeeded();
 }
 
-void OnNativeTrack(void* user_data, const char* track_id, const char* mid, int kind) {
+void OnNativeTrack(void* user_data,
+                   const char* track_id,
+                   const char* mid,
+                   int kind,
+                   internal::RoccNativeTrack* track,
+                   internal::RoccNativeReceiver* receiver,
+                   internal::RoccNativeTransceiver* transceiver) {
     auto* state = static_cast<ObserverState*>(user_data);
-    if (auto obs = state->LockObserver()) {
-        obs->OnTrack(RemoteTrackInfo{track_id ? track_id : "", mid ? mid : "", static_cast<MediaKind>(kind)});
+    auto obs = state->LockObserver();
+    if (!obs) {
+        if (track) internal::NativeTrack_Destroy(track);
+        if (receiver) internal::NativeReceiver_Destroy(receiver);
+        if (transceiver) internal::NativeTransceiver_Destroy(transceiver);
+        return;
     }
+    RemoteTrackInfo info;
+    info.track_id = track_id ? track_id : "";
+    info.mid = mid ? mid : "";
+    info.kind = static_cast<MediaKind>(kind);
+    info.track = internal::WrapNativeTrack(track);
+    info.video_track = std::dynamic_pointer_cast<VideoTrack>(info.track);
+    info.audio_track = std::dynamic_pointer_cast<AudioTrack>(info.track);
+    info.receiver = internal::WrapNativeReceiver(receiver);
+    info.transceiver = internal::WrapNativeTransceiver(transceiver);
+    obs->OnTrack(info);
+}
+
+struct TransceiverInitStorage {
+    std::vector<const char*> stream_id_ptrs;
+    std::vector<internal::NativeEncodingSpec> encoding_specs;
+    internal::NativeTransceiverInitSpec spec;
+};
+
+TransceiverInitStorage BuildTransceiverInit(const RtpTransceiverInit& init) {
+    TransceiverInitStorage storage;
+    storage.stream_id_ptrs.reserve(init.stream_ids.size());
+    for (const auto& s : init.stream_ids) {
+        storage.stream_id_ptrs.push_back(s.c_str());
+    }
+    storage.encoding_specs.reserve(init.send_encodings.size());
+    for (const auto& enc : init.send_encodings) {
+        storage.encoding_specs.push_back(internal::ToNativeEncodingSpec(enc));
+    }
+    storage.spec.direction = static_cast<int>(init.direction);
+    storage.spec.stream_ids =
+        storage.stream_id_ptrs.empty() ? nullptr : storage.stream_id_ptrs.data();
+    storage.spec.stream_id_count = storage.stream_id_ptrs.size();
+    storage.spec.encodings =
+        storage.encoding_specs.empty() ? nullptr : storage.encoding_specs.data();
+    storage.spec.encoding_count = storage.encoding_specs.size();
+    return storage;
+}
+
+template <typename NativeT, typename WrapperT, WrapperT (*WrapFn)(NativeT*)>
+void CollectWrappedItem(void* ctx, NativeT* native_item) {
+    if (!ctx || !native_item) return;
+    static_cast<std::vector<WrapperT>*>(ctx)->push_back(WrapFn(native_item));
 }
 
 void OnNativeDcState(void* user_data, const char* label, bool is_open) {
@@ -291,10 +373,168 @@ Error PeerConnection::RestartIce() {
     return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
 }
 
-Error PeerConnection::CreateDataChannel(const std::string& label, bool ordered) {
+Result<std::shared_ptr<RtpSender>> PeerConnection::AddTrack(
+    const std::shared_ptr<MediaTrack>& track,
+    const std::vector<std::string>& stream_ids) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Result<std::shared_ptr<RtpSender>>::Err(
+            ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    internal::RoccNativeTrack* native_track = internal::ExtractNativeTrackBridge(track);
+    if (!native_track) {
+        return Result<std::shared_ptr<RtpSender>>::Err(
+            ErrorCode::InvalidArgument, "MediaTrack cannot be null");
+    }
+    std::vector<const char*> stream_ptrs;
+    stream_ptrs.reserve(stream_ids.size());
+    for (const auto& sid : stream_ids) {
+        stream_ptrs.push_back(sid.c_str());
+    }
+    int err_code = 0;
     char err_buf[512] = {0};
-    int code = internal::NativePc_CreateDataChannel(
-        impl_->native_pc_, label.c_str(), ordered, err_buf, sizeof(err_buf));
+    auto* native_sender = internal::NativePc_AddTrack(
+        impl_->native_pc_,
+        native_track,
+        stream_ptrs.empty() ? nullptr : stream_ptrs.data(),
+        stream_ptrs.size(),
+        &err_code,
+        err_buf,
+        sizeof(err_buf));
+    if (!native_sender) {
+        return Result<std::shared_ptr<RtpSender>>::Err(
+            err_code == 0 ? ErrorCode::OperationFailed : static_cast<ErrorCode>(err_code),
+            err_buf[0] != '\0' ? err_buf : "AddTrack failed");
+    }
+    return Result<std::shared_ptr<RtpSender>>::Ok(internal::WrapNativeSender(native_sender));
+}
+
+Error PeerConnection::RemoveTrack(const std::shared_ptr<RtpSender>& sender) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Error::Make(ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    if (!sender || !sender->NativeBridgeHandle()) {
+        return Error::Make(ErrorCode::InvalidArgument, "RtpSender cannot be null");
+    }
+    char err_buf[512] = {0};
+    const int code = internal::NativePc_RemoveTrack(
+        impl_->native_pc_, sender->NativeBridgeHandle(), err_buf, sizeof(err_buf));
+    return internal::CodeToError(code, err_buf);
+}
+
+Result<std::shared_ptr<RtpTransceiver>> PeerConnection::AddTransceiver(
+    MediaKind kind,
+    const RtpTransceiverInit& init) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Result<std::shared_ptr<RtpTransceiver>>::Err(
+            ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    const auto storage = BuildTransceiverInit(init);
+    int err_code = 0;
+    char err_buf[512] = {0};
+    auto* native_tx = internal::NativePc_AddTransceiverByKind(
+        impl_->native_pc_,
+        static_cast<int>(kind),
+        &storage.spec,
+        &err_code,
+        err_buf,
+        sizeof(err_buf));
+    if (!native_tx) {
+        return Result<std::shared_ptr<RtpTransceiver>>::Err(
+            err_code == 0 ? ErrorCode::OperationFailed : static_cast<ErrorCode>(err_code),
+            err_buf[0] != '\0' ? err_buf : "AddTransceiver failed");
+    }
+    return Result<std::shared_ptr<RtpTransceiver>>::Ok(
+        internal::WrapNativeTransceiver(native_tx));
+}
+
+Result<std::shared_ptr<RtpTransceiver>> PeerConnection::AddTransceiver(
+    const std::shared_ptr<MediaTrack>& track,
+    const RtpTransceiverInit& init) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Result<std::shared_ptr<RtpTransceiver>>::Err(
+            ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    internal::RoccNativeTrack* native_track = internal::ExtractNativeTrackBridge(track);
+    if (!native_track) {
+        return Result<std::shared_ptr<RtpTransceiver>>::Err(
+            ErrorCode::InvalidArgument, "MediaTrack cannot be null");
+    }
+    const auto storage = BuildTransceiverInit(init);
+    int err_code = 0;
+    char err_buf[512] = {0};
+    auto* native_tx = internal::NativePc_AddTransceiverByTrack(
+        impl_->native_pc_,
+        native_track,
+        &storage.spec,
+        &err_code,
+        err_buf,
+        sizeof(err_buf));
+    if (!native_tx) {
+        return Result<std::shared_ptr<RtpTransceiver>>::Err(
+            err_code == 0 ? ErrorCode::OperationFailed : static_cast<ErrorCode>(err_code),
+            err_buf[0] != '\0' ? err_buf : "AddTransceiver failed");
+    }
+    return Result<std::shared_ptr<RtpTransceiver>>::Ok(
+        internal::WrapNativeTransceiver(native_tx));
+}
+
+std::vector<std::shared_ptr<RtpSender>> PeerConnection::GetSenders() const {
+    std::vector<std::shared_ptr<RtpSender>> out;
+    if (!IsClosed() && impl_->native_pc_) {
+        internal::NativePc_ForEachSender(
+            impl_->native_pc_,
+            &CollectWrappedItem<internal::RoccNativeSender,
+                                std::shared_ptr<RtpSender>,
+                                &internal::WrapNativeSender>,
+            &out);
+    }
+    return out;
+}
+
+std::vector<std::shared_ptr<RtpReceiver>> PeerConnection::GetReceivers() const {
+    std::vector<std::shared_ptr<RtpReceiver>> out;
+    if (!IsClosed() && impl_->native_pc_) {
+        internal::NativePc_ForEachReceiver(
+            impl_->native_pc_,
+            &CollectWrappedItem<internal::RoccNativeReceiver,
+                                std::shared_ptr<RtpReceiver>,
+                                &internal::WrapNativeReceiver>,
+            &out);
+    }
+    return out;
+}
+
+std::vector<std::shared_ptr<RtpTransceiver>> PeerConnection::GetTransceivers() const {
+    std::vector<std::shared_ptr<RtpTransceiver>> out;
+    if (!IsClosed() && impl_->native_pc_) {
+        internal::NativePc_ForEachTransceiver(
+            impl_->native_pc_,
+            &CollectWrappedItem<internal::RoccNativeTransceiver,
+                                std::shared_ptr<RtpTransceiver>,
+                                &internal::WrapNativeTransceiver>,
+            &out);
+    }
+    return out;
+}
+
+Error PeerConnection::CreateDataChannel(const std::string& label, bool ordered) {
+    return CreateDataChannel(label, DataChannelConfig{.ordered = ordered});
+}
+
+Error PeerConnection::CreateDataChannel(const std::string& label,
+                                        const DataChannelConfig& config) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Error::Make(ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    char err_buf[512] = {0};
+    const int code = internal::NativePc_CreateDataChannelWithConfig(
+        impl_->native_pc_,
+        label.c_str(),
+        config.ordered,
+        config.negotiated,
+        config.id,
+        err_buf,
+        sizeof(err_buf));
     return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
 }
 
@@ -303,6 +543,14 @@ Error PeerConnection::SendData(const std::string& label, const std::string& payl
     int code = internal::NativePc_SendData(
         impl_->native_pc_, label.c_str(), payload.data(), payload.size(), err_buf, sizeof(err_buf));
     return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+}
+
+void PeerConnection::GetStatsSummary(StatsSummaryCallback callback) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return;
+    }
+    auto* ctx = new PendingStatsCtx{impl_->state_, std::move(callback)};
+    internal::NativePc_GetStatsSummary(impl_->native_pc_, &HandleNativeStatsSummary, ctx);
 }
 
 void PeerConnection::Close() {

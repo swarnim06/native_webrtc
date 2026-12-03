@@ -34,6 +34,28 @@ Result<std::shared_ptr<PeerConnection>> WebRtcClient::CreatePeerConnection(
     return impl_->context.CreatePeerConnection(config, std::move(observer));
 }
 
+Result<std::shared_ptr<VideoSource>> WebRtcClient::CreateVideoSource(
+    const VideoSourceConfig& config) {
+    return impl_->context.CreateVideoSource(config);
+}
+
+Result<std::shared_ptr<VideoTrack>> WebRtcClient::CreateVideoTrack(
+    const std::string& track_id,
+    const std::shared_ptr<VideoSource>& source) {
+    return impl_->context.CreateVideoTrack(track_id, source);
+}
+
+Result<std::shared_ptr<AudioSource>> WebRtcClient::CreateAudioSource(
+    const AudioSourceConfig& config) {
+    return impl_->context.CreateAudioSource(config);
+}
+
+Result<std::shared_ptr<AudioTrack>> WebRtcClient::CreateAudioTrack(
+    const std::string& track_id,
+    const std::shared_ptr<AudioSource>& source) {
+    return impl_->context.CreateAudioTrack(track_id, source);
+}
+
 bool WebRtcClient::IsInitialized() const noexcept {
     return impl_->context.IsInitialized();
 }

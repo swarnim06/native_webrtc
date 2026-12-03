@@ -28,12 +28,20 @@ set(ROCC_WEBRTC_PUBLIC_CORE_SOURCES
     src/core/webrtc_client.cpp
     src/core/webrtc_types.cpp
     src/core/webrtc_version.cpp
+    src/media/media_stream.cpp
+    src/media/audio/audio_source.cpp
+    src/media/audio/audio_track.cpp
+    src/media/video/video_frame.cpp
+    src/media/video/video_source.cpp
+    src/media/video/video_track.cpp
     src/peer/peer_connection.cpp
+    src/peer/rtp_objects.cpp
 )
 
 set(ROCC_WEBRTC_ADAPTER_SOURCES
     src/signaling/sdp_ice_utils.cpp
     src/adapters/libwebrtc/native_bridge.cpp
+    src/adapters/libwebrtc/media/media_bridge.cpp
     src/adapters/libwebrtc/peer/native_observer_bridge.cpp
 )
 
@@ -144,6 +152,9 @@ if(ROCC_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt
 endif()
 
 if(ROCC_BUILD_EXAMPLES)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/audio_video/CMakeLists.txt")
+        add_subdirectory(examples/audio_video)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/browser_interop/CMakeLists.txt")
         add_subdirectory(examples/browser_interop)
     endif()

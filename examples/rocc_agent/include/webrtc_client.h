@@ -2,13 +2,8 @@
 
 #include "capture_source.h"
 #include "peer_session.h"
+#include "rocc/webrtc/webrtc.h"
 #include "rocc_signaling_types.h"
-#include "webrtc_compat.h"
-
-#include "api/media_stream_interface.h"
-#include "api/peer_connection_interface.h"
-#include "api/scoped_refptr.h"
-#include "rtc_base/thread.h"
 
 #include <atomic>
 #include <cstddef>
@@ -28,6 +23,8 @@ struct WebRtcClientConfig {
     rocc::VideoStreamConfig stream;
     bool use_synthetic_capture{false};
     bool use_screen_capture{false};
+    bool enable_audio_track{false};
+    int audio_tone_hz{440};
     size_t capture_device_index{0};
     size_t screen_display_index{0};
     std::string stun_url;
@@ -55,14 +52,15 @@ public:
                    const std::string& payload) override;
 };
 
-// Multi-participant WebRTC room manager owning a shared PeerConnectionFactory,
-// shared ScreencastTrackSource, per-participant PeerSessions, and periodic RTCStats telemetry.
+// Multi-participant WebRTC room manager owning a shared rocc::webrtc::WebRtcClient,
+// local VideoSource/VideoTrack, per-participant PeerSessions, and periodic RTCStats telemetry.
 class WebRtcClient {
 public:
     explicit WebRtcClient(WebRtcClientConfig config = WebRtcClientConfig{});
     ~WebRtcClient();
 
-    bool Initialize(SignalingClient* signaling, VideoRenderer* remote_renderer = nullptr);
+    bool Initialize(SignalingClient* signaling,
+                    std::shared_ptr<VideoRenderer> remote_renderer = nullptr);
     void Shutdown();
 
     void SetKmEventSink(std::shared_ptr<IKmEventSink> sink);
@@ -81,24 +79,36 @@ public:
     size_t ActivePeerCount() const;
     const WebRtcClientConfig& config() const { return config_; }
 
+    // Runtime Milestone 2 SDK media controls
+    bool SetVideoEnabled(bool enabled);
+    bool SetAudioEnabled(bool enabled);
+    bool SwitchVideoSource(const std::string& mode, size_t index = 0);
+    bool SetLiveMaxBitrate(int max_bitrate_bps);
+
 private:
+    std::shared_ptr<ScreencastTrackSource> CreateVideoCapturePipeline(const std::string& mode,
+                                                                      size_t index);
     std::shared_ptr<PeerSession> GetOrCreateSession(const rocc::ParticipantInfo& remote,
                                                     bool initiate_offer);
     std::vector<rocc::IceServerConfig> BuildIceServers() const;
+    void AudioToneLoop();
     void StatsLoop();
     void CloseAllSessions();
 
     WebRtcClientConfig config_;
     SignalingClient* signaling_{nullptr};
-    VideoRenderer* remote_renderer_{nullptr};
+    std::shared_ptr<VideoRenderer> remote_renderer_;
     std::shared_ptr<IKmEventSink> km_sink_;
 
-    std::unique_ptr<webrtc::Thread> network_thread_;
-    std::unique_ptr<webrtc::Thread> signaling_thread_;
+    std::unique_ptr<rocc::webrtc::WebRtcClient> sdk_client_;
+    mutable std::mutex media_mutex_;
+    std::shared_ptr<ScreencastTrackSource> video_source_;
+    std::shared_ptr<rocc::webrtc::VideoTrack> local_video_track_;
+    std::shared_ptr<rocc::webrtc::AudioSource> audio_source_;
+    std::shared_ptr<rocc::webrtc::AudioTrack> local_audio_track_;
 
-    webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> peer_connection_factory_;
-    webrtc::scoped_refptr<ScreencastTrackSource> video_source_;
-    webrtc::scoped_refptr<webrtc::VideoTrackInterface> local_video_track_;
+    std::atomic<bool> stop_audio_{false};
+    std::thread audio_thread_;
 
     mutable std::mutex sessions_mutex_;
     std::vector<rocc::IceServerConfig> rocc_ice_servers_;

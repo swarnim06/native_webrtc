@@ -1,4 +1,5 @@
 #include "core/sdk_context.h"
+#include "media/media_internal.h"
 
 #include <algorithm>
 #include <utility>
@@ -103,6 +104,52 @@ Result<std::shared_ptr<PeerConnection>> SdkContext::CreatePeerConnection(
         peers_.push_back(pc);
     }
     return Result<std::shared_ptr<PeerConnection>>::Ok(std::move(pc));
+}
+
+Result<std::shared_ptr<VideoSource>> SdkContext::CreateVideoSource(
+    const VideoSourceConfig& config) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Result<std::shared_ptr<VideoSource>>::Err(
+            ErrorCode::NotInitialized,
+            "WebRtcClient must be initialized before CreateVideoSource");
+    }
+    return CreateVideoSourceInstance(config);
+}
+
+Result<std::shared_ptr<VideoTrack>> SdkContext::CreateVideoTrack(
+    const std::string& track_id,
+    const std::shared_ptr<VideoSource>& source) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Result<std::shared_ptr<VideoTrack>>::Err(
+            ErrorCode::NotInitialized,
+            "WebRtcClient must be initialized before CreateVideoTrack");
+    }
+    return CreateVideoTrackInstance(native_factory_, track_id, source);
+}
+
+Result<std::shared_ptr<AudioSource>> SdkContext::CreateAudioSource(
+    const AudioSourceConfig& config) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Result<std::shared_ptr<AudioSource>>::Err(
+            ErrorCode::NotInitialized,
+            "WebRtcClient must be initialized before CreateAudioSource");
+    }
+    return CreateAudioSourceInstance(native_factory_, config);
+}
+
+Result<std::shared_ptr<AudioTrack>> SdkContext::CreateAudioTrack(
+    const std::string& track_id,
+    const std::shared_ptr<AudioSource>& source) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Result<std::shared_ptr<AudioTrack>>::Err(
+            ErrorCode::NotInitialized,
+            "WebRtcClient must be initialized before CreateAudioTrack");
+    }
+    return CreateAudioTrackInstance(native_factory_, track_id, source);
 }
 
 bool SdkContext::IsInitialized() const noexcept {

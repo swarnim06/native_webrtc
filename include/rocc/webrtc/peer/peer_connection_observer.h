@@ -5,22 +5,33 @@
  * @brief Observer interface receiving asynchronous PeerConnection lifecycle, ICE, and track events.
  */
 
+#include "rocc/webrtc/media/audio_track.h"
+#include "rocc/webrtc/media/media_track.h"
+#include "rocc/webrtc/media/video_track.h"
+#include "rocc/webrtc/peer/rtp_receiver.h"
+#include "rocc/webrtc/peer/rtp_transceiver.h"
 #include "rocc/webrtc/signaling/ice_candidate.h"
 #include "rocc/webrtc/webrtc_error.h"
 #include "rocc/webrtc/webrtc_export.h"
 #include "rocc/webrtc/webrtc_types.h"
 
+#include <memory>
 #include <string>
 
 namespace rocc::webrtc {
 
 /**
- * @brief Lightweight metadata emitted when a remote track is negotiated (expanded in Milestone 2).
+ * @brief Track and transceiver metadata emitted when a remote track is negotiated.
  */
 struct RemoteTrackInfo {
     std::string track_id;
     std::string mid;
     MediaKind kind{MediaKind::Video};
+    std::shared_ptr<MediaTrack> track;
+    std::shared_ptr<VideoTrack> video_track;
+    std::shared_ptr<AudioTrack> audio_track;
+    std::shared_ptr<RtpReceiver> receiver;
+    std::shared_ptr<RtpTransceiver> transceiver;
 };
 
 /**
