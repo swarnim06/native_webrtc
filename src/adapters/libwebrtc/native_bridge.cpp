@@ -220,6 +220,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     f->network_thread = ::webrtc::Thread::CreateWithSocketServer();
     if (!f->network_thread || !f->network_thread->SetName("rocc_webrtc_net", nullptr) ||
         !f->network_thread->Start()) {
+        f->network_thread.reset();
         WriteErr(err_buf, err_cap, "Failed to start WebRTC network thread");
         NativeFactory_Destroy(f);
         return nullptr;
@@ -228,6 +229,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     f->signaling_thread = ::webrtc::Thread::Create();
     if (!f->signaling_thread || !f->signaling_thread->SetName("rocc_webrtc_sig", nullptr) ||
         !f->signaling_thread->Start()) {
+        f->signaling_thread.reset();
         WriteErr(err_buf, err_cap, "Failed to start WebRTC signaling thread");
         NativeFactory_Destroy(f);
         return nullptr;
@@ -285,6 +287,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
             f->worker_thread = ::webrtc::Thread::Create();
             if (!f->worker_thread || !f->worker_thread->SetName("rocc_webrtc_wrk", nullptr) ||
                 !f->worker_thread->Start()) {
+                f->worker_thread.reset();
                 return nullptr;
             }
             return ::webrtc::CreatePeerConnectionFactory(
@@ -315,6 +318,12 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
         return nullptr;
     }
 
+    // Drain any async initialization tasks posted onto WebRTC threads before returning
+    // so an immediate Shutdown() cannot race with startup.
+    if (f->network_thread) f->network_thread->BlockingCall([] {});
+    if (f->worker_thread) f->worker_thread->BlockingCall([] {});
+    if (f->signaling_thread) f->signaling_thread->BlockingCall([] {});
+
     if (f->log_fn) {
         f->log_fn(f->log_ctx, static_cast<int>(LogLevel::Info), "PeerConnectionFactory initialized");
     }
@@ -325,14 +334,17 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
     if (!f) return;
     f->factory = nullptr;
     if (f->signaling_thread) {
+        f->signaling_thread->BlockingCall([] {});
         f->signaling_thread->Stop();
         f->signaling_thread.reset();
     }
     if (f->worker_thread) {
+        f->worker_thread->BlockingCall([] {});
         f->worker_thread->Stop();
         f->worker_thread.reset();
     }
     if (f->network_thread) {
+        f->network_thread->BlockingCall([] {});
         f->network_thread->Stop();
         f->network_thread.reset();
     }
