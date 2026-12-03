@@ -1,3 +1,7 @@
+#ifndef __APPLE__
+#include "mac_libcxx_abi.h"
+#endif
+
 #include "peer_session.h"
 #include "rocc_protocol.h"
 
