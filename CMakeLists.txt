@@ -51,11 +51,6 @@ if(APPLE)
 endif()
 
 function(rocc_configure_sdk_target target_name is_shared)
-    target_sources(${target_name} PRIVATE
-        ${ROCC_WEBRTC_PUBLIC_CORE_SOURCES}
-        ${ROCC_WEBRTC_ADAPTER_SOURCES}
-    )
-
     target_include_directories(${target_name}
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -74,8 +69,23 @@ function(rocc_configure_sdk_target target_name is_shared)
     rocc_apply_platform_options(${target_name})
     rocc_apply_sanitizers(${target_name})
 
-    # LibWebRTC is linked strictly PRIVATE so no libwebrtc headers/macros leak to consumers.
-    target_link_libraries(${target_name} PRIVATE LibWebRTC::LibWebRTC)
+    if(WIN32 AND is_shared)
+        # On Windows, prebuilt webrtc.lib uses /MT, so isolate libwebrtc + adapters
+        # inside rocc_webrtc_native.dll (/MT, pure C ABI) and build rocc_webrtc.dll
+        # with /MD so STL public API objects share one heap with /MD callers.
+        target_sources(${target_name} PRIVATE ${ROCC_WEBRTC_PUBLIC_CORE_SOURCES})
+        set_target_properties(${target_name} PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        )
+        target_link_libraries(${target_name} PRIVATE rocc_webrtc_native)
+    else()
+        target_sources(${target_name} PRIVATE
+            ${ROCC_WEBRTC_PUBLIC_CORE_SOURCES}
+            ${ROCC_WEBRTC_ADAPTER_SOURCES}
+        )
+        # LibWebRTC is linked strictly PRIVATE so no libwebrtc headers/macros leak to consumers.
+        target_link_libraries(${target_name} PRIVATE LibWebRTC::LibWebRTC)
+    endif()
 endfunction()
 
 if(ROCC_BUILD_STATIC)
@@ -94,6 +104,21 @@ if(ROCC_BUILD_STATIC)
 endif()
 
 if(ROCC_BUILD_SHARED)
+    if(WIN32)
+        add_library(rocc_webrtc_native SHARED ${ROCC_WEBRTC_ADAPTER_SOURCES})
+        target_include_directories(rocc_webrtc_native PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_compile_definitions(rocc_webrtc_native
+            PUBLIC ROCC_NATIVE_SHARED
+            PRIVATE ROCC_NATIVE_EXPORTS
+        )
+        rocc_apply_compiler_options(rocc_webrtc_native)
+        rocc_apply_platform_options(rocc_webrtc_native)
+        target_link_libraries(rocc_webrtc_native PRIVATE LibWebRTC::LibWebRTC)
+    endif()
+
     add_library(rocc_webrtc_shared SHARED)
     rocc_configure_sdk_target(rocc_webrtc_shared TRUE)
     set_target_properties(rocc_webrtc_shared PROPERTIES

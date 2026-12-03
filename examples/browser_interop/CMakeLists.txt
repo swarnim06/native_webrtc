@@ -14,9 +14,21 @@ set_target_properties(rocc_browser_interop PROPERTIES
 )
 
 if(WIN32 AND TARGET rocc::webrtc_shared)
+    if(NOT TARGET rocc::webrtc_static)
+        set_target_properties(rocc_browser_interop PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        )
+    endif()
     add_custom_command(TARGET rocc_browser_interop POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:rocc::webrtc_shared>
             $<TARGET_FILE_DIR:rocc_browser_interop>
     )
+    if(TARGET rocc_webrtc_native)
+        add_custom_command(TARGET rocc_browser_interop POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:rocc_webrtc_native>
+                $<TARGET_FILE_DIR:rocc_browser_interop>
+        )
+    endif()
 endif()

@@ -2,6 +2,20 @@
 
 #include <cstddef>
 
+#if defined(ROCC_NATIVE_SHARED)
+#  if defined(_WIN32) || defined(__CYGWIN__)
+#    if defined(ROCC_NATIVE_EXPORTS)
+#      define ROCC_NATIVE_API __declspec(dllexport)
+#    else
+#      define ROCC_NATIVE_API __declspec(dllimport)
+#    endif
+#  else
+#    define ROCC_NATIVE_API __attribute__((visibility("default")))
+#  endif
+#else
+#  define ROCC_NATIVE_API
+#endif
+
 namespace webrtc {
 class PeerConnectionFactoryInterface;
 class PeerConnectionInterface;
@@ -50,56 +64,59 @@ using NativeSdpResultFn = void (*)(void* ctx,
 using NativeCompletionFn = void (*)(void* ctx, int err_code, const char* err_msg);
 using NativeLogFn = void (*)(void* ctx, int level, const char* msg);
 
-RoccNativeFactory* NativeFactory_Create(bool enable_audio,
-                                        bool enable_video,
-                                        bool prefer_hw_codecs,
-                                        NativeLogFn log_fn,
-                                        void* log_ctx,
-                                        char* err_buf,
-                                        size_t err_cap);
-void NativeFactory_Destroy(RoccNativeFactory* factory);
-::webrtc::PeerConnectionFactoryInterface* NativeFactory_Raw(RoccNativeFactory* factory);
+ROCC_NATIVE_API RoccNativeFactory* NativeFactory_Create(bool enable_audio,
+                                                        bool enable_video,
+                                                        bool prefer_hw_codecs,
+                                                        NativeLogFn log_fn,
+                                                        void* log_ctx,
+                                                        char* err_buf,
+                                                        size_t err_cap);
+ROCC_NATIVE_API void NativeFactory_Destroy(RoccNativeFactory* factory);
+ROCC_NATIVE_API ::webrtc::PeerConnectionFactoryInterface* NativeFactory_Raw(
+    RoccNativeFactory* factory);
 
-RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
-                              const NativePcConfig* config,
-                              const NativePcCallbacks* callbacks,
-                              int* out_err_code,
-                              char* err_buf,
-                              size_t err_cap);
-void NativePc_Close(RoccNativePc* pc);
-void NativePc_Destroy(RoccNativePc* pc);
+ROCC_NATIVE_API RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
+                                              const NativePcConfig* config,
+                                              const NativePcCallbacks* callbacks,
+                                              int* out_err_code,
+                                              char* err_buf,
+                                              size_t err_cap);
+ROCC_NATIVE_API void NativePc_Close(RoccNativePc* pc);
+ROCC_NATIVE_API void NativePc_Destroy(RoccNativePc* pc);
 
-void NativePc_CreateOffer(RoccNativePc* pc, bool ice_restart, NativeSdpResultFn cb, void* ctx);
-void NativePc_CreateAnswer(RoccNativePc* pc, NativeSdpResultFn cb, void* ctx);
-void NativePc_SetLocalDescription(RoccNativePc* pc,
-                                  int sdp_type,
-                                  const char* sdp,
-                                  NativeCompletionFn cb,
-                                  void* ctx);
-void NativePc_SetRemoteDescription(RoccNativePc* pc,
-                                   int sdp_type,
-                                   const char* sdp,
-                                   NativeCompletionFn cb,
-                                   void* ctx);
+ROCC_NATIVE_API void NativePc_CreateOffer(
+    RoccNativePc* pc, bool ice_restart, NativeSdpResultFn cb, void* ctx);
+ROCC_NATIVE_API void NativePc_CreateAnswer(
+    RoccNativePc* pc, NativeSdpResultFn cb, void* ctx);
+ROCC_NATIVE_API void NativePc_SetLocalDescription(RoccNativePc* pc,
+                                                  int sdp_type,
+                                                  const char* sdp,
+                                                  NativeCompletionFn cb,
+                                                  void* ctx);
+ROCC_NATIVE_API void NativePc_SetRemoteDescription(RoccNativePc* pc,
+                                                   int sdp_type,
+                                                   const char* sdp,
+                                                   NativeCompletionFn cb,
+                                                   void* ctx);
 
-int NativePc_AddIceCandidate(RoccNativePc* pc,
-                             const char* mid,
-                             int mline,
-                             const char* cand,
-                             char* err_buf,
-                             size_t err_cap);
-int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap);
-int NativePc_CreateDataChannel(RoccNativePc* pc,
-                               const char* label,
-                               bool ordered,
-                               char* err_buf,
-                               size_t err_cap);
-int NativePc_SendData(RoccNativePc* pc,
-                      const char* label,
-                      const char* data,
-                      size_t len,
-                      char* err_buf,
-                      size_t err_cap);
-::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc);
+ROCC_NATIVE_API int NativePc_AddIceCandidate(RoccNativePc* pc,
+                                             const char* mid,
+                                             int mline,
+                                             const char* cand,
+                                             char* err_buf,
+                                             size_t err_cap);
+ROCC_NATIVE_API int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap);
+ROCC_NATIVE_API int NativePc_CreateDataChannel(RoccNativePc* pc,
+                                               const char* label,
+                                               bool ordered,
+                                               char* err_buf,
+                                               size_t err_cap);
+ROCC_NATIVE_API int NativePc_SendData(RoccNativePc* pc,
+                                      const char* label,
+                                      const char* data,
+                                      size_t len,
+                                      char* err_buf,
+                                      size_t err_cap);
+ROCC_NATIVE_API ::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc);
 
 }  // namespace rocc::webrtc::internal
