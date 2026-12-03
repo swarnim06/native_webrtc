@@ -21,15 +21,51 @@ public:
         remote_ = std::move(remote);
     }
 
-    void OnIceCandidate(const IceCandidate& candidate) override {
-        std::weak_ptr<PeerConnection> target;
+    void MarkRemoteReady() {
+        std::shared_ptr<PeerConnection> peer;
+        std::vector<IceCandidate> to_flush;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            target = remote_;
+            remote_ready_ = true;
+            peer = remote_.lock();
+            to_flush.swap(pending_candidates_);
         }
-        if (auto peer = target.lock()) {
-            (void)peer->AddIceCandidate(candidate);
+        if (peer) {
+            for (const auto& cand : to_flush) {
+                ApplyCandidate(peer, cand);
+            }
         }
+    }
+
+    void OnIceCandidate(const IceCandidate& candidate) override {
+        std::shared_ptr<PeerConnection> peer;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            candidates_emitted_.push_back(candidate.candidate);
+            if (!remote_ready_) {
+                pending_candidates_.push_back(candidate);
+                return;
+            }
+            peer = remote_.lock();
+        }
+        if (peer) {
+            ApplyCandidate(peer, candidate);
+        }
+    }
+
+    void OnSignalingStateChanged(SignalingState state) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        signaling_state_ = state;
+    }
+
+    void OnIceConnectionStateChanged(IceConnectionState state) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        ice_state_ = state;
+    }
+
+    void OnIceGatheringStateChanged(IceGatheringState state) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        gathering_state_ = state;
     }
 
     void OnConnectionStateChanged(PeerConnectionState state) override {
@@ -38,6 +74,11 @@ public:
             state_ = state;
         }
         cv_.notify_all();
+    }
+
+    void OnError(const Error& error) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        errors_.push_back(error.message);
     }
 
     void OnDataChannelStateChanged(const std::string& label, bool is_open) override {
@@ -80,12 +121,49 @@ public:
         });
     }
 
+    std::string DebugSummary(const char* name) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::string out = std::string(name) + " state=" + ToString(state_) +
+                          " ice=" + ToString(ice_state_) +
+                          " gathering=" + ToString(gathering_state_) +
+                          " signaling=" + ToString(signaling_state_) +
+                          " emitted=" + std::to_string(candidates_emitted_.size()) +
+                          " added_ok=" + std::to_string(candidates_added_) +
+                          " pending=" + std::to_string(pending_candidates_.size()) +
+                          " errors=" + std::to_string(errors_.size());
+        for (const auto& c : candidates_emitted_) {
+            out += "\n  cand: " + c;
+        }
+        for (const auto& e : errors_) {
+            out += "\n  err: " + e;
+        }
+        return out;
+    }
+
 private:
-    std::mutex mu_;
+    void ApplyCandidate(const std::shared_ptr<PeerConnection>& peer, const IceCandidate& cand) {
+        Error err = peer->AddIceCandidate(cand);
+        std::lock_guard<std::mutex> lock(mu_);
+        if (err.ok()) {
+            ++candidates_added_;
+        } else {
+            errors_.push_back("AddIceCandidate(" + cand.candidate + "): " + err.message);
+        }
+    }
+
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     std::weak_ptr<PeerConnection> remote_;
+    bool remote_ready_{false};
+    SignalingState signaling_state_{SignalingState::Stable};
+    IceConnectionState ice_state_{IceConnectionState::New};
+    IceGatheringState gathering_state_{IceGatheringState::New};
     PeerConnectionState state_{PeerConnectionState::New};
     bool dc_open_{false};
+    int candidates_added_{0};
+    std::vector<IceCandidate> pending_candidates_;
+    std::vector<std::string> candidates_emitted_;
+    std::vector<std::string> errors_;
     std::vector<std::string> messages_;
 };
 
@@ -165,6 +243,7 @@ TEST(SdkIntegrationTest, LoopbackOfferAnswerIceExchangeAndIceRestart) {
         pc2->SetRemoteDescription(offer_res.value(), [&](Error e) { p2.set_value(std::move(e)); });
         ASSERT_TRUE(f1.get().ok());
         ASSERT_TRUE(f2.get().ok());
+        obs1->MarkRemoteReady();
     }
 
     // 3. Create Answer on pc2 and apply both sides
@@ -182,11 +261,18 @@ TEST(SdkIntegrationTest, LoopbackOfferAnswerIceExchangeAndIceRestart) {
         pc1->SetRemoteDescription(ans_res.value(), [&](Error e) { p1.set_value(std::move(e)); });
         ASSERT_TRUE(f2.get().ok());
         ASSERT_TRUE(f1.get().ok());
+        obs2->MarkRemoteReady();
     }
 
-    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
-    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
-    ASSERT_TRUE(obs1->WaitDataChannelOpen(std::chrono::seconds(5)));
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)))
+        << obs1->DebugSummary("pc1") << "\n"
+        << obs2->DebugSummary("pc2");
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)))
+        << obs1->DebugSummary("pc1") << "\n"
+        << obs2->DebugSummary("pc2");
+    ASSERT_TRUE(obs1->WaitDataChannelOpen(std::chrono::seconds(5)))
+        << obs1->DebugSummary("pc1") << "\n"
+        << obs2->DebugSummary("pc2");
 
     // 4. Verify DataChannel traffic
     ASSERT_TRUE(pc1->SendData("interop", "ping").ok());
