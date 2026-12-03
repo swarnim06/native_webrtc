@@ -93,16 +93,57 @@ bool WebRtcClient::Initialize(SignalingClient* signaling, VideoRenderer* remote_
     auto video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
 #endif
 
-    peer_connection_factory_ = webrtc::CreatePeerConnectionFactory(
+    auto create_pc_factory = []<typename ThreadPtr>(
+                                 ThreadPtr net_thread,
+                                 ThreadPtr sig_thread,
+                                 webrtc::scoped_refptr<webrtc::AudioEncoderFactory> a_enc,
+                                 webrtc::scoped_refptr<webrtc::AudioDecoderFactory> a_dec,
+                                 std::unique_ptr<webrtc::VideoEncoderFactory> v_enc,
+                                 std::unique_ptr<webrtc::VideoDecoderFactory> v_dec) {
+        if constexpr (requires(ThreadPtr t) {
+                          webrtc::CreatePeerConnectionFactory(
+                              t,
+                              t,
+                              nullptr,
+                              a_enc,
+                              a_dec,
+                              std::move(v_enc),
+                              std::move(v_dec),
+                              nullptr,
+                              nullptr);
+                      }) {
+            return webrtc::CreatePeerConnectionFactory(
+                net_thread,
+                sig_thread,
+                nullptr,
+                std::move(a_enc),
+                std::move(a_dec),
+                std::move(v_enc),
+                std::move(v_dec),
+                nullptr,
+                nullptr);
+        } else {
+            return webrtc::CreatePeerConnectionFactory(
+                net_thread,
+                nullptr,
+                sig_thread,
+                nullptr,
+                std::move(a_enc),
+                std::move(a_dec),
+                std::move(v_enc),
+                std::move(v_dec),
+                nullptr,
+                nullptr);
+        }
+    };
+
+    peer_connection_factory_ = create_pc_factory(
         network_thread_.get(),
         signaling_thread_.get(),
-        nullptr,
         webrtc::CreateBuiltinAudioEncoderFactory(),
         webrtc::CreateBuiltinAudioDecoderFactory(),
         std::move(video_encoder_factory),
-        std::move(video_decoder_factory),
-        nullptr,
-        nullptr);
+        std::move(video_decoder_factory));
 
     if (!peer_connection_factory_) {
         std::cerr << "[WebRTC] Failed to create PeerConnectionFactory!" << std::endl;

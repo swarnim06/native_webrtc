@@ -218,16 +218,57 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
 #endif
     }
 
-    f->factory = ::webrtc::CreatePeerConnectionFactory(
+    auto create_pc_factory = []<typename ThreadPtr>(
+                                 ThreadPtr net_thread,
+                                 ThreadPtr sig_thread,
+                                 ::webrtc::scoped_refptr<::webrtc::AudioEncoderFactory> a_enc,
+                                 ::webrtc::scoped_refptr<::webrtc::AudioDecoderFactory> a_dec,
+                                 std::unique_ptr<::webrtc::VideoEncoderFactory> v_enc,
+                                 std::unique_ptr<::webrtc::VideoDecoderFactory> v_dec) {
+        if constexpr (requires(ThreadPtr t) {
+                          ::webrtc::CreatePeerConnectionFactory(
+                              t,
+                              t,
+                              nullptr,
+                              a_enc,
+                              a_dec,
+                              std::move(v_enc),
+                              std::move(v_dec),
+                              nullptr,
+                              nullptr);
+                      }) {
+            return ::webrtc::CreatePeerConnectionFactory(
+                net_thread,
+                sig_thread,
+                nullptr,
+                std::move(a_enc),
+                std::move(a_dec),
+                std::move(v_enc),
+                std::move(v_dec),
+                nullptr,
+                nullptr);
+        } else {
+            return ::webrtc::CreatePeerConnectionFactory(
+                net_thread,
+                nullptr,
+                sig_thread,
+                nullptr,
+                std::move(a_enc),
+                std::move(a_dec),
+                std::move(v_enc),
+                std::move(v_dec),
+                nullptr,
+                nullptr);
+        }
+    };
+
+    f->factory = create_pc_factory(
         f->network_thread.get(),
         f->signaling_thread.get(),
-        nullptr,
         enable_audio ? ::webrtc::CreateBuiltinAudioEncoderFactory() : nullptr,
         enable_audio ? ::webrtc::CreateBuiltinAudioDecoderFactory() : nullptr,
         std::move(video_enc),
-        std::move(video_dec),
-        nullptr,
-        nullptr);
+        std::move(video_dec));
 
     if (!f->factory) {
         WriteErr(err_buf, err_cap, "webrtc::CreatePeerConnectionFactory returned null");
