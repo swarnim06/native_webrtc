@@ -78,6 +78,7 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             user32.lib
             gdi32.lib
             winmm.lib
+            ole32.lib
         )
     elseif(APPLE)
         list(APPEND _rocc_webrtc_defs WEBRTC_POSIX WEBRTC_MAC)

@@ -8,10 +8,12 @@
 #    define _LIBCPP_ABI_NAMESPACE __Cr
 #    define _LIBCPP_ABI_ENABLE_UNIQUE_PTR_TRIVIAL_ABI 1
 #  endif
+#endif
 
-#include <vector>
 #include <cstddef>
+#include <vector>
 
+#if defined(__APPLE__) && defined(__has_include)
 namespace webrtc_compat {
 
 // Chromium's libc++ uses size-based vector layout (_LIBCPP_ABI_VECTOR_LAYOUT_SIZE_BASED):

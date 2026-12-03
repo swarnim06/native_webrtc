@@ -27,6 +27,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <objbase.h>
 #endif
 
 #include <atomic>
@@ -195,6 +196,24 @@ bool EnsureWinsockInitialized(char* err_buf, size_t err_cap) {
     }
     return true;
 }
+
+// libwebrtc's Windows audio device module loads COM in-proc servers (e.g. the
+// mfwmaaec.dll AEC DMO). If the last COM apartment in the process is torn down
+// during factory shutdown, COM unloads those DLLs while libwebrtc may still touch
+// them, crashing intermittently. Pin the MTA for the process lifetime.
+bool EnsureComMtaPinned(char* err_buf, size_t err_cap) {
+    static std::once_flag once;
+    static HRESULT hr = S_OK;
+    std::call_once(once, []() {
+        CO_MTA_USAGE_COOKIE cookie = nullptr;
+        hr = CoIncrementMTAUsage(&cookie);
+    });
+    if (FAILED(hr)) {
+        WriteErr(err_buf, err_cap, "CoIncrementMTAUsage failed");
+        return false;
+    }
+    return true;
+}
 }  // namespace
 #endif
 
@@ -206,7 +225,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                         char* err_buf,
                                         size_t err_cap) {
 #ifdef WEBRTC_WIN
-    if (!EnsureWinsockInitialized(err_buf, err_cap)) {
+    if (!EnsureWinsockInitialized(err_buf, err_cap) || !EnsureComMtaPinned(err_buf, err_cap)) {
         return nullptr;
     }
 #endif
