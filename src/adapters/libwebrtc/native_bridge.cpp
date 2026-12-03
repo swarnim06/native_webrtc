@@ -23,7 +23,10 @@
 #endif
 
 #ifdef WEBRTC_WIN
-#include "rtc_base/win32_socket_init.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
 #endif
 
 #include <atomic>
@@ -161,10 +164,8 @@ private:
 }  // namespace
 
 struct RoccNativeFactory {
-#ifdef WEBRTC_WIN
-    std::unique_ptr<::webrtc::WinsockInitializer> winsock;
-#endif
     std::unique_ptr<::webrtc::Thread> network_thread;
+    std::unique_ptr<::webrtc::Thread> worker_thread;
     std::unique_ptr<::webrtc::Thread> signaling_thread;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
     NativeLogFn log_fn{nullptr};
@@ -179,6 +180,24 @@ struct RoccNativePc {
     std::map<std::string, ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>> dcs;
 };
 
+#ifdef WEBRTC_WIN
+namespace {
+bool EnsureWinsockInitialized(char* err_buf, size_t err_cap) {
+    static std::once_flag once;
+    static int wsa_err = 0;
+    std::call_once(once, []() {
+        WSADATA wsa_data{};
+        wsa_err = WSAStartup(MAKEWORD(2, 2), &wsa_data);
+    });
+    if (wsa_err != 0) {
+        WriteErr(err_buf, err_cap, "WSAStartup(2.2) failed");
+        return false;
+    }
+    return true;
+}
+}  // namespace
+#endif
+
 RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                         bool enable_video,
                                         bool prefer_hw_codecs,
@@ -186,18 +205,15 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                         void* log_ctx,
                                         char* err_buf,
                                         size_t err_cap) {
-    auto* f = new RoccNativeFactory();
-    f->log_fn = log_fn;
-    f->log_ctx = log_ctx;
-
 #ifdef WEBRTC_WIN
-    f->winsock = std::make_unique<::webrtc::WinsockInitializer>();
-    if (f->winsock->error() != 0) {
-        WriteErr(err_buf, err_cap, "WSAStartup failed in WinsockInitializer");
-        NativeFactory_Destroy(f);
+    if (!EnsureWinsockInitialized(err_buf, err_cap)) {
         return nullptr;
     }
 #endif
+
+    auto* f = new RoccNativeFactory();
+    f->log_fn = log_fn;
+    f->log_ctx = log_ctx;
 
     ::webrtc::InitializeSSL();
 
@@ -235,13 +251,14 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
 #endif
     }
 
-    auto create_pc_factory = []<typename ThreadPtr>(
+    auto create_pc_factory = [f]<typename ThreadPtr>(
                                  ThreadPtr net_thread,
                                  ThreadPtr sig_thread,
                                  ::webrtc::scoped_refptr<::webrtc::AudioEncoderFactory> a_enc,
                                  ::webrtc::scoped_refptr<::webrtc::AudioDecoderFactory> a_dec,
                                  std::unique_ptr<::webrtc::VideoEncoderFactory> v_enc,
-                                 std::unique_ptr<::webrtc::VideoDecoderFactory> v_dec) {
+                                 std::unique_ptr<::webrtc::VideoDecoderFactory> v_dec)
+        -> ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> {
         if constexpr (requires(ThreadPtr t) {
                           ::webrtc::CreatePeerConnectionFactory(
                               t,
@@ -265,9 +282,14 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                 nullptr,
                 nullptr);
         } else {
+            f->worker_thread = ::webrtc::Thread::Create();
+            if (!f->worker_thread || !f->worker_thread->SetName("rocc_webrtc_wrk", nullptr) ||
+                !f->worker_thread->Start()) {
+                return nullptr;
+            }
             return ::webrtc::CreatePeerConnectionFactory(
                 net_thread,
-                nullptr,
+                f->worker_thread.get(),
                 sig_thread,
                 nullptr,
                 std::move(a_enc),
@@ -306,13 +328,14 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         f->signaling_thread->Stop();
         f->signaling_thread.reset();
     }
+    if (f->worker_thread) {
+        f->worker_thread->Stop();
+        f->worker_thread.reset();
+    }
     if (f->network_thread) {
         f->network_thread->Stop();
         f->network_thread.reset();
     }
-#ifdef WEBRTC_WIN
-    f->winsock.reset();
-#endif
     if (f->log_fn) {
         f->log_fn(f->log_ctx, static_cast<int>(LogLevel::Debug), "FactoryManager shut down");
     }
