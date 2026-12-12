@@ -82,6 +82,7 @@ struct NativeStatsSummary {
     uint32_t frame_height{0};
     const char* quality_limitation_reason{nullptr};
     const char* encoder_implementation{nullptr};
+    bool is_hardware_encoder{false};
     double current_rtt_ms{-1.0};
     double available_outgoing_bitrate_bps{0.0};
     uint64_t packets_lost{0};
@@ -92,6 +93,16 @@ struct NativeStatsSummary {
 };
 
 using NativeStatsSummaryFn = void (*)(void* ctx, const NativeStatsSummary* stats);
+
+struct NativeAudioDeviceItem {
+    int kind{0}; // 0 = Microphone, 1 = Speaker
+    int index{-1};
+    const char* id{nullptr};
+    const char* name{nullptr};
+    bool is_default{false};
+};
+
+using NativeAudioDeviceFn = void (*)(void* ctx, const NativeAudioDeviceItem* item);
 
 struct NativePcCallbacks {
     void* user_data{nullptr};
@@ -149,6 +160,24 @@ ROCC_NATIVE_API RoccNativeFactory* NativeFactory_Create(bool enable_audio,
 ROCC_NATIVE_API void NativeFactory_Destroy(RoccNativeFactory* factory);
 ROCC_NATIVE_API ::webrtc::PeerConnectionFactoryInterface* NativeFactory_Raw(
     RoccNativeFactory* factory);
+ROCC_NATIVE_API int NativeFactory_ListAudioDevices(RoccNativeFactory* factory,
+                                                   int kind,
+                                                   NativeAudioDeviceFn cb,
+                                                   void* ctx,
+                                                   char* err_buf,
+                                                   size_t err_cap);
+ROCC_NATIVE_API int NativeFactory_SetAudioInputDevice(RoccNativeFactory* factory,
+                                                      const char* device_id_or_index,
+                                                      char* err_buf,
+                                                      size_t err_cap);
+ROCC_NATIVE_API int NativeFactory_SetAudioOutputDevice(RoccNativeFactory* factory,
+                                                       const char* device_id_or_index,
+                                                       char* err_buf,
+                                                       size_t err_cap);
+ROCC_NATIVE_API int NativeFactory_SetExternalAudioInput(RoccNativeFactory* factory,
+                                                        bool external_only,
+                                                        char* err_buf,
+                                                        size_t err_cap);
 
 ROCC_NATIVE_API RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
                                               const NativePcConfig* config,
@@ -232,6 +261,7 @@ ROCC_NATIVE_API RoccNativeAudioSource* NativeAudioSource_Create(
     bool auto_gain_control,
     bool noise_suppression,
     bool highpass_filter,
+    int input_mode,
     char* err_buf,
     size_t err_cap);
 ROCC_NATIVE_API void NativeAudioSource_Destroy(RoccNativeAudioSource* src);

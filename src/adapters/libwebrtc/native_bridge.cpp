@@ -23,6 +23,8 @@
 
 #ifdef __APPLE__
 #include "platform/macos/mac_codec_factory.h"
+#elif defined(_WIN32)
+#include "platform/windows/win_codec_factory.h"
 #endif
 
 #ifdef WEBRTC_WIN
@@ -138,6 +140,9 @@ public:
                     if (s.frame_height) summary.frame_height = *s.frame_height;
                     if (s.quality_limitation_reason) qlr = *s.quality_limitation_reason;
                     if (s.encoder_implementation) impl = *s.encoder_implementation;
+                    if (s.power_efficient_encoder) {
+                        summary.is_hardware_encoder = *s.power_efficient_encoder;
+                    }
                 } else if (s.kind.has_value() && *s.kind == "audio") {
                     if (s.bytes_sent) summary.audio_bytes_sent += *s.bytes_sent;
                     if (s.packets_sent) summary.audio_packets_sent += *s.packets_sent;
@@ -326,12 +331,15 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     if (enable_video) {
 #ifdef __APPLE__
         if (prefer_hw_codecs) {
-            video_enc = CreateMacVideoEncoderFactory();
+            video_enc = CreateMacVideoEncoderFactory(true);
             video_dec = CreateMacVideoDecoderFactory();
         } else {
             video_enc = ::webrtc::CreateBuiltinVideoEncoderFactory();
             video_dec = ::webrtc::CreateBuiltinVideoDecoderFactory();
         }
+#elif defined(_WIN32)
+        video_enc = CreateWinVideoEncoderFactory(prefer_hw_codecs);
+        video_dec = CreateWinVideoDecoderFactory();
 #else
         (void)prefer_hw_codecs;
         video_enc = ::webrtc::CreateBuiltinVideoEncoderFactory();
@@ -427,7 +435,14 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         f->registry->ReleaseAllBeforeThreadShutdown();
     }
     f->factory = nullptr;
-    f->adm = nullptr;
+    if (f->adm) {
+        if (f->worker_thread) {
+            f->worker_thread->BlockingCall([&] { (void)f->adm->Terminate(); });
+        } else {
+            (void)f->adm->Terminate();
+        }
+        f->adm = nullptr;
+    }
     if (f->signaling_thread) {
         f->signaling_thread->BlockingCall([] {});
         f->signaling_thread->Stop();

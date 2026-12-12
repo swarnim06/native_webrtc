@@ -56,6 +56,26 @@ Result<std::shared_ptr<AudioTrack>> WebRtcClient::CreateAudioTrack(
     return impl_->context.CreateAudioTrack(track_id, source);
 }
 
+Result<std::vector<AudioDeviceInfo>> WebRtcClient::GetAudioInputDevices() const {
+    return impl_->context.GetAudioDevices(AudioDeviceKind::Microphone);
+}
+
+Result<std::vector<AudioDeviceInfo>> WebRtcClient::GetAudioOutputDevices() const {
+    return impl_->context.GetAudioDevices(AudioDeviceKind::Speaker);
+}
+
+Error WebRtcClient::SetAudioInputDevice(const std::string& device_id_or_index) {
+    return impl_->context.SetAudioInputDevice(device_id_or_index);
+}
+
+Error WebRtcClient::SetAudioOutputDevice(const std::string& device_id_or_index) {
+    return impl_->context.SetAudioOutputDevice(device_id_or_index);
+}
+
+Error WebRtcClient::SetUseExternalAudioInput(bool external_only) {
+    return impl_->context.SetUseExternalAudioInput(external_only);
+}
+
 bool WebRtcClient::IsInitialized() const noexcept {
     return impl_->context.IsInitialized();
 }

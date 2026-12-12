@@ -70,6 +70,7 @@ Result<std::shared_ptr<AudioSource>> CreateAudioSourceInstance(RoccNativeFactory
                                                 config.auto_gain_control,
                                                 config.noise_suppression,
                                                 config.highpass_filter,
+                                                static_cast<int>(config.input_mode),
                                                 err_buf,
                                                 sizeof(err_buf));
     if (!native_src) {

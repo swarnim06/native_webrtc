@@ -75,6 +75,8 @@ const nativeState = {
     command: '',
     sdkVersion: '',
     audioEnabled: false,
+    encoderImpl: '',
+    isHardwareEncoder: null,
     logs: [],
     sseClients: new Set(),
     partialStdout: '',
@@ -92,6 +94,8 @@ function getNativeStatusSummary() {
         command: nativeState.command,
         sdkVersion: nativeState.sdkVersion,
         audioEnabled: nativeState.audioEnabled,
+        encoderImpl: nativeState.encoderImpl,
+        isHardwareEncoder: nativeState.isHardwareEncoder,
         binaryPath: path.relative(ROOT_DIR, binPath),
         binaryExists: fs.existsSync(binPath)
     };
@@ -130,6 +134,16 @@ function feedNativeOutput(stream, chunk) {
             if (sdkMatch) {
                 nativeState.sdkVersion = sdkMatch[1];
                 broadcastSse('status', getNativeStatusSummary());
+            }
+            const statsMatch = line.match(/\[Stats:[^\]]+\].*?\bimpl=([^\s]+)(?:\s+hw=([01]))?/);
+            if (statsMatch) {
+                const nextImpl = statsMatch[1] === '?' ? '' : statsMatch[1];
+                const nextHw = statsMatch[2] === '1' ? true : (statsMatch[2] === '0' ? false : null);
+                if (nextImpl !== nativeState.encoderImpl || nextHw !== nativeState.isHardwareEncoder) {
+                    nativeState.encoderImpl = nextImpl;
+                    nativeState.isHardwareEncoder = nextHw;
+                    broadcastSse('status', getNativeStatusSummary());
+                }
             }
             appendNativeLog(stream, line);
         }
@@ -218,7 +232,14 @@ function buildNativeArgs(params = {}) {
     args.push('--width', String(width), '--height', String(height), '--fps', String(fps), '--codec', codec);
 
     if (params.headless !== false) args.push('--headless');
-    if (params.audio === true) args.push('--audio');
+    if (params.audioMode === 'mic') {
+        args.push('--mic', String(params.micDevice || 'default'));
+    } else if (params.audio === true || params.audioMode === 'tone') {
+        args.push('--audio');
+    }
+    if (params.speakerDevice) {
+        args.push('--speaker', String(params.speakerDevice));
+    }
     if (params.forceRelay === true) args.push('--force-relay');
     if (params.insecureTls === true) args.push('--insecure-tls');
     return args;
@@ -231,7 +252,7 @@ function sendNativeControl(command) {
         throw err;
     }
     const clean = String(command || '').trim();
-    const allowed = /^(video:(on|off)|audio:(on|off)|source:(synthetic|device|screen)|bitrate:\d+)$/;
+    const allowed = /^(video:(on|off)|audio:(on|off|tone)|source:(synthetic|device|screen)|bitrate:\d+|mic:[^\r\n]+|speaker:[^\r\n]+)$/;
     if (!allowed.test(clean)) {
         const err = new Error(`Unsupported control command: ${clean}`);
         err.statusCode = 400;
@@ -270,7 +291,9 @@ async function startNativeAgent(params = {}) {
     nativeState.exitCode = null;
     nativeState.signal = null;
     nativeState.sdkVersion = '';
-    nativeState.audioEnabled = params.audio === true;
+    nativeState.encoderImpl = '';
+    nativeState.isHardwareEncoder = null;
+    nativeState.audioEnabled = params.audio === true || params.audioMode === 'tone' || params.audioMode === 'mic';
     nativeState.startedAt = new Date().toISOString();
     nativeState.command = `${path.relative(ROOT_DIR, binPath)} ${displayArgs.join(' ')}`;
 
@@ -630,6 +653,31 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && reqUrl.pathname === '/api/native/status') {
         sendJson(res, 200, { ...getNativeStatusSummary(), logs: nativeState.logs });
+        return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/native/audio-devices') {
+        const binPath = findNativeBinary();
+        if (!fs.existsSync(binPath)) {
+            sendJson(res, 404, { error: 'NativeWebRtcClient binary not built', microphones: [], speakers: [] });
+            return;
+        }
+        const proc = spawn(binPath, ['--list-audio-devices-json'], { cwd: ROOT_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        let errOut = '';
+        proc.stdout.on('data', (c) => { out += c.toString('utf8'); });
+        proc.stderr.on('data', (c) => { errOut += c.toString('utf8'); });
+        proc.on('close', (code) => {
+            if (code !== 0) {
+                sendJson(res, 500, { error: errOut || `Exited ${code}`, microphones: [], speakers: [] });
+                return;
+            }
+            try {
+                sendJson(res, 200, JSON.parse(out.trim()));
+            } catch (err) {
+                sendJson(res, 500, { error: err.message, microphones: [], speakers: [] });
+            }
+        });
         return;
     }
 

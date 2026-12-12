@@ -48,6 +48,8 @@ struct CliOptions {
     bool tls_explicit{false};
     bool insecure_tls{false};
     bool caller{false};
+    bool list_audio_devices{false};
+    bool list_audio_devices_json{false};
     std::string origin;
     std::vector<std::pair<std::string, std::string>> custom_headers;
 
@@ -83,6 +85,9 @@ void PrintUsage(const char* argv0) {
         << "  --device <index>        Camera/capture device index (default: 0)\n"
         << "  --audio                 Publish a 440Hz PCM16 test audio track via SDK AudioSource\n"
         << "  --tone-hz <hz>          Audio test tone frequency in Hz (default: 440)\n"
+        << "  --mic [id|name|index]   Publish hardware OS microphone audio track\n"
+        << "  --speaker <id|name|idx> Select hardware OS speaker output device\n"
+        << "  --list-audio-devices    List OS microphones and speakers and exit\n"
         << "  --stun <url>            Extra STUN server URL\n"
         << "  --turn <url>            Extra TURN server URL\n"
         << "  --turn-user <user>      Extra TURN username\n"
@@ -182,6 +187,23 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
                 opts.rtc_config.audio_tone_hz = std::stoi(v);
                 opts.rtc_config.enable_audio_track = true;
             } else return false;
+        } else if (arg == "--mic") {
+            opts.rtc_config.enable_audio_track = true;
+            opts.rtc_config.use_hardware_mic = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.rtc_config.mic_device = argv[++i];
+            } else {
+                opts.rtc_config.mic_device = "default";
+            }
+        } else if (arg == "--speaker") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.speaker_device = v;
+            } else return false;
+        } else if (arg == "--list-audio-devices") {
+            opts.list_audio_devices = true;
+        } else if (arg == "--list-audio-devices-json") {
+            opts.list_audio_devices = true;
+            opts.list_audio_devices_json = true;
         } else if (arg == "--stun") {
             if (const char* v = need_val(arg)) { opts.rtc_config.stun_url = v; } else return false;
         } else if (arg == "--turn") {
@@ -266,6 +288,72 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (opts.list_audio_devices) {
+        rocc::webrtc::WebRtcClientConfig cfg;
+        cfg.enable_audio = true;
+        cfg.enable_video = false;
+        cfg.log.min_level = rocc::webrtc::LogLevel::Error;
+        auto client = rocc::webrtc::WebRtcClient::Create(cfg);
+        if (!client || !client->Initialize().ok()) {
+            std::cerr << "Failed to initialize WebRtcClient for audio device enumeration\n";
+            return 1;
+        }
+        auto mics = client->GetAudioInputDevices();
+        auto speakers = client->GetAudioOutputDevices();
+        auto json_escape = [](const std::string& s) {
+            std::string out;
+            out.reserve(s.size() + 8);
+            for (char c : s) {
+                if (c == '\\' || c == '"') out.push_back('\\');
+                if (c == '\n' || c == '\r') out.push_back(' ');
+                else out.push_back(c);
+            }
+            return out;
+        };
+        if (opts.list_audio_devices_json) {
+            std::cout << "{\"microphones\":[";
+            if (mics.ok()) {
+                for (size_t i = 0; i < mics.value().size(); ++i) {
+                    const auto& d = mics.value()[i];
+                    if (i > 0) std::cout << ",";
+                    std::cout << "{\"index\":" << d.index
+                              << ",\"id\":\"" << json_escape(d.id)
+                              << "\",\"name\":\"" << json_escape(d.name)
+                              << "\",\"isDefault\":" << (d.is_default ? "true" : "false") << "}";
+                }
+            }
+            std::cout << "],\"speakers\":[";
+            if (speakers.ok()) {
+                for (size_t i = 0; i < speakers.value().size(); ++i) {
+                    const auto& d = speakers.value()[i];
+                    if (i > 0) std::cout << ",";
+                    std::cout << "{\"index\":" << d.index
+                              << ",\"id\":\"" << json_escape(d.id)
+                              << "\",\"name\":\"" << json_escape(d.name)
+                              << "\",\"isDefault\":" << (d.is_default ? "true" : "false") << "}";
+                }
+            }
+            std::cout << "]}\n";
+        } else {
+            std::cout << "Microphones:\n";
+            if (mics.ok()) {
+                for (const auto& d : mics.value()) {
+                    std::cout << "  [" << d.index << "] " << d.name
+                              << " (id=" << d.id << (d.is_default ? ", default" : "") << ")\n";
+                }
+            }
+            std::cout << "Speakers:\n";
+            if (speakers.ok()) {
+                for (const auto& d : speakers.value()) {
+                    std::cout << "  [" << d.index << "] " << d.name
+                              << " (id=" << d.id << (d.is_default ? ", default" : "") << ")\n";
+                }
+            }
+        }
+        client->Shutdown();
+        return 0;
+    }
+
     std::cout << "=== ROCC Native WebRTC Agent ===" << std::endl;
     std::cout << "Signaling: " << (opts.use_tls ? "wss://" : "ws://")
               << opts.host << ":" << opts.port << opts.path << std::endl;
@@ -315,6 +403,12 @@ int main(int argc, char* argv[]) {
                 c->SetAudioEnabled(true);
             } else if (line == "audio:off") {
                 c->SetAudioEnabled(false);
+            } else if (line == "audio:tone") {
+                c->UseAudioToneInput();
+            } else if (line.rfind("mic:", 0) == 0) {
+                c->SetAudioInputDevice(line.substr(4));
+            } else if (line.rfind("speaker:", 0) == 0) {
+                c->SetAudioOutputDevice(line.substr(8));
             } else if (line == "source:synthetic") {
                 c->SwitchVideoSource("synthetic", 0);
             } else if (line == "source:device") {

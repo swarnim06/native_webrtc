@@ -42,6 +42,7 @@ struct PeerStatsSummary {
     uint32_t frame_height{0};
     std::string quality_limitation_reason;
     std::string encoder_implementation;
+    bool is_hardware_encoder{false};
     double current_rtt_ms{-1.0};
     double available_outgoing_bitrate_bps{0.0};
     uint64_t packets_lost{0};

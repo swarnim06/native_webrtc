@@ -267,8 +267,8 @@ bool PeerSession::Initialize(
         }
     }
 
-    auto_negotiate_.store(true, std::memory_order_release);
     if (initiate_offer) {
+        auto_negotiate_.store(true, std::memory_order_release);
         CreateAndSendOffer();
     }
     return true;
@@ -569,6 +569,7 @@ void PeerSession::CreateAndSendAnswer() {
                               << set_err.message << std::endl;
                     return;
                 }
+                s->auto_negotiate_.store(true, std::memory_order_release);
                 s->SendLocalDescription("answer", sdp_str);
             });
     });
@@ -651,6 +652,7 @@ void PeerSession::CollectStats() {
         out.frame_height = stats.frame_height;
         out.quality_limitation_reason = stats.quality_limitation_reason;
         out.encoder_implementation = stats.encoder_implementation;
+        out.is_hardware_encoder = stats.is_hardware_encoder;
         out.current_rtt_ms = stats.current_rtt_ms;
         out.available_outgoing_bitrate_bps = stats.available_outgoing_bitrate_bps;
         out.packets_lost = stats.packets_lost;

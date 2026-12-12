@@ -75,10 +75,15 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             strmiids.lib
             d3d11.lib
             dxgi.lib
+            mf.lib
+            mfplat.lib
+            mfreadwrite.lib
+            mfuuid.lib
             user32.lib
             gdi32.lib
             winmm.lib
             ole32.lib
+            oleaut32.lib
         )
     elseif(APPLE)
         list(APPEND _rocc_webrtc_defs WEBRTC_POSIX WEBRTC_MAC)

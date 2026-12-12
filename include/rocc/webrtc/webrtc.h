@@ -5,6 +5,7 @@
  * @brief Umbrella include for rocc-webrtc-sdk public APIs.
  */
 
+#include "rocc/webrtc/media/audio_device.h"
 #include "rocc/webrtc/media/audio_source.h"
 #include "rocc/webrtc/media/audio_track.h"
 #include "rocc/webrtc/media/media_stream.h"

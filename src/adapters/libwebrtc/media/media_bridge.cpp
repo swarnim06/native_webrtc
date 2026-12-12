@@ -1,6 +1,7 @@
 #include "adapters/libwebrtc/native_bridge.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
 #include "platform/common/abi_compat.h"
+#include "rocc/webrtc/media/audio_source.h"
 #include "rocc/webrtc/media/media_track.h"
 #include "rocc/webrtc/media/video_frame.h"
 #include "rocc/webrtc/media/video_track.h"
@@ -11,7 +12,9 @@
 
 #include "api/audio/audio_device.h"
 #include "api/audio/audio_device_defines.h"
+#include "api/audio/create_audio_device_module.h"
 #include "api/audio_options.h"
+#include "api/environment/environment_factory.h"
 #include "api/make_ref_counted.h"
 #include "api/notifier.h"
 #include "api/priority.h"
@@ -298,41 +301,96 @@ private:
 class SdkAudioDeviceModule
     : public ::webrtc::webrtc_impl::AudioDeviceModuleDefault<::webrtc::AudioDeviceModule> {
 public:
-    SdkAudioDeviceModule() = default;
+    SdkAudioDeviceModule() : transport_proxy_(this) {}
 
     int32_t ActiveAudioLayer(AudioLayer* audioLayer) const override {
+        if (platform_adm_) {
+            return platform_adm_->ActiveAudioLayer(audioLayer);
+        }
         if (audioLayer) *audioLayer = AudioDeviceModule::kDummyAudio;
         return 0;
     }
 
     int32_t RegisterAudioCallback(::webrtc::AudioTransport* audioCallback) override {
-        std::lock_guard<std::mutex> lock(cb_mutex_);
-        audio_transport_ = audioCallback;
+        {
+            std::lock_guard<std::mutex> lock(transport_mutex_);
+            audio_transport_ = audioCallback;
+        }
+        if (platform_adm_) {
+            platform_adm_->RegisterAudioCallback(audioCallback ? &transport_proxy_ : nullptr);
+        }
         return 0;
     }
 
+    void EnsurePlatformAdmLocked() {
+        if (platform_adm_) return;
+        platform_adm_ = ::webrtc::CreateAudioDeviceModule(
+            ::webrtc::CreateEnvironment(),
+            ::webrtc::AudioDeviceModule::kPlatformDefaultAudio);
+        if (!platform_adm_) {
+            std::fprintf(stderr, "[SdkADM] CreateAudioDeviceModule(kPlatformDefaultAudio) returned null\n");
+            return;
+        }
+        const int32_t rc = platform_adm_->Init();
+        if (rc != 0) {
+            std::fprintf(stderr, "[SdkADM] platform_adm_->Init() failed rc=%d\n", rc);
+            platform_adm_ = nullptr;
+            return;
+        }
+        ::webrtc::AudioTransport* cb = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(transport_mutex_);
+            cb = audio_transport_;
+        }
+        if (cb) {
+            platform_adm_->RegisterAudioCallback(&transport_proxy_);
+        }
+    }
+
     int32_t Init() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (initialized_.load(std::memory_order_acquire)) return 0;
+        EnsurePlatformAdmLocked();
         initialized_.store(true, std::memory_order_release);
         return 0;
     }
 
     int32_t Terminate() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
         recording_.store(false, std::memory_order_release);
         playing_.store(false, std::memory_order_release);
+        if (platform_adm_) {
+            (void)platform_adm_->StopRecording();
+            (void)platform_adm_->StopPlayout();
+            (void)platform_adm_->RegisterAudioCallback(nullptr);
+            (void)platform_adm_->Terminate();
+            platform_adm_ = nullptr;
+        }
         initialized_.store(false, std::memory_order_release);
         return 0;
     }
 
     bool Initialized() const override { return initialized_.load(std::memory_order_acquire); }
 
-    int16_t RecordingDevices() override { return 1; }
-    int16_t PlayoutDevices() override { return 1; }
+    int16_t RecordingDevices() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        return platform_adm_ ? platform_adm_->RecordingDevices() : 1;
+    }
+
+    int16_t PlayoutDevices() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        return platform_adm_ ? platform_adm_->PlayoutDevices() : 1;
+    }
 
     int32_t RecordingDeviceName(uint16_t index,
                                 char name[::webrtc::kAdmMaxDeviceNameSize],
                                 char guid[::webrtc::kAdmMaxGuidSize]) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_) {
+            return platform_adm_->RecordingDeviceName(index, name, guid);
+        }
         if (index != 0) return -1;
-        if (name) std::snprintf(name, ::webrtc::kAdmMaxDeviceNameSize, "rocc-sdk-audio-in");
+        if (name) std::snprintf(name, ::webrtc::kAdmMaxDeviceNameSize, "External PCM16");
         if (guid) std::snprintf(guid, ::webrtc::kAdmMaxGuidSize, "rocc-sdk-audio-in-0");
         return 0;
     }
@@ -340,74 +398,358 @@ public:
     int32_t PlayoutDeviceName(uint16_t index,
                               char name[::webrtc::kAdmMaxDeviceNameSize],
                               char guid[::webrtc::kAdmMaxGuidSize]) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_) {
+            return platform_adm_->PlayoutDeviceName(index, name, guid);
+        }
         if (index != 0) return -1;
-        if (name) std::snprintf(name, ::webrtc::kAdmMaxDeviceNameSize, "rocc-sdk-audio-out");
+        if (name) std::snprintf(name, ::webrtc::kAdmMaxDeviceNameSize, "Virtual Speaker");
         if (guid) std::snprintf(guid, ::webrtc::kAdmMaxGuidSize, "rocc-sdk-audio-out-0");
         return 0;
     }
 
+    int32_t SetPlayoutDevice(uint16_t index) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        selected_playout_index_ = index;
+        return platform_adm_ ? platform_adm_->SetPlayoutDevice(index) : 0;
+    }
+
+    int32_t SetPlayoutDevice(WindowsDeviceType device) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        selected_playout_index_ = -1;
+        return platform_adm_ ? platform_adm_->SetPlayoutDevice(device) : 0;
+    }
+
+    int32_t SetRecordingDevice(uint16_t index) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        selected_recording_index_ = index;
+        return platform_adm_ ? platform_adm_->SetRecordingDevice(index) : 0;
+    }
+
+    int32_t SetRecordingDevice(WindowsDeviceType device) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        selected_recording_index_ = -1;
+        return platform_adm_ ? platform_adm_->SetRecordingDevice(device) : 0;
+    }
+
     int32_t PlayoutIsAvailable(bool* available) override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_) {
+            bool avail = false;
+            const int32_t rc = platform_adm_->PlayoutIsAvailable(&avail);
+            if (available) *available = (rc == 0) ? avail : true;
+            return 0;
+        }
         if (available) *available = true;
         return 0;
     }
+
     int32_t RecordingIsAvailable(bool* available) override {
         if (available) *available = true;
         return 0;
     }
+
+    int32_t InitPlayout() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_) {
+            if (selected_playout_index_ >= 0) {
+                (void)platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_));
+            } else {
+                (void)SetDefaultPlayoutDeviceLocked();
+            }
+            (void)platform_adm_->InitSpeaker();
+            (void)platform_adm_->InitPlayout();
+        }
+        playout_initialized_.store(true, std::memory_order_release);
+        return 0;
+    }
+
+    bool PlayoutIsInitialized() const override {
+        return playout_initialized_.load(std::memory_order_acquire);
+    }
+
+    int32_t InitRecording() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            if (selected_recording_index_ >= 0) {
+                (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
+            } else {
+                (void)SetDefaultRecordingDeviceLocked();
+            }
+            (void)platform_adm_->InitMicrophone();
+            (void)platform_adm_->InitRecording();
+        }
+        recording_initialized_.store(true, std::memory_order_release);
+        return 0;
+    }
+
+    bool RecordingIsInitialized() const override {
+        return recording_initialized_.load(std::memory_order_acquire);
+    }
+
     int32_t StereoPlayoutIsAvailable(bool* available) const override {
+        if (platform_adm_) return platform_adm_->StereoPlayoutIsAvailable(available);
         if (available) *available = true;
         return 0;
     }
     int32_t SetStereoPlayout(bool enable) override {
         stereo_playout_.store(enable, std::memory_order_release);
+        if (platform_adm_) (void)platform_adm_->SetStereoPlayout(enable);
         return 0;
     }
     int32_t StereoPlayout(bool* enabled) const override {
+        if (platform_adm_) return platform_adm_->StereoPlayout(enabled);
         if (enabled) *enabled = stereo_playout_.load(std::memory_order_acquire);
         return 0;
     }
     int32_t StereoRecordingIsAvailable(bool* available) const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->StereoRecordingIsAvailable(available);
+        }
         if (available) *available = true;
         return 0;
     }
     int32_t SetStereoRecording(bool enable) override {
         stereo_recording_.store(enable, std::memory_order_release);
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            (void)platform_adm_->SetStereoRecording(enable);
+        }
         return 0;
     }
     int32_t StereoRecording(bool* enabled) const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->StereoRecording(enabled);
+        }
         if (enabled) *enabled = stereo_recording_.load(std::memory_order_acquire);
         return 0;
     }
 
+    int32_t PlayoutDelay(uint16_t* delayMS) const override {
+        if (platform_adm_) return platform_adm_->PlayoutDelay(delayMS);
+        if (delayMS) *delayMS = 0;
+        return 0;
+    }
+
     int32_t StartPlayout() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_ && platform_adm_->PlayoutDevices() > 0) {
+            if (!platform_adm_->PlayoutIsInitialized()) {
+                if (selected_playout_index_ >= 0) {
+                    (void)platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_));
+                } else {
+                    (void)SetDefaultPlayoutDeviceLocked();
+                }
+                (void)platform_adm_->InitSpeaker();
+                (void)platform_adm_->InitPlayout();
+            }
+            (void)platform_adm_->StartPlayout();
+        }
         playing_.store(true, std::memory_order_release);
         return 0;
     }
+
     int32_t StopPlayout() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_) (void)platform_adm_->StopPlayout();
         playing_.store(false, std::memory_order_release);
         return 0;
     }
+
     bool Playing() const override { return playing_.load(std::memory_order_acquire); }
 
     int32_t StartRecording() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
         recording_.store(true, std::memory_order_release);
+        if (platform_adm_ && platform_mic_enabled_.load(std::memory_order_acquire) &&
+            !external_pcm_only_.load(std::memory_order_acquire) &&
+            platform_adm_->RecordingDevices() > 0) {
+            if (!platform_adm_->RecordingIsInitialized()) {
+                if (selected_recording_index_ >= 0) {
+                    (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
+                } else {
+                    (void)SetDefaultRecordingDeviceLocked();
+                }
+                (void)platform_adm_->InitMicrophone();
+                (void)platform_adm_->InitRecording();
+            }
+            (void)platform_adm_->StartRecording();
+        }
         return 0;
     }
+
     int32_t StopRecording() override {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        if (platform_adm_) (void)platform_adm_->StopRecording();
         recording_.store(false, std::memory_order_release);
         return 0;
     }
+
     bool Recording() const override { return recording_.load(std::memory_order_acquire); }
+
+    void ConfigureInputMode(int input_mode) {
+        if (input_mode == static_cast<int>(AudioInputMode::ExternalPcm)) {
+            SetExternalAudioInput(true);
+        } else if (input_mode == static_cast<int>(AudioInputMode::PlatformDevice)) {
+            std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+            external_pcm_only_.store(false, std::memory_order_release);
+            platform_mic_enabled_.store(true, std::memory_order_release);
+            if (recording_.load(std::memory_order_acquire) && platform_adm_ &&
+                platform_adm_->RecordingDevices() > 0 && !platform_adm_->Recording()) {
+                if (!platform_adm_->RecordingIsInitialized()) {
+                    if (selected_recording_index_ >= 0) {
+                        (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
+                    } else {
+                        (void)platform_adm_->SetRecordingDevice(kDefaultDevice);
+                    }
+                    (void)platform_adm_->InitMicrophone();
+                    (void)platform_adm_->InitRecording();
+                }
+                (void)platform_adm_->StartRecording();
+            }
+        }
+    }
+
+    void SetExternalAudioInput(bool external_only) {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        external_pcm_only_.store(external_only, std::memory_order_release);
+        platform_mic_enabled_.store(!external_only, std::memory_order_release);
+        if (external_only && platform_adm_ && platform_adm_->Recording()) {
+            (void)platform_adm_->StopRecording();
+        } else if (!external_only && recording_.load(std::memory_order_acquire) &&
+                   platform_adm_ && platform_adm_->RecordingDevices() > 0 &&
+                   !platform_adm_->Recording()) {
+            if (!platform_adm_->RecordingIsInitialized()) {
+                if (selected_recording_index_ >= 0) {
+                    (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
+                } else {
+                    (void)SetDefaultRecordingDeviceLocked();
+                }
+                (void)platform_adm_->InitMicrophone();
+                (void)platform_adm_->InitRecording();
+            }
+            (void)platform_adm_->StartRecording();
+        }
+    }
+
+    void EnumerateDevices(int kind, NativeAudioDeviceFn cb, void* ctx) {
+        if (!cb) return;
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        EnsurePlatformAdmLocked();
+        if (!platform_adm_) {
+            if (kind == 0) {
+                NativeAudioDeviceItem item{0, 0, "rocc-sdk-audio-in-0", "External PCM16", true};
+                cb(ctx, &item);
+            }
+            return;
+        }
+        const int16_t count = (kind == 1) ? platform_adm_->PlayoutDevices() : platform_adm_->RecordingDevices();
+        for (int16_t i = 0; i < count; ++i) {
+            char name[::webrtc::kAdmMaxDeviceNameSize] = {0};
+            char guid[::webrtc::kAdmMaxGuidSize] = {0};
+            const int32_t rc = (kind == 1)
+                ? platform_adm_->PlayoutDeviceName(static_cast<uint16_t>(i), name, guid)
+                : platform_adm_->RecordingDeviceName(static_cast<uint16_t>(i), name, guid);
+            if (rc == 0) {
+                std::string fallback_id = (guid[0] != '\0') ? guid : std::to_string(i);
+                NativeAudioDeviceItem item;
+                item.kind = kind;
+                item.index = i;
+                item.id = fallback_id.c_str();
+                item.name = name;
+                item.is_default = (i == 0);
+                cb(ctx, &item);
+            }
+        }
+    }
+
+    Error SelectInputDevice(const std::string& spec) {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        EnsurePlatformAdmLocked();
+        if (!platform_adm_) {
+            return Error::Make(ErrorCode::Unsupported, "No hardware audio device module available");
+        }
+        const int count = platform_adm_->RecordingDevices();
+        const int idx = ResolveDeviceIndexLocked(0, count, spec);
+        if (idx < 0 && !IsDefaultSpec(spec)) {
+            return Error::Make(ErrorCode::InvalidArgument,
+                               "Unknown audio input device: " + spec);
+        }
+
+        external_pcm_only_.store(false, std::memory_order_release);
+        platform_mic_enabled_.store(true, std::memory_order_release);
+        selected_recording_index_ = (idx >= 0) ? idx : -1;
+
+        const bool was_recording = recording_.load(std::memory_order_acquire);
+        if (platform_adm_->Recording()) {
+            (void)platform_adm_->StopRecording();
+        }
+        const int32_t sel_rc = (selected_recording_index_ >= 0)
+            ? platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_))
+            : SetDefaultRecordingDeviceLocked();
+        if (sel_rc != 0) {
+            return Error::Make(ErrorCode::OperationFailed,
+                               "Failed to select audio input device: " + spec);
+        }
+        if (was_recording && count > 0) {
+            (void)platform_adm_->InitMicrophone();
+            (void)platform_adm_->InitRecording();
+            if (platform_adm_->StartRecording() != 0) {
+                return Error::Make(ErrorCode::OperationFailed,
+                                   "Failed to restart recording on selected microphone");
+            }
+        }
+        return Error::Ok();
+    }
+
+    Error SelectOutputDevice(const std::string& spec) {
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        EnsurePlatformAdmLocked();
+        if (!platform_adm_) {
+            return Error::Make(ErrorCode::Unsupported, "No hardware audio device module available");
+        }
+        const int count = platform_adm_->PlayoutDevices();
+        const int idx = ResolveDeviceIndexLocked(1, count, spec);
+        if (idx < 0 && !IsDefaultSpec(spec)) {
+            return Error::Make(ErrorCode::InvalidArgument,
+                               "Unknown audio output device: " + spec);
+        }
+
+        selected_playout_index_ = (idx >= 0) ? idx : -1;
+        const bool was_playing = playing_.load(std::memory_order_acquire) || platform_adm_->Playing();
+        if (platform_adm_->Playing()) {
+            (void)platform_adm_->StopPlayout();
+        }
+        const int32_t sel_rc = (selected_playout_index_ >= 0)
+            ? platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_))
+            : SetDefaultPlayoutDeviceLocked();
+        if (sel_rc != 0) {
+            return Error::Make(ErrorCode::OperationFailed,
+                               "Failed to select audio output device: " + spec);
+        }
+        if (was_playing && count > 0) {
+            (void)platform_adm_->InitSpeaker();
+            (void)platform_adm_->InitPlayout();
+            if (platform_adm_->StartPlayout() != 0) {
+                return Error::Make(ErrorCode::OperationFailed,
+                                   "Failed to restart playout on selected speaker");
+            }
+        }
+        return Error::Ok();
+    }
 
     void PushRecordedPcm16(const int16_t* samples,
                            int sample_rate_hz,
                            size_t channels,
                            size_t frames_per_channel) {
+        // Auto mode switches cleanly to external PCM once PushPcm16 starts feeding samples.
+        if (!external_pcm_only_.load(std::memory_order_acquire)) {
+            SetExternalAudioInput(true);
+        }
         if (!recording_.load(std::memory_order_acquire) || !samples || sample_rate_hz <= 0 ||
             channels == 0 || frames_per_channel == 0) {
             return;
         }
-        std::lock_guard<std::mutex> lock(cb_mutex_);
+        std::lock_guard<std::mutex> lock(transport_mutex_);
         if (!audio_transport_) return;
 
         const size_t chunk_10ms = static_cast<size_t>(sample_rate_hz / 100);
@@ -447,12 +789,219 @@ protected:
     ~SdkAudioDeviceModule() override = default;
 
 private:
+    class PlatformTransportProxy final : public ::webrtc::AudioTransport {
+    public:
+        explicit PlatformTransportProxy(SdkAudioDeviceModule* owner) : owner_(owner) {}
+
+        int32_t RecordedDataIsAvailable(const void* audioSamples,
+                                        size_t nSamples,
+                                        size_t nBytesPerSample,
+                                        size_t nChannels,
+                                        uint32_t samplesPerSec,
+                                        uint32_t totalDelayMS,
+                                        int32_t clockDrift,
+                                        uint32_t currentMicLevel,
+                                        bool keyPressed,
+                                        uint32_t& newMicLevel) override {
+            return owner_->OnPlatformRecordedData(
+                audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec,
+                totalDelayMS, clockDrift, currentMicLevel, keyPressed, newMicLevel, std::nullopt);
+        }
+
+        int32_t RecordedDataIsAvailable(const void* audioSamples,
+                                        size_t nSamples,
+                                        size_t nBytesPerSample,
+                                        size_t nChannels,
+                                        uint32_t samplesPerSec,
+                                        uint32_t totalDelayMS,
+                                        int32_t clockDrift,
+                                        uint32_t currentMicLevel,
+                                        bool keyPressed,
+                                        uint32_t& newMicLevel,
+                                        std::optional<int64_t> estimatedCaptureTimeNS) override {
+            return owner_->OnPlatformRecordedData(
+                audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec,
+                totalDelayMS, clockDrift, currentMicLevel, keyPressed, newMicLevel,
+                estimatedCaptureTimeNS);
+        }
+
+        int32_t NeedMorePlayData(size_t nSamples,
+                                 size_t nBytesPerSample,
+                                 size_t nChannels,
+                                 uint32_t samplesPerSec,
+                                 void* audioSamples,
+                                 size_t& nSamplesOut,
+                                 int64_t* elapsed_time_ms,
+                                 int64_t* ntp_time_ms) override {
+            return owner_->OnPlatformNeedMorePlayData(
+                nSamples, nBytesPerSample, nChannels, samplesPerSec,
+                audioSamples, nSamplesOut, elapsed_time_ms, ntp_time_ms);
+        }
+
+        void PullRenderData(int bits_per_sample,
+                            int sample_rate,
+                            size_t number_of_channels,
+                            size_t number_of_frames,
+                            void* audio_data,
+                            int64_t* elapsed_time_ms,
+                            int64_t* ntp_time_ms) override {
+            owner_->OnPlatformPullRenderData(
+                bits_per_sample, sample_rate, number_of_channels,
+                number_of_frames, audio_data, elapsed_time_ms, ntp_time_ms);
+        }
+
+    private:
+        SdkAudioDeviceModule* owner_;
+    };
+
+    static bool IsDefaultSpec(const std::string& spec) {
+        if (spec.empty()) return true;
+        std::string lower = spec;
+        for (char& ch : lower) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return lower == "default";
+    }
+
+    int32_t SetDefaultRecordingDeviceLocked() {
+        if (!platform_adm_) return 0;
+#ifdef _WIN32
+        return platform_adm_->SetRecordingDevice(kDefaultDevice);
+#else
+        return platform_adm_->SetRecordingDevice(static_cast<uint16_t>(0));
+#endif
+    }
+
+    int32_t SetDefaultPlayoutDeviceLocked() {
+        if (!platform_adm_) return 0;
+#ifdef _WIN32
+        return platform_adm_->SetPlayoutDevice(kDefaultDevice);
+#else
+        return platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(0));
+#endif
+    }
+
+    int ResolveDeviceIndexLocked(int kind, int count, const std::string& spec) {
+        if (count <= 0) return -1;
+        if (IsDefaultSpec(spec)) {
+#ifdef _WIN32
+            return -1; // Maps to WindowsDeviceType::kDefaultDevice
+#else
+            return 0;
+#endif
+        }
+        bool all_digits = true;
+        for (unsigned char ch : spec) {
+            if (!std::isdigit(ch)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            try {
+                const int idx = std::stoi(spec);
+                return (idx >= 0 && idx < count) ? idx : -1;
+            } catch (...) {
+                return -1;
+            }
+        }
+
+        std::string needle = spec;
+        for (char& ch : needle) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+
+        int substr_match = -1;
+        for (int i = 0; i < count; ++i) {
+            char name[::webrtc::kAdmMaxDeviceNameSize] = {0};
+            char guid[::webrtc::kAdmMaxGuidSize] = {0};
+            const int32_t rc = (kind == 1)
+                ? platform_adm_->PlayoutDeviceName(static_cast<uint16_t>(i), name, guid)
+                : platform_adm_->RecordingDeviceName(static_cast<uint16_t>(i), name, guid);
+            if (rc != 0) continue;
+            if (guid[0] != '\0' && spec == guid) return i;
+            std::string n = name;
+            for (char& ch : n) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (n == needle) return i;
+            if (substr_match < 0 && n.find(needle) != std::string::npos) {
+                substr_match = i;
+            }
+        }
+        return substr_match;
+    }
+
+    int32_t OnPlatformRecordedData(const void* audioSamples,
+                                   size_t nSamples,
+                                   size_t nBytesPerSample,
+                                   size_t nChannels,
+                                   uint32_t samplesPerSec,
+                                   uint32_t totalDelayMS,
+                                   int32_t clockDrift,
+                                   uint32_t currentMicLevel,
+                                   bool keyPressed,
+                                   uint32_t& newMicLevel,
+                                   std::optional<int64_t> estimatedCaptureTimeNS) {
+        if (external_pcm_only_.load(std::memory_order_acquire) ||
+            !recording_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(transport_mutex_);
+        if (!audio_transport_) return 0;
+        return audio_transport_->RecordedDataIsAvailable(
+            audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec,
+            totalDelayMS, clockDrift, currentMicLevel, keyPressed, newMicLevel,
+            estimatedCaptureTimeNS);
+    }
+
+    int32_t OnPlatformNeedMorePlayData(size_t nSamples,
+                                       size_t nBytesPerSample,
+                                       size_t nChannels,
+                                       uint32_t samplesPerSec,
+                                       void* audioSamples,
+                                       size_t& nSamplesOut,
+                                       int64_t* elapsed_time_ms,
+                                       int64_t* ntp_time_ms) {
+        std::lock_guard<std::mutex> lock(transport_mutex_);
+        if (!audio_transport_) {
+            nSamplesOut = 0;
+            return 0;
+        }
+        return audio_transport_->NeedMorePlayData(
+            nSamples, nBytesPerSample, nChannels, samplesPerSec,
+            audioSamples, nSamplesOut, elapsed_time_ms, ntp_time_ms);
+    }
+
+    void OnPlatformPullRenderData(int bits_per_sample,
+                                  int sample_rate,
+                                  size_t number_of_channels,
+                                  size_t number_of_frames,
+                                  void* audio_data,
+                                  int64_t* elapsed_time_ms,
+                                  int64_t* ntp_time_ms) {
+        std::lock_guard<std::mutex> lock(transport_mutex_);
+        if (!audio_transport_) return;
+        audio_transport_->PullRenderData(
+            bits_per_sample, sample_rate, number_of_channels,
+            number_of_frames, audio_data, elapsed_time_ms, ntp_time_ms);
+    }
+
+    PlatformTransportProxy transport_proxy_;
+    ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> platform_adm_;
     std::atomic<bool> initialized_{false};
+    std::atomic<bool> recording_initialized_{false};
+    std::atomic<bool> playout_initialized_{false};
     std::atomic<bool> recording_{false};
     std::atomic<bool> playing_{false};
     std::atomic<bool> stereo_recording_{false};
     std::atomic<bool> stereo_playout_{false};
-    std::mutex cb_mutex_;
+    std::atomic<bool> external_pcm_only_{false};
+    std::atomic<bool> platform_mic_enabled_{false};
+    int selected_recording_index_{-1};
+    int selected_playout_index_{-1};
+    std::mutex ctrl_mutex_;
+    std::mutex transport_mutex_;
     ::webrtc::AudioTransport* audio_transport_{nullptr};
 };
 
@@ -749,6 +1298,7 @@ RoccNativeAudioSource* NativeAudioSource_Create(RoccNativeFactory* factory,
                                                 bool auto_gain_control,
                                                 bool noise_suppression,
                                                 bool highpass_filter,
+                                                int input_mode,
                                                 char* err_buf,
                                                 size_t err_cap) {
     ::webrtc::AudioOptions opts;
@@ -756,6 +1306,14 @@ RoccNativeAudioSource* NativeAudioSource_Create(RoccNativeFactory* factory,
     opts.auto_gain_control = auto_gain_control;
     opts.noise_suppression = noise_suppression;
     opts.highpass_filter = highpass_filter;
+    if (factory && factory->adm) {
+        auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
+        if (factory->worker_thread) {
+            factory->worker_thread->BlockingCall([&] { sdk_adm->ConfigureInputMode(input_mode); });
+        } else {
+            sdk_adm->ConfigureInputMode(input_mode);
+        }
+    }
     auto src = ::webrtc::make_ref_counted<SdkAudioSource>(
         opts, factory ? factory->adm : nullptr);
     if (!src) {
@@ -765,6 +1323,88 @@ RoccNativeAudioSource* NativeAudioSource_Create(RoccNativeFactory* factory,
     auto* handle = new RoccNativeAudioSource();
     handle->source = std::move(src);
     return handle;
+}
+
+int NativeFactory_ListAudioDevices(RoccNativeFactory* factory,
+                                   int kind,
+                                   NativeAudioDeviceFn cb,
+                                   void* ctx,
+                                   char* err_buf,
+                                   size_t err_cap) {
+    if (!factory || !factory->adm) {
+        WriteNativeErr(err_buf, err_cap, "AudioDeviceModule is not enabled for this client");
+        return static_cast<int>(ErrorCode::Unsupported);
+    }
+    auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
+    if (factory->worker_thread) {
+        factory->worker_thread->BlockingCall([&] { sdk_adm->EnumerateDevices(kind, cb, ctx); });
+    } else {
+        sdk_adm->EnumerateDevices(kind, cb, ctx);
+    }
+    return 0;
+}
+
+int NativeFactory_SetAudioInputDevice(RoccNativeFactory* factory,
+                                      const char* device_id_or_index,
+                                      char* err_buf,
+                                      size_t err_cap) {
+    if (!factory || !factory->adm) {
+        WriteNativeErr(err_buf, err_cap, "AudioDeviceModule is not enabled for this client");
+        return static_cast<int>(ErrorCode::Unsupported);
+    }
+    auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
+    const std::string spec = device_id_or_index ? device_id_or_index : "";
+    Error err = Error::Ok();
+    if (factory->worker_thread) {
+        factory->worker_thread->BlockingCall([&] { err = sdk_adm->SelectInputDevice(spec); });
+    } else {
+        err = sdk_adm->SelectInputDevice(spec);
+    }
+    if (!err.ok()) {
+        WriteNativeErr(err_buf, err_cap, err.message);
+        return static_cast<int>(err.code);
+    }
+    return 0;
+}
+
+int NativeFactory_SetAudioOutputDevice(RoccNativeFactory* factory,
+                                       const char* device_id_or_index,
+                                       char* err_buf,
+                                       size_t err_cap) {
+    if (!factory || !factory->adm) {
+        WriteNativeErr(err_buf, err_cap, "AudioDeviceModule is not enabled for this client");
+        return static_cast<int>(ErrorCode::Unsupported);
+    }
+    auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
+    const std::string spec = device_id_or_index ? device_id_or_index : "";
+    Error err = Error::Ok();
+    if (factory->worker_thread) {
+        factory->worker_thread->BlockingCall([&] { err = sdk_adm->SelectOutputDevice(spec); });
+    } else {
+        err = sdk_adm->SelectOutputDevice(spec);
+    }
+    if (!err.ok()) {
+        WriteNativeErr(err_buf, err_cap, err.message);
+        return static_cast<int>(err.code);
+    }
+    return 0;
+}
+
+int NativeFactory_SetExternalAudioInput(RoccNativeFactory* factory,
+                                        bool external_only,
+                                        char* err_buf,
+                                        size_t err_cap) {
+    if (!factory || !factory->adm) {
+        WriteNativeErr(err_buf, err_cap, "AudioDeviceModule is not enabled for this client");
+        return static_cast<int>(ErrorCode::Unsupported);
+    }
+    auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
+    if (factory->worker_thread) {
+        factory->worker_thread->BlockingCall([&] { sdk_adm->SetExternalAudioInput(external_only); });
+    } else {
+        sdk_adm->SetExternalAudioInput(external_only);
+    }
+    return 0;
 }
 
 void NativeAudioSource_Destroy(RoccNativeAudioSource* src) {
@@ -1350,14 +1990,18 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         return rank_codec(caps.codecs[a].name) < rank_codec(caps.codecs[b].name);
     });
-    std::vector<::webrtc::RtpCodecCapability> reordered;
-    reordered.reserve(order.size());
-    for (size_t idx : order) {
-        reordered.push_back(caps.codecs[idx]);
+    // Permute Chromium-constructed RtpCodecCapability objects in-place as raw bytes
+    // so nested Chromium std::vector/std::map members are never copied by Apple libc++.
+    std::vector<uint8_t> perm_buf(order.size() * sizeof(::webrtc::RtpCodecCapability));
+    for (size_t k = 0; k < order.size(); ++k) {
+        std::memcpy(perm_buf.data() + k * sizeof(::webrtc::RtpCodecCapability),
+                    static_cast<const void*>(&caps.codecs[order[k]]),
+                    sizeof(::webrtc::RtpCodecCapability));
     }
-    auto err = tx->transceiver->SetCodecPreferences(
-        std::span<::webrtc::RtpCodecCapability>(reordered.data(), reordered.size()));
+    std::memcpy(static_cast<void*>(caps.codecs.data()), perm_buf.data(), perm_buf.size());
     ToChromiumVector(caps.codecs);
+    auto err = tx->transceiver->SetCodecPreferences(
+        std::span<::webrtc::RtpCodecCapability>(caps.codecs.data(), order.size()));
 #else
     bool found_any = false;
     for (const auto& c : caps.codecs) {

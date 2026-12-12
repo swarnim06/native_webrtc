@@ -476,6 +476,11 @@ TEST(SdkIntegrationTest, LoopbackVideoAndAudioTracksDeliverDecodedFrames) {
     enc.min_bitrate_bps = 100'000;
     enc.max_framerate = 30.0;
     ASSERT_TRUE(vsender_res.value()->SetEncodingConfig(enc).ok());
+    for (const auto& tx : pc1->GetTransceivers()) {
+        if (tx && tx->Kind() == MediaKind::Video) {
+            ASSERT_TRUE(tx->SetCodecPreferences({"H264"}).ok());
+        }
+    }
 
     RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
 
@@ -544,6 +549,16 @@ TEST(SdkIntegrationTest, LoopbackVideoAndAudioTracksDeliverDecodedFrames) {
     ASSERT_EQ(rx_stats_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     const PeerStatsSummary rx_stats = rx_stats_f.get();
 
+    EXPECT_GT(tx_stats.bytes_sent, 0u);
+    EXPECT_FALSE(tx_stats.encoder_implementation.empty());
+    std::cout << "[LoopbackStats] encoder_implementation=" << tx_stats.encoder_implementation
+              << " is_hardware_encoder=" << (tx_stats.is_hardware_encoder ? "true" : "false")
+              << " bytes_sent=" << tx_stats.bytes_sent
+              << " frames_encoded=" << tx_stats.frames_encoded << std::endl;
+#ifdef __APPLE__
+    EXPECT_TRUE(tx_stats.is_hardware_encoder)
+        << "Expected hardware VideoToolbox encoder, got: " << tx_stats.encoder_implementation;
+#endif
     EXPECT_GT(tx_stats.audio_packets_sent, 0u)
         << "tx audio_bytes_sent=" << tx_stats.audio_bytes_sent;
     EXPECT_GT(tx_stats.audio_bytes_sent, 0u);

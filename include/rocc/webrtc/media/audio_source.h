@@ -22,11 +22,18 @@ namespace internal {
 struct RoccNativeAudioSource;
 }  // namespace internal
 
+enum class AudioInputMode {
+    Auto,
+    ExternalPcm,
+    PlatformDevice
+};
+
 struct AudioSourceConfig {
     bool echo_cancellation{true};
     bool auto_gain_control{true};
     bool noise_suppression{true};
     bool highpass_filter{true};
+    AudioInputMode input_mode{AudioInputMode::Auto};
 };
 
 /**

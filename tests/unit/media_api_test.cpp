@@ -291,6 +291,20 @@ TEST(MediaApiTest, PeerConnectionTracksTransceiversAndCodecPreferencesWork) {
 
     EXPECT_TRUE(pc->RemoveTrack(sender).ok());
 
+    auto mics = client->GetAudioInputDevices();
+    EXPECT_TRUE(mics.ok()) << mics.error().message;
+    auto speakers = client->GetAudioOutputDevices();
+    EXPECT_TRUE(speakers.ok()) << speakers.error().message;
+    if (!mics.value().empty()) {
+        EXPECT_TRUE(client->SetAudioInputDevice(mics.value()[0].name).ok());
+    }
+    if (!speakers.value().empty()) {
+        EXPECT_TRUE(client->SetAudioOutputDevice(speakers.value()[0].name).ok());
+    }
+    EXPECT_TRUE(client->SetUseExternalAudioInput(true).ok());
+    EXPECT_FALSE(client->SetAudioInputDevice("nonexistent-device-xyz-999").ok());
+    EXPECT_FALSE(client->SetAudioOutputDevice("nonexistent-device-xyz-999").ok());
+
     pc->Close();
     client->Shutdown();
 }

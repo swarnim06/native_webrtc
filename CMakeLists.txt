@@ -45,7 +45,9 @@ set(ROCC_WEBRTC_ADAPTER_SOURCES
     src/adapters/libwebrtc/peer/native_observer_bridge.cpp
 )
 
-if(APPLE)
+if(WIN32)
+    list(APPEND ROCC_WEBRTC_ADAPTER_SOURCES src/platform/windows/win_codec_factory.cpp)
+elseif(APPLE)
     list(APPEND ROCC_WEBRTC_ADAPTER_SOURCES src/platform/macos/mac_codec_factory.mm)
     set_source_files_properties(
         src/platform/macos/mac_codec_factory.mm

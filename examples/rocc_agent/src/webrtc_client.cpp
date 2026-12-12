@@ -165,16 +165,37 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
     (void)local_video_track_->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
     (void)local_video_track_->SetEnabled(true);
 
-    if (config_.enable_audio_track) {
-        auto asrc_res = sdk_client_->CreateAudioSource();
+    if (!config_.speaker_device.empty()) {
+        const auto spk_err = sdk_client_->SetAudioOutputDevice(config_.speaker_device);
+        if (!spk_err.ok()) {
+            std::cerr << "[Audio] Speaker selection failed (" << config_.speaker_device
+                      << "): " << spk_err.message << std::endl;
+        }
+    }
+
+    if (config_.enable_audio_track || config_.use_hardware_mic) {
+        rocc::webrtc::AudioSourceConfig acfg;
+        acfg.input_mode = config_.use_hardware_mic
+            ? rocc::webrtc::AudioInputMode::PlatformDevice
+            : rocc::webrtc::AudioInputMode::ExternalPcm;
+        auto asrc_res = sdk_client_->CreateAudioSource(acfg);
         if (asrc_res.ok()) {
             audio_source_ = asrc_res.value();
+            if (config_.use_hardware_mic && !config_.mic_device.empty()) {
+                const auto mic_err = sdk_client_->SetAudioInputDevice(config_.mic_device);
+                if (!mic_err.ok()) {
+                    std::cerr << "[Audio] Mic selection failed (" << config_.mic_device
+                              << "): " << mic_err.message << std::endl;
+                }
+            }
             auto atrack_res = sdk_client_->CreateAudioTrack("rocc-audio-" + GenerateUuidV4(), audio_source_);
             if (atrack_res.ok()) {
                 local_audio_track_ = atrack_res.value();
                 (void)local_audio_track_->SetEnabled(true);
-                stop_audio_ = false;
-                audio_thread_ = std::thread(&WebRtcClient::AudioToneLoop, this);
+                if (!config_.use_hardware_mic) {
+                    stop_audio_ = false;
+                    audio_thread_ = std::thread(&WebRtcClient::AudioToneLoop, this);
+                }
             } else {
                 std::cerr << "[WebRTC] Failed to create AudioTrack: "
                           << atrack_res.error().message << std::endl;
@@ -320,6 +341,7 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
                   << " lost=" << stats.packets_lost
                   << " limit=" << (stats.quality_limitation_reason.empty() ? "none" : stats.quality_limitation_reason)
                   << " impl=" << (stats.encoder_implementation.empty() ? "?" : stats.encoder_implementation)
+                  << " hw=" << (stats.is_hardware_encoder ? 1 : 0)
                   << std::endl;
     };
     if (remote_renderer_) {
@@ -523,6 +545,39 @@ bool WebRtcClient::SetAudioEnabled(bool enabled) {
     std::cout << "[MediaControl] Audio track " << (enabled ? "enabled" : "muted")
               << (err.ok() ? "" : " (warn: " + err.message + ")") << std::endl;
     return err.ok();
+}
+
+bool WebRtcClient::SetAudioInputDevice(const std::string& device_id_or_index) {
+    if (!initialized_ || !sdk_client_) return false;
+    stop_audio_ = true;
+    if (audio_thread_.joinable()) {
+        audio_thread_.join();
+    }
+    const auto err = sdk_client_->SetAudioInputDevice(device_id_or_index);
+    std::cout << "[MediaControl] Microphone -> '" << device_id_or_index << "' "
+              << (err.ok() ? "ok" : ("failed: " + err.message)) << std::endl;
+    return err.ok();
+}
+
+bool WebRtcClient::SetAudioOutputDevice(const std::string& device_id_or_index) {
+    if (!initialized_ || !sdk_client_) return false;
+    const auto err = sdk_client_->SetAudioOutputDevice(device_id_or_index);
+    std::cout << "[MediaControl] Speaker -> '" << device_id_or_index << "' "
+              << (err.ok() ? "ok" : ("failed: " + err.message)) << std::endl;
+    return err.ok();
+}
+
+bool WebRtcClient::UseAudioToneInput() {
+    if (!initialized_ || !sdk_client_) return false;
+    const auto err = sdk_client_->SetUseExternalAudioInput(true);
+    if (!err.ok()) return false;
+    if (!audio_thread_.joinable()) {
+        stop_audio_ = false;
+        audio_thread_ = std::thread(&WebRtcClient::AudioToneLoop, this);
+    }
+    std::cout << "[MediaControl] Audio input switched to synthetic "
+              << config_.audio_tone_hz << "Hz tone" << std::endl;
+    return true;
 }
 
 bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {

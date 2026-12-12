@@ -5,6 +5,7 @@
  * @brief Top-level SDK entry point managing shared WebRTC threads, factory, and PeerConnections.
  */
 
+#include "rocc/webrtc/media/audio_device.h"
 #include "rocc/webrtc/media/audio_source.h"
 #include "rocc/webrtc/media/audio_track.h"
 #include "rocc/webrtc/media/video_source.h"
@@ -18,6 +19,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace webrtc {
 class PeerConnectionFactoryInterface;
@@ -66,6 +69,12 @@ public:
     [[nodiscard]] Result<std::shared_ptr<AudioTrack>> CreateAudioTrack(
         const std::string& track_id,
         const std::shared_ptr<AudioSource>& source = nullptr);
+
+    [[nodiscard]] Result<std::vector<AudioDeviceInfo>> GetAudioInputDevices() const;
+    [[nodiscard]] Result<std::vector<AudioDeviceInfo>> GetAudioOutputDevices() const;
+    [[nodiscard]] Error SetAudioInputDevice(const std::string& device_id_or_index);
+    [[nodiscard]] Error SetAudioOutputDevice(const std::string& device_id_or_index);
+    [[nodiscard]] Error SetUseExternalAudioInput(bool external_only);
 
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] size_t ActivePeerConnectionCount() const noexcept;

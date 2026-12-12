@@ -24,7 +24,10 @@ struct WebRtcClientConfig {
     bool use_synthetic_capture{false};
     bool use_screen_capture{false};
     bool enable_audio_track{false};
+    bool use_hardware_mic{false};
     int audio_tone_hz{440};
+    std::string mic_device;
+    std::string speaker_device;
     size_t capture_device_index{0};
     size_t screen_display_index{0};
     std::string stun_url;
@@ -82,6 +85,9 @@ public:
     // Runtime Milestone 2 SDK media controls
     bool SetVideoEnabled(bool enabled);
     bool SetAudioEnabled(bool enabled);
+    bool SetAudioInputDevice(const std::string& device_id_or_index);
+    bool SetAudioOutputDevice(const std::string& device_id_or_index);
+    bool UseAudioToneInput();
     bool SwitchVideoSource(const std::string& mode, size_t index = 0);
     bool SetLiveMaxBitrate(int max_bitrate_bps);
 

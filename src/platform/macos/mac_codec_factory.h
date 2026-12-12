@@ -9,7 +9,8 @@
 
 namespace rocc::webrtc::internal {
 
-std::unique_ptr<::webrtc::VideoEncoderFactory> CreateMacVideoEncoderFactory();
+std::unique_ptr<::webrtc::VideoEncoderFactory> CreateMacVideoEncoderFactory(
+    bool prefer_hw_codecs = true);
 std::unique_ptr<::webrtc::VideoDecoderFactory> CreateMacVideoDecoderFactory();
 
 }  // namespace rocc::webrtc::internal

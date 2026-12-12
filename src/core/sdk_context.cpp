@@ -152,6 +152,79 @@ Result<std::shared_ptr<AudioTrack>> SdkContext::CreateAudioTrack(
     return CreateAudioTrackInstance(native_factory_, track_id, source);
 }
 
+Result<std::vector<AudioDeviceInfo>> SdkContext::GetAudioDevices(AudioDeviceKind kind) const {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Result<std::vector<AudioDeviceInfo>>::Err(
+            ErrorCode::NotInitialized,
+            "WebRtcClient must be initialized before querying audio devices");
+    }
+
+    std::vector<AudioDeviceInfo> out;
+    auto cb = [](void* ctx, const NativeAudioDeviceItem* item) {
+        if (!ctx || !item) return;
+        auto* list = static_cast<std::vector<AudioDeviceInfo>*>(ctx);
+        AudioDeviceInfo info;
+        info.kind = (item->kind == 1) ? AudioDeviceKind::Speaker : AudioDeviceKind::Microphone;
+        info.index = item->index;
+        info.id = item->id ? item->id : "";
+        info.name = item->name ? item->name : "";
+        info.is_default = item->is_default;
+        list->push_back(std::move(info));
+    };
+
+    char err_buf[512] = {0};
+    const int code = NativeFactory_ListAudioDevices(
+        native_factory_,
+        kind == AudioDeviceKind::Speaker ? 1 : 0,
+        cb,
+        &out,
+        err_buf,
+        sizeof(err_buf));
+    if (code != 0) {
+        return Result<std::vector<AudioDeviceInfo>>::Err(
+            static_cast<ErrorCode>(code),
+            err_buf[0] != '\0' ? err_buf : "Failed to list audio devices");
+    }
+    return Result<std::vector<AudioDeviceInfo>>::Ok(std::move(out));
+}
+
+Error SdkContext::SetAudioInputDevice(const std::string& device_id_or_index) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Error::Make(ErrorCode::NotInitialized,
+                           "WebRtcClient must be initialized before selecting an audio input device");
+    }
+    char err_buf[512] = {0};
+    const int code = NativeFactory_SetAudioInputDevice(
+        native_factory_, device_id_or_index.c_str(), err_buf, sizeof(err_buf));
+    return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+}
+
+Error SdkContext::SetAudioOutputDevice(const std::string& device_id_or_index) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Error::Make(ErrorCode::NotInitialized,
+                           "WebRtcClient must be initialized before selecting an audio output device");
+    }
+    char err_buf[512] = {0};
+    const int code = NativeFactory_SetAudioOutputDevice(
+        native_factory_, device_id_or_index.c_str(), err_buf, sizeof(err_buf));
+    return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+}
+
+Error SdkContext::SetUseExternalAudioInput(bool external_only) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!native_factory_) {
+        return Error::Make(ErrorCode::NotInitialized,
+                           "WebRtcClient must be initialized before changing audio input mode");
+    }
+    char err_buf[512] = {0};
+    const int code = NativeFactory_SetExternalAudioInput(
+        native_factory_, external_only, err_buf, sizeof(err_buf));
+    return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+}
+
 bool SdkContext::IsInitialized() const noexcept {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     return native_factory_ != nullptr;
