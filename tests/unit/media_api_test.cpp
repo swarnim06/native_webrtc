@@ -268,6 +268,11 @@ TEST(MediaApiTest, PeerConnectionTracksTransceiversAndCodecPreferencesWork) {
     EXPECT_EQ(tx->Direction(), TransceiverDirection::SendOnly);
 
     EXPECT_TRUE(tx->SetCodecPreferences({"VP8"}).ok());
+    EXPECT_TRUE(tx->SetCodecPreferences({"AV1"}).ok());
+#ifdef __APPLE__
+    EXPECT_TRUE(tx->SetCodecPreferences({"H265"}).ok());
+    EXPECT_TRUE(tx->SetCodecPreferences({"HEVC"}).ok());
+#endif
     EXPECT_TRUE(tx->SetCodecPreferences({"H264"}).ok());
 
     EXPECT_TRUE(pc->CreateDataChannel("heartbeat", {.ordered = true, .negotiated = true, .id = 0}).ok());

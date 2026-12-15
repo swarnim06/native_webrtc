@@ -72,7 +72,7 @@ void PrintUsage(const char* argv0) {
         << "  --insecure-tls          Skip TLS certificate verification (local dev only!)\n"
         << "  --caller                Legacy non-ROCC mode: initiate offer immediately\n"
         << "\nMedia & WebRTC options:\n"
-        << "  --codec <name>          Preferred video codec: H264 (default), VP9, VP8, AV1\n"
+        << "  --codec <name>          Preferred video codec: H264 (default), H265, AV1, VP9, VP8\n"
         << "  --width <px>            Capture width (default: 1920)\n"
         << "  --height <px>           Capture height (default: 1080)\n"
         << "  --fps <n>               Capture frame rate (default: 30)\n"

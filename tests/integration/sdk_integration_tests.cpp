@@ -574,4 +574,95 @@ TEST(SdkIntegrationTest, LoopbackVideoAndAudioTracksDeliverDecodedFrames) {
     client->Shutdown();
 }
 
+void RunVideoCodecLoopbackTest(const std::string& codec_name,
+                               bool expect_hardware_on_apple) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<LoopbackObserver>();
+    auto obs2 = std::make_shared<LoopbackObserver>();
+    auto remote_sink = std::make_shared<DecodedVideoRecorder>();
+    obs2->AttachRemoteVideoSink(remote_sink);
+
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto vsrc = client->CreateVideoSource().value();
+    auto vtrack = client->CreateVideoTrack("cam-codec", vsrc).value();
+    auto vsender_res = pc1->AddTrack(vtrack, {"media-stream"});
+    ASSERT_TRUE(vsender_res.ok()) << vsender_res.error().message;
+
+    RtpEncodingConfig enc;
+    enc.max_bitrate_bps = 1'200'000;
+    enc.min_bitrate_bps = 150'000;
+    enc.max_framerate = 30.0;
+    ASSERT_TRUE(vsender_res.value()->SetEncodingConfig(enc).ok());
+    for (const auto& tx : pc1->GetTransceivers()) {
+        if (tx && tx->Kind() == MediaKind::Video) {
+            ASSERT_TRUE(tx->SetCodecPreferences({codec_name}).ok());
+        }
+    }
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitRemoteTracks(1, std::chrono::seconds(5)));
+
+    auto frame = VideoFrame::CreatePacked(PixelFormat::BGRA, 160, 120, 0);
+    for (int i = 1; i <= 90 && remote_sink->Count() < 2; ++i) {
+        frame.timestamp_us = static_cast<int64_t>(i) * 33'000;
+        uint8_t* px = frame.MutablePlaneY();
+        for (int p = 0; p < frame.width * frame.height; ++p) {
+            px[p * 4 + 0] = static_cast<uint8_t>((p + i * 11) % 255);
+            px[p * 4 + 1] = static_cast<uint8_t>((p / 160 + i * 7) % 255);
+            px[p * 4 + 2] = 200;
+            px[p * 4 + 3] = 255;
+        }
+        ASSERT_TRUE(vsrc->PushFrame(frame).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+
+    EXPECT_GE(remote_sink->Count(), 1) << "codec=" << codec_name;
+    EXPECT_EQ(remote_sink->LastWidth(), 160);
+    EXPECT_EQ(remote_sink->LastHeight(), 120);
+
+    std::promise<PeerStatsSummary> tx_stats_p;
+    auto tx_stats_f = tx_stats_p.get_future();
+    pc1->GetStatsSummary([&](const PeerStatsSummary& s) { tx_stats_p.set_value(s); });
+    ASSERT_EQ(tx_stats_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const PeerStatsSummary tx_stats = tx_stats_f.get();
+
+    EXPECT_GT(tx_stats.bytes_sent, 0u);
+    EXPECT_FALSE(tx_stats.encoder_implementation.empty());
+    std::cout << "[LoopbackStats:" << codec_name << "] encoder_implementation="
+              << tx_stats.encoder_implementation
+              << " is_hardware_encoder=" << (tx_stats.is_hardware_encoder ? "true" : "false")
+              << " frames_encoded=" << tx_stats.frames_encoded
+              << " decoded=" << remote_sink->Count() << std::endl;
+#ifdef __APPLE__
+    EXPECT_EQ(tx_stats.is_hardware_encoder, expect_hardware_on_apple)
+        << "codec=" << codec_name << " impl=" << tx_stats.encoder_implementation;
+#else
+    (void)expect_hardware_on_apple;
+#endif
+
+    pc1->Close();
+    pc2->Close();
+    client->Shutdown();
+}
+
+TEST(SdkIntegrationTest, Av1LoopbackEncodesAndDecodes) {
+    RunVideoCodecLoopbackTest("AV1", /*expect_hardware_on_apple=*/false);
+}
+
+#ifdef __APPLE__
+TEST(SdkIntegrationTest, H265LoopbackUsesVideoToolbox) {
+    RunVideoCodecLoopbackTest("H265", /*expect_hardware_on_apple=*/true);
+}
+#endif
+
 }  // namespace

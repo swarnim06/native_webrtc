@@ -1945,11 +1945,17 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
 
+    auto canonical_codec = [](const std::string& name) -> std::string {
+        std::string upper = ToUpperAscii(name);
+        if (upper == "HEVC") return "H265";
+        return upper;
+    };
+
     std::vector<std::string> wanted;
     wanted.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         if (codec_names[i] && codec_names[i][0] != '\0') {
-            wanted.push_back(ToUpperAscii(codec_names[i]));
+            wanted.push_back(canonical_codec(codec_names[i]));
         }
     }
     if (wanted.empty()) {
@@ -1958,8 +1964,8 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
     }
 
     auto caps = tx->factory->GetRtpSenderCapabilities(tx->transceiver->media_type());
-    auto rank_codec = [&wanted](const std::string& name) -> size_t {
-        const std::string upper = ToUpperAscii(name);
+    auto rank_codec = [&wanted, &canonical_codec](const std::string& name) -> size_t {
+        const std::string upper = canonical_codec(name);
         for (size_t i = 0; i < wanted.size(); ++i) {
             if (wanted[i] == upper) return i;
         }

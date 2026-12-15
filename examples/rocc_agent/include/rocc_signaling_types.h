@@ -101,7 +101,7 @@ struct DisconnectPayload {
 };
 
 struct VideoStreamConfig {
-    std::string codec{"H264"};     // Preferred codec: "H264", "VP9", "VP8", "AV1"
+    std::string codec{"H264"};     // Preferred codec: "H264", "H265", "AV1", "VP9", "VP8"
     int width{1920};
     int height{1080};
     int fps{30};

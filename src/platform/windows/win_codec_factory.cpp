@@ -21,13 +21,19 @@
 #include "api/video_codecs/builtin_video_decoder_factory.h"
 #include "api/video_codecs/builtin_video_encoder_factory.h"
 #include "api/video_codecs/h264_profile_level_id.h"
+#include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_codec.h"
+#include "api/video_codecs/video_decoder.h"
+#include "api/video_codecs/video_decoder_factory.h"
+#include "api/video_codecs/video_decoder_software_fallback_wrapper.h"
 #include "api/video_codecs/video_encoder.h"
 #include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
 #include "common_video/h264/h264_common.h"
+#include "common_video/h265/h265_common.h"
 #include "modules/video_coding/codecs/h264/include/h264_globals.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
+#include "third_party/libyuv/include/libyuv/convert.h"
 #include "third_party/libyuv/include/libyuv/convert_from.h"
 #include "third_party/libyuv/include/libyuv/planar_functions.h"
 
@@ -51,6 +57,11 @@ using Microsoft::WRL::ComPtr;
 class ComMtaScope {
 public:
     ComMtaScope() {
+        static std::once_flag mta_once;
+        std::call_once(mta_once, []() {
+            CO_MTA_USAGE_COOKIE cookie = nullptr;
+            (void)::CoIncrementMTAUsage(&cookie);
+        });
         const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         should_uninit_ = (hr == S_OK || hr == S_FALSE);
     }
@@ -105,10 +116,76 @@ int WinCodecPriorityRank(const ::webrtc::SdpVideoFormat& fmt, bool prefer_hw_cod
         }
         return 2;
     }
-    if (upper == "VP9") return 3;
-    if (upper == "VP8") return 4;
-    if (upper == "AV1") return 5;
+    if (upper == "H265" || upper == "HEVC") return 3;
+    if (upper == "VP9") return 4;
+    if (upper == "VP8") return 5;
+    if (upper == "AV1") return 6;
     return 10;
+}
+
+enum class MfCodecKind {
+    kH264,
+    kH265,
+    kAv1,
+};
+
+struct MfCodecDescriptor {
+    MfCodecKind kind;
+    ::webrtc::VideoCodecType webrtc_type;
+    const char* sdp_name;
+    GUID subtype;
+    const char* hw_fallback_label;
+    const char* sw_fallback_label;
+    bool hw_only;
+};
+
+// Avoid depending on Windows 11 SDK macro availability for MFVideoFormat_AV1 ('AV01').
+constexpr GUID kMfVideoFormatAv1 = {
+    0x31305641, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+
+const MfCodecDescriptor& GetMfCodecDescriptor(MfCodecKind kind) {
+    static const MfCodecDescriptor kH264Desc{
+        MfCodecKind::kH264,
+        ::webrtc::kVideoCodecH264,
+        "H264",
+        MFVideoFormat_H264,
+        "Hardware H.264 MFT",
+        "MediaFoundation H.264 MFT",
+        /*hw_only=*/false,
+    };
+    static const MfCodecDescriptor kH265Desc{
+        MfCodecKind::kH265,
+        ::webrtc::kVideoCodecH265,
+        "H265",
+        MFVideoFormat_HEVC,
+        "Hardware HEVC MFT",
+        "MediaFoundation HEVC MFT",
+        /*hw_only=*/false,
+    };
+    static const MfCodecDescriptor kAv1Desc{
+        MfCodecKind::kAv1,
+        ::webrtc::kVideoCodecAV1,
+        "AV1",
+        kMfVideoFormatAv1,
+        "Hardware AV1 MFT",
+        "MediaFoundation AV1 MFT",
+        /*hw_only=*/true,
+    };
+    switch (kind) {
+        case MfCodecKind::kH264: return kH264Desc;
+        case MfCodecKind::kH265: return kH265Desc;
+        case MfCodecKind::kAv1: return kAv1Desc;
+    }
+    return kH264Desc;
+}
+
+std::optional<MfCodecKind> ParseMfCodecKind(const ::webrtc::SdpVideoFormat& fmt) {
+    if (absl::EqualsIgnoreCase(fmt.name, "H264")) return MfCodecKind::kH264;
+    if (absl::EqualsIgnoreCase(fmt.name, "H265") || absl::EqualsIgnoreCase(fmt.name, "HEVC")) {
+        return MfCodecKind::kH265;
+    }
+    if (absl::EqualsIgnoreCase(fmt.name, "AV1")) return MfCodecKind::kAv1;
+    return std::nullopt;
 }
 
 UINT32 MapH264ProfileToMf(const ::webrtc::SdpVideoFormat& fmt) {
@@ -129,47 +206,184 @@ UINT32 MapH264ProfileToMf(const ::webrtc::SdpVideoFormat& fmt) {
     return eAVEncH264VProfile_ConstrainedBase;
 }
 
-std::string ProbeFirstHardwareH264Name() {
-    ComMtaScope com;
-    if (FAILED(::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
-        return {};
-    }
-    struct MfShutdownGuard {
-        ~MfShutdownGuard() { ::MFShutdown(); }
-    } mf_guard;
+struct MftCandidate {
+    ComPtr<IMFActivate> activate;
+    std::string friendly_name;
+    bool is_hardware{false};
+};
 
-    MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_H264};
+struct MftProbeInfo {
+    std::string name;
+    bool is_hardware{false};
+    bool available() const noexcept { return !name.empty(); }
+};
+
+void AppendMftCandidates(const GUID& category,
+                         const GUID& subtype,
+                         bool is_input_compressed,
+                         UINT32 flags,
+                         bool is_hardware,
+                         const MfCodecDescriptor& desc,
+                         std::vector<MftCandidate>& out) {
+    MFT_REGISTER_TYPE_INFO type_info{MFMediaType_Video, subtype};
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
     const HRESULT hr = ::MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr,
-        &out_info,
+        category,
+        flags,
+        is_input_compressed ? &type_info : nullptr,
+        is_input_compressed ? nullptr : &type_info,
         &activates,
         &count);
-    if (FAILED(hr) || !activates || count == 0) {
+    if (FAILED(hr) || !activates) {
         if (activates) ::CoTaskMemFree(activates);
-        return {};
-    }
-
-    std::string found_name = ReadActivateFriendlyName(activates[0]);
-    if (found_name.empty()) {
-        found_name = "Hardware H.264 MFT";
+        return;
     }
     for (UINT32 i = 0; i < count; ++i) {
-        if (activates[i]) activates[i]->Release();
+        if (activates[i]) {
+            MftCandidate cand;
+            cand.activate = activates[i];
+            cand.friendly_name = ReadActivateFriendlyName(activates[i]);
+            if (cand.friendly_name.empty()) {
+                cand.friendly_name = is_hardware ? desc.hw_fallback_label : desc.sw_fallback_label;
+            }
+            cand.is_hardware = is_hardware;
+            out.push_back(std::move(cand));
+            activates[i]->Release();
+        }
     }
     ::CoTaskMemFree(activates);
-    return found_name;
 }
 
-class WinMfH264VideoEncoder final : public ::webrtc::VideoEncoder {
-public:
-    explicit WinMfH264VideoEncoder(::webrtc::SdpVideoFormat format)
-        : format_(std::move(format)), adapter_name_(ProbeFirstHardwareH264Name()) {}
+std::vector<MftCandidate> EnumerateMftCandidates(MfCodecKind kind, bool is_encoder, bool prefer_hw) {
+    const auto& desc = GetMfCodecDescriptor(kind);
+    if (desc.hw_only && !prefer_hw) {
+        return {};
+    }
+    ComMtaScope com;
+    std::vector<MftCandidate> candidates;
+    if (FAILED(::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
+        return candidates;
+    }
+    const GUID& category = is_encoder ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_VIDEO_DECODER;
+    const bool is_input_compressed = !is_encoder;
+    if (prefer_hw) {
+        AppendMftCandidates(
+            category,
+            desc.subtype,
+            is_input_compressed,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            /*is_hardware=*/true,
+            desc,
+            candidates);
+    }
+    if (!desc.hw_only) {
+        AppendMftCandidates(
+            category,
+            desc.subtype,
+            is_input_compressed,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            /*is_hardware=*/false,
+            desc,
+            candidates);
+    }
+    ::MFShutdown();
+    return candidates;
+}
 
-    ~WinMfH264VideoEncoder() override {
+MftProbeInfo ProbeFirstMft(MfCodecKind kind, bool is_encoder, bool prefer_hw) {
+    auto candidates = EnumerateMftCandidates(kind, is_encoder, prefer_hw);
+    if (candidates.empty()) return {};
+    return {std::move(candidates[0].friendly_name), candidates[0].is_hardware};
+}
+
+// Inspects an AV1 low-overhead OBU stream to check whether an OBU_SEQUENCE_HEADER (type 1) is present.
+bool Av1StreamHasSequenceHeaderObu(const uint8_t* data, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        const uint8_t hdr = data[pos++];
+        if ((hdr & 0x80) != 0) break;  // obu_forbidden_bit must be 0
+        const uint8_t obu_type = (hdr >> 3) & 0x0F;
+        const bool has_ext = (hdr & 0x04) != 0;
+        const bool has_size = (hdr & 0x02) != 0;
+        if (obu_type == 1) return true;
+        if (has_ext) {
+            if (pos >= len) break;
+            ++pos;
+        }
+        if (!has_size) break;
+        uint64_t obu_size = 0;
+        bool valid_leb = false;
+        for (int b = 0; b < 8 && pos < len; ++b) {
+            const uint8_t byte = data[pos++];
+            obu_size |= static_cast<uint64_t>(byte & 0x7F) << (7 * b);
+            if ((byte & 0x80) == 0) {
+                valid_leb = true;
+                break;
+            }
+        }
+        if (!valid_leb || obu_size > len - pos) break;
+        pos += static_cast<size_t>(obu_size);
+    }
+    return false;
+}
+
+ComPtr<IDXGIAdapter1> FindAdapterForMft(IMFActivate* activate) {
+    if (!activate) return nullptr;
+    UINT64 luid_val = 0;
+    if (FAILED(activate->GetUINT64(MFT_ENUM_ADAPTER_LUID, &luid_val))) {
+        return nullptr;
+    }
+    LUID target_luid{};
+    std::memcpy(&target_luid, &luid_val, sizeof(target_luid));
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+        return nullptr;
+    }
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            desc.AdapterLuid.LowPart == target_luid.LowPart &&
+            desc.AdapterLuid.HighPart == target_luid.HighPart) {
+            return adapter;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<uint8_t> ExtractSequenceHeaderFromMediaType(IMFMediaType* media_type) {
+    if (!media_type) return {};
+    UINT32 blob_size = 0;
+    if (FAILED(media_type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blob_size)) || blob_size == 0) {
+        return {};
+    }
+    std::vector<uint8_t> header(blob_size);
+    if (FAILED(media_type->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, header.data(), blob_size, &blob_size))) {
+        return {};
+    }
+    header.resize(blob_size);
+    return header;
+}
+
+class WinMfVideoEncoder final : public ::webrtc::VideoEncoder {
+public:
+    WinMfVideoEncoder(MfCodecKind kind,
+                      ::webrtc::SdpVideoFormat format,
+                      bool prefer_hw_codecs,
+                      bool has_sw_fallback)
+        : kind_(kind),
+          desc_(GetMfCodecDescriptor(kind)),
+          format_(std::move(format)),
+          prefer_hw_codecs_(prefer_hw_codecs),
+          has_sw_fallback_(has_sw_fallback) {
+        auto probe = ProbeFirstMft(kind_, /*is_encoder=*/true, prefer_hw_codecs_);
+        adapter_name_ = std::move(probe.name);
+        is_hardware_ = probe.is_hardware;
+    }
+
+    ~WinMfVideoEncoder() override {
         Release();
     }
 
@@ -184,12 +398,12 @@ public:
 
     int InitEncode(const ::webrtc::VideoCodec* codec_settings,
                    const VideoEncoder::Settings& /*settings*/) override {
-        if (!codec_settings || codec_settings->codecType != ::webrtc::kVideoCodecH264 ||
+        if (!codec_settings || codec_settings->codecType != desc_.webrtc_type ||
             codec_settings->width == 0 || codec_settings->height == 0) {
             return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
         }
         if ((codec_settings->width & 1) != 0 || (codec_settings->height & 1) != 0) {
-            return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+            return FailCode();
         }
         if (codec_settings->numberOfSimulcastStreams > 1) {
             return WEBRTC_VIDEO_CODEC_ERR_SIMULCAST_PARAMETERS_NOT_SUPPORTED;
@@ -200,13 +414,13 @@ public:
 
         ComMtaScope com;
         if (FAILED(::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
-            return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+            return FailCode();
         }
         mf_started_ = true;
 
         if (!CreateAndConfigureMftLocked(*codec_settings)) {
             ReleaseLocked();
-            return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+            return FailCode();
         }
 
         width_ = codec_settings->width;
@@ -273,12 +487,12 @@ public:
         if (is_async_) {
             if (!WaitForAsyncNeedInputAndDrainOutputsLocked()) {
                 pending_frames_.pop_back();
-                return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+                return FailCode();
             }
             hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
             if (FAILED(hr)) {
                 pending_frames_.pop_back();
-                return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+                return FailCode();
             }
             if (need_input_count_ > 0) --need_input_count_;
             DrainAsyncOutputsLocked(/*wait_first_ms=*/0);
@@ -290,7 +504,7 @@ public:
             }
             if (FAILED(hr)) {
                 pending_frames_.pop_back();
-                return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+                return FailCode();
             }
             DrainSyncOutputsLocked();
         }
@@ -319,10 +533,11 @@ public:
 
     EncoderInfo GetEncoderInfo() const override {
         EncoderInfo info;
+        const std::string prefix = is_hardware_ ? "MediaFoundation-HW" : "MediaFoundation-SW";
         info.implementation_name = adapter_name_.empty()
-            ? "MediaFoundation-HW"
-            : ("MediaFoundation-HW (" + adapter_name_ + ")");
-        info.is_hardware_accelerated = true;
+            ? prefix
+            : (prefix + " (" + adapter_name_ + ")");
+        info.is_hardware_accelerated = is_hardware_;
         info.supports_native_handle = false;
         info.has_trusted_rate_controller = false;
         info.requested_resolution_alignment = 2;
@@ -336,6 +551,10 @@ public:
     }
 
 private:
+    int32_t FailCode() const noexcept {
+        return has_sw_fallback_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ERROR;
+    }
+
     struct PendingFrameMeta {
         uint32_t rtp_timestamp{0};
         int64_t capture_time_ms{0};
@@ -370,38 +589,42 @@ private:
         input_is_nv12_ = true;
         need_input_count_ = 0;
         pending_frames_.clear();
+        seq_header_.clear();
         initialized_ = false;
     }
 
-    bool CreateAndConfigureMftLocked(const ::webrtc::VideoCodec& codec_settings) {
-        MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_H264};
-        IMFActivate** activates = nullptr;
-        UINT32 count = 0;
-        HRESULT hr = ::MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            nullptr,
-            &out_info,
-            &activates,
-            &count);
-        if (FAILED(hr) || !activates || count == 0) {
-            if (activates) ::CoTaskMemFree(activates);
+    void ResetMftAttemptLocked() {
+        event_gen_.Reset();
+        codec_api_.Reset();
+        transform_.Reset();
+        if (activate_) {
+            (void)activate_->ShutdownObject();
+            activate_.Reset();
+        }
+        dxgi_manager_.Reset();
+        d3d_context_.Reset();
+        d3d_device_.Reset();
+        is_async_ = false;
+        input_is_nv12_ = true;
+        input_stream_id_ = 0;
+        output_stream_id_ = 0;
+        seq_header_.clear();
+    }
+
+    bool TryConfigureCandidateLocked(const MftCandidate& cand,
+                                     const ::webrtc::VideoCodec& codec_settings,
+                                     bool use_d3d) {
+        ResetMftAttemptLocked();
+        if (!cand.activate) return false;
+
+        ComPtr<IMFTransform> candidate;
+        if (FAILED(cand.activate->ActivateObject(IID_PPV_ARGS(&candidate))) || !candidate) {
             return false;
         }
-
-        for (UINT32 i = 0; i < count; ++i) {
-            if (!transform_ && activates[i]) {
-                ComPtr<IMFTransform> candidate;
-                if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&candidate))) && candidate) {
-                    activate_ = activates[i];
-                    transform_ = candidate;
-                    adapter_name_ = ReadActivateFriendlyName(activates[i]);
-                }
-            }
-            if (activates[i]) activates[i]->Release();
-        }
-        ::CoTaskMemFree(activates);
-        if (!transform_) return false;
+        activate_ = cand.activate;
+        transform_ = candidate;
+        adapter_name_ = cand.friendly_name;
+        is_hardware_ = cand.is_hardware;
 
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(transform_->GetAttributes(&attrs)) && attrs) {
@@ -425,29 +648,30 @@ private:
             if (SUCCEEDED(transform_->GetStreamIDs(in_count, in_ids.data(), out_count, out_ids.data()))) {
                 input_stream_id_ = in_ids[0];
                 output_stream_id_ = out_ids[0];
-            } else {
-                input_stream_id_ = 0;
-                output_stream_id_ = 0;
             }
         }
 
-        // Bind a D3D11 device manager if supported by this hardware MFT.
-        UINT create_flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-        if (SUCCEEDED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                          create_flags, nullptr, 0, D3D11_SDK_VERSION,
-                                          &d3d_device_, &level, &d3d_context_)) &&
-            d3d_device_) {
-            ComPtr<ID3D10Multithread> mt;
-            if (SUCCEEDED(d3d_device_.As(&mt)) && mt) {
-                mt->SetMultithreadProtected(TRUE);
-            }
-            UINT reset_token = 0;
-            if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_) {
-                if (SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token))) {
-                    (void)transform_->ProcessMessage(
-                        MFT_MESSAGE_SET_D3D_MANAGER,
-                        reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get()));
+        if (use_d3d && cand.is_hardware) {
+            UINT create_flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+            ComPtr<IDXGIAdapter1> matched_adapter = FindAdapterForMft(cand.activate.Get());
+            const D3D_DRIVER_TYPE drv_type =
+                matched_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+            if (SUCCEEDED(::D3D11CreateDevice(matched_adapter.Get(), drv_type, nullptr,
+                                              create_flags, nullptr, 0, D3D11_SDK_VERSION,
+                                              &d3d_device_, &level, &d3d_context_)) &&
+                d3d_device_) {
+                ComPtr<ID3D10Multithread> mt;
+                if (SUCCEEDED(d3d_device_.As(&mt)) && mt) {
+                    mt->SetMultithreadProtected(TRUE);
+                }
+                UINT reset_token = 0;
+                if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_) {
+                    if (SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token))) {
+                        (void)transform_->ProcessMessage(
+                            MFT_MESSAGE_SET_D3D_MANAGER,
+                            reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get()));
+                    }
                 }
             }
         }
@@ -458,23 +682,47 @@ private:
             150'000,
             (codec_settings.startBitrate > 0 ? codec_settings.startBitrate : 2'000) * 1000u);
 
-        // Configure Output H.264 MediaType first (required by MF encoders).
+        // Configure Output MediaType first (required by MF encoders).
         ComPtr<IMFMediaType> out_type;
         if (FAILED(::MFCreateMediaType(&out_type)) || !out_type) return false;
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        out_type->SetGUID(MF_MT_SUBTYPE, desc_.subtype);
         out_type->SetUINT32(MF_MT_AVG_BITRATE, start_bps);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, MapH264ProfileToMf(format_));
         ::MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, codec_settings.width, codec_settings.height);
         ::MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        ::MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
-        hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
-        if (FAILED(hr)) {
-            // Retry with ConstrainedBase / Base if High/Main was rejected by this driver.
-            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+        HRESULT hr = E_FAIL;
+        if (kind_ == MfCodecKind::kH264) {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, MapH264ProfileToMf(format_));
             hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
-            if (FAILED(hr)) return false;
+            if (FAILED(hr)) {
+                out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
+                hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+            }
+            if (FAILED(hr)) {
+                out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+                hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+            }
+            if (FAILED(hr)) {
+                (void)out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
+                hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+            }
+        } else if (kind_ == MfCodecKind::kH265) {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+            hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+            if (FAILED(hr)) {
+                (void)out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
+                hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+            }
+        } else {
+            hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+        }
+        if (FAILED(hr)) return false;
+        ComPtr<IMFMediaType> current_out;
+        if (SUCCEEDED(transform_->GetOutputCurrentType(output_stream_id_, &current_out)) && current_out) {
+            seq_header_ = ExtractSequenceHeaderFromMediaType(current_out.Get());
         }
 
         // Configure Input MediaType (prefer NV12, fallback IYUV).
@@ -484,8 +732,10 @@ private:
             in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             in_type->SetGUID(MF_MT_SUBTYPE, subtype);
             in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, codec_settings.width);
             ::MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, codec_settings.width, codec_settings.height);
             ::MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+            ::MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
             return SUCCEEDED(transform_->SetInputType(input_stream_id_, in_type.Get(), 0));
         };
 
@@ -507,6 +757,12 @@ private:
 
             ::VariantInit(&v);
             v.vt = VT_UI4;
+            v.ulVal = 0;
+            (void)codec_api_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+            ::VariantClear(&v);
+
+            ::VariantInit(&v);
+            v.vt = VT_UI4;
             v.ulVal = eAVEncCommonRateControlMode_CBR;
             (void)codec_api_->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
             ::VariantClear(&v);
@@ -517,9 +773,10 @@ private:
             (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitrate, &v);
             ::VariantClear(&v);
 
-            const int kf_interval = codec_settings.H264().keyFrameInterval > 0
-                ? codec_settings.H264().keyFrameInterval
-                : static_cast<int>(fps * 3);
+            const int kf_interval =
+                (kind_ == MfCodecKind::kH264 && codec_settings.H264().keyFrameInterval > 0)
+                    ? codec_settings.H264().keyFrameInterval
+                    : static_cast<int>(fps * 3);
             ::VariantInit(&v);
             v.vt = VT_UI4;
             v.ulVal = static_cast<ULONG>(std::max(1, kf_interval));
@@ -532,6 +789,20 @@ private:
             return false;
         }
         return true;
+    }
+
+    bool CreateAndConfigureMftLocked(const ::webrtc::VideoCodec& codec_settings) {
+        const auto candidates = EnumerateMftCandidates(kind_, /*is_encoder=*/true, prefer_hw_codecs_);
+        for (const auto& cand : candidates) {
+            if (cand.is_hardware && TryConfigureCandidateLocked(cand, codec_settings, /*use_d3d=*/true)) {
+                return true;
+            }
+            if (TryConfigureCandidateLocked(cand, codec_settings, /*use_d3d=*/false)) {
+                return true;
+            }
+        }
+        ResetMftAttemptLocked();
+        return false;
     }
 
     void ForceKeyFrameLocked() {
@@ -641,6 +912,7 @@ private:
                 return false;
             }
         }
+        DrainAsyncOutputsLocked(/*wait_first_ms=*/0);
         return true;
     }
 
@@ -690,6 +962,10 @@ private:
             ComPtr<IMFMediaType> new_out;
             if (SUCCEEDED(transform_->GetOutputAvailableType(output_stream_id_, 0, &new_out)) && new_out) {
                 (void)transform_->SetOutputType(output_stream_id_, new_out.Get(), 0);
+                auto hdr = ExtractSequenceHeaderFromMediaType(new_out.Get());
+                if (!hdr.empty()) {
+                    seq_header_ = std::move(hdr);
+                }
             }
             if (out_buf.pEvents) out_buf.pEvents->Release();
             if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
@@ -726,19 +1002,62 @@ private:
 
         UINT32 clean_point = 0;
         (void)sample->GetUINT32(MFSampleExtension_CleanPoint, &clean_point);
-        bool is_idr = (clean_point != 0);
-        const auto nalus = ::webrtc::H264::FindNaluIndices(
-            std::span<const uint8_t>(data, static_cast<size_t>(cur_len)));
-        for (const auto& nalu : nalus) {
-            if (nalu.payload_start_offset < cur_len &&
-                ::webrtc::H264::ParseNaluType(data[nalu.payload_start_offset]) == ::webrtc::H264::kIdr) {
-                is_idr = true;
-                break;
+        bool is_key = (clean_point != 0);
+        bool has_param_header = false;
+        bool can_prepend_seq_header = !seq_header_.empty();
+
+        if (kind_ == MfCodecKind::kH264) {
+            const auto nalus = ::webrtc::H264::FindNaluIndices(
+                std::span<const uint8_t>(data, static_cast<size_t>(cur_len)));
+            for (const auto& nalu : nalus) {
+                if (nalu.payload_start_offset < cur_len) {
+                    const auto nalu_type = ::webrtc::H264::ParseNaluType(data[nalu.payload_start_offset]);
+                    if (nalu_type == ::webrtc::H264::kIdr) {
+                        is_key = true;
+                    } else if (nalu_type == ::webrtc::H264::kSps) {
+                        has_param_header = true;
+                    }
+                }
             }
+        } else if (kind_ == MfCodecKind::kH265) {
+            const auto nalus = ::webrtc::H265::FindNaluIndices(
+                std::span<const uint8_t>(data, static_cast<size_t>(cur_len)));
+            for (const auto& nalu : nalus) {
+                if (nalu.payload_start_offset < cur_len) {
+                    const auto nalu_type = ::webrtc::H265::ParseNaluType(data[nalu.payload_start_offset]);
+                    if (nalu_type == ::webrtc::H265::kIdrWRadl ||
+                        nalu_type == ::webrtc::H265::kIdrNLp ||
+                        nalu_type == ::webrtc::H265::kCra ||
+                        nalu_type == ::webrtc::H265::kBlaWLp ||
+                        nalu_type == ::webrtc::H265::kBlaWRadl ||
+                        nalu_type == ::webrtc::H265::kBlaNLp ||
+                        nalu_type == ::webrtc::H265::kRsvIrapVcl23) {
+                        is_key = true;
+                    } else if (nalu_type == ::webrtc::H265::kSps) {
+                        has_param_header = true;
+                    }
+                }
+            }
+        } else if (kind_ == MfCodecKind::kAv1) {
+            has_param_header = Av1StreamHasSequenceHeaderObu(data, static_cast<size_t>(cur_len));
+            if (has_param_header) {
+                is_key = true;
+            }
+            // Only prepend if MF_MT_MPEG_SEQUENCE_HEADER contains a raw OBU_SEQUENCE_HEADER (not av1C).
+            can_prepend_seq_header =
+                !seq_header_.empty() && (seq_header_[0] & 0xFA) == 0x0A;
         }
 
         ::webrtc::EncodedImage encoded;
-        encoded.SetEncodedData(::webrtc::EncodedImageBuffer::Create(data, static_cast<size_t>(cur_len)));
+        if (is_key && !has_param_header && can_prepend_seq_header) {
+            std::vector<uint8_t> combined;
+            combined.reserve(seq_header_.size() + static_cast<size_t>(cur_len));
+            combined.insert(combined.end(), seq_header_.begin(), seq_header_.end());
+            combined.insert(combined.end(), data, data + cur_len);
+            encoded.SetEncodedData(::webrtc::EncodedImageBuffer::Create(combined.data(), combined.size()));
+        } else {
+            encoded.SetEncodedData(::webrtc::EncodedImageBuffer::Create(data, static_cast<size_t>(cur_len)));
+        }
         contiguous->Unlock();
 
         PendingFrameMeta meta;
@@ -752,20 +1071,28 @@ private:
         encoded._encodedWidth = meta.width > 0 ? meta.width : width_;
         encoded._encodedHeight = meta.height > 0 ? meta.height : height_;
         encoded.rotation_ = meta.rotation;
-        encoded.set_frame_type(is_idr ? ::webrtc::VideoFrameType::kVideoFrameKey
+        encoded.set_frame_type(is_key ? ::webrtc::VideoFrameType::kVideoFrameKey
                                       : ::webrtc::VideoFrameType::kVideoFrameDelta);
 
         ::webrtc::CodecSpecificInfo info;
-        info.codecType = ::webrtc::kVideoCodecH264;
-        info.codecSpecific.H264.packetization_mode = ::webrtc::H264PacketizationMode::NonInterleaved;
-        info.codecSpecific.H264.temporal_idx = ::webrtc::kNoTemporalIdx;
-        info.codecSpecific.H264.idr_frame = is_idr;
-        info.codecSpecific.H264.base_layer_sync = false;
+        info.codecType = desc_.webrtc_type;
+        info.end_of_picture = true;
+        if (kind_ == MfCodecKind::kH264) {
+            info.codecSpecific.H264.packetization_mode = ::webrtc::H264PacketizationMode::NonInterleaved;
+            info.codecSpecific.H264.temporal_idx = ::webrtc::kNoTemporalIdx;
+            info.codecSpecific.H264.idr_frame = is_key;
+            info.codecSpecific.H264.base_layer_sync = false;
+        }
 
         (void)callback_->OnEncodedImage(encoded, &info);
     }
 
+    MfCodecKind kind_;
+    const MfCodecDescriptor& desc_;
     ::webrtc::SdpVideoFormat format_;
+    bool prefer_hw_codecs_{true};
+    bool has_sw_fallback_{false};
+    bool is_hardware_{false};
     std::string adapter_name_;
     std::mutex mutex_;
 
@@ -783,6 +1110,7 @@ private:
     uint32_t target_bitrate_bps_{2'000'000};
     uint64_t frame_index_{0};
     std::deque<PendingFrameMeta> pending_frames_;
+    std::vector<uint8_t> seq_header_;
 
     ComPtr<IMFActivate> activate_;
     ComPtr<IMFTransform> transform_;
@@ -793,26 +1121,513 @@ private:
     ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
 };
 
+class WinMfVideoDecoder final : public ::webrtc::VideoDecoder {
+public:
+    explicit WinMfVideoDecoder(MfCodecKind kind)
+        : kind_(kind),
+          desc_(GetMfCodecDescriptor(kind)) {
+        auto probe = ProbeFirstMft(kind_, /*is_encoder=*/false, /*prefer_hw=*/true);
+        decoder_name_ = std::move(probe.name);
+        is_hardware_ = probe.is_hardware;
+    }
+
+    ~WinMfVideoDecoder() override {
+        Release();
+    }
+
+    bool Configure(const Settings& settings) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ReleaseLocked();
+
+        ComMtaScope com;
+        if (FAILED(::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
+            return false;
+        }
+        mf_started_ = true;
+
+        const uint32_t init_w = settings.max_render_resolution().Valid()
+            ? static_cast<uint32_t>(settings.max_render_resolution().Width())
+            : 1280u;
+        const uint32_t init_h = settings.max_render_resolution().Valid()
+            ? static_cast<uint32_t>(settings.max_render_resolution().Height())
+            : 720u;
+
+        const auto candidates = EnumerateMftCandidates(kind_, /*is_encoder=*/false, /*prefer_hw=*/true);
+        for (const auto& cand : candidates) {
+            if (TryConfigureDecoderCandidateLocked(cand, init_w, init_h)) {
+                configured_ = true;
+                return true;
+            }
+        }
+
+        ReleaseLocked();
+        return false;
+    }
+
+    int32_t Decode(const ::webrtc::EncodedImage& input_image,
+                   int64_t render_time_ms) override {
+        return Decode(input_image, /*missing_frames=*/false, render_time_ms);
+    }
+
+    int32_t Decode(const ::webrtc::EncodedImage& input_image,
+                   bool /*missing_frames*/,
+                   int64_t /*render_time_ms*/) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!configured_ || !transform_ || !callback_) {
+            return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+        }
+        if (!input_image.data() || input_image.size() == 0) {
+            return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+        }
+
+        ComMtaScope com;
+
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(input_image.size()), &buf)) || !buf) {
+            return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+        BYTE* dst = nullptr;
+        DWORD max_len = 0;
+        if (FAILED(buf->Lock(&dst, &max_len, nullptr)) || !dst || max_len < input_image.size()) {
+            if (dst) buf->Unlock();
+            return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+        std::memcpy(dst, input_image.data(), input_image.size());
+        buf->Unlock();
+        buf->SetCurrentLength(static_cast<DWORD>(input_image.size()));
+
+        ComPtr<IMFSample> sample;
+        if (FAILED(::MFCreateSample(&sample)) || !sample) {
+            return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+        sample->AddBuffer(buf.Get());
+        if (input_image.frame_type() == ::webrtc::VideoFrameType::kVideoFrameKey) {
+            (void)sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        }
+        const LONGLONG pts_100ns = static_cast<LONGLONG>(sample_index_++) * 333'333LL;
+        (void)sample->SetSampleTime(pts_100ns);
+        (void)sample->SetSampleDuration(333'333LL);
+
+        pending_timestamps_.push_back({input_image.RtpTimestamp(), input_image.NtpTimeMs()});
+
+        HRESULT hr = S_OK;
+        if (is_async_) {
+            if (!WaitForAsyncNeedInputAndDrainOutputsLocked()) {
+                pending_timestamps_.pop_back();
+                return WEBRTC_VIDEO_CODEC_ERROR;
+            }
+            hr = transform_->ProcessInput(input_stream_id_, sample.Get(), 0);
+            if (FAILED(hr)) {
+                pending_timestamps_.pop_back();
+                return WEBRTC_VIDEO_CODEC_ERROR;
+            }
+            if (need_input_count_ > 0) --need_input_count_;
+            DrainAsyncOutputsLocked();
+        } else {
+            hr = transform_->ProcessInput(input_stream_id_, sample.Get(), 0);
+            if (hr == MF_E_NOTACCEPTING) {
+                DrainSyncOutputsLocked();
+                hr = transform_->ProcessInput(input_stream_id_, sample.Get(), 0);
+            }
+            if (FAILED(hr)) {
+                pending_timestamps_.pop_back();
+                return WEBRTC_VIDEO_CODEC_ERROR;
+            }
+            DrainSyncOutputsLocked();
+        }
+        return WEBRTC_VIDEO_CODEC_OK;
+    }
+
+    int32_t RegisterDecodeCompleteCallback(::webrtc::DecodedImageCallback* callback) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callback_ = callback;
+        return WEBRTC_VIDEO_CODEC_OK;
+    }
+
+    int32_t Release() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ReleaseLocked();
+        return WEBRTC_VIDEO_CODEC_OK;
+    }
+
+    DecoderInfo GetDecoderInfo() const override {
+        DecoderInfo info;
+        const std::string prefix = is_hardware_ ? "MediaFoundation-HW" : "MediaFoundation-SW";
+        info.implementation_name = decoder_name_.empty()
+            ? prefix
+            : (prefix + " (" + decoder_name_ + ")");
+        info.is_hardware_accelerated = is_hardware_;
+        return info;
+    }
+
+private:
+    struct PendingTimestamp {
+        uint32_t rtp_timestamp{0};
+        int64_t ntp_time_ms{0};
+    };
+
+    void ResetAttemptLocked() {
+        event_gen_.Reset();
+        codec_api_.Reset();
+        transform_.Reset();
+        if (activate_) {
+            (void)activate_->ShutdownObject();
+            activate_.Reset();
+        }
+        is_async_ = false;
+        output_is_nv12_ = true;
+        input_stream_id_ = 0;
+        output_stream_id_ = 0;
+        need_input_count_ = 0;
+        out_width_ = 0;
+        out_height_ = 0;
+        out_stride_ = 0;
+    }
+
+    void ReleaseLocked() {
+        if (transform_) {
+            (void)transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            (void)transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            (void)transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        ResetAttemptLocked();
+        pending_timestamps_.clear();
+        sample_index_ = 0;
+        if (mf_started_) {
+            ::MFShutdown();
+            mf_started_ = false;
+        }
+        configured_ = false;
+    }
+
+    bool SelectDecoderOutputTypeLocked() {
+        for (DWORD idx = 0;; ++idx) {
+            ComPtr<IMFMediaType> avail;
+            const HRESULT hr = transform_->GetOutputAvailableType(output_stream_id_, idx, &avail);
+            if (FAILED(hr) || !avail) break;
+            GUID subtype = GUID_NULL;
+            if (FAILED(avail->GetGUID(MF_MT_SUBTYPE, &subtype))) continue;
+            if (subtype == MFVideoFormat_NV12 || subtype == MFVideoFormat_IYUV) {
+                if (SUCCEEDED(transform_->SetOutputType(output_stream_id_, avail.Get(), 0))) {
+                    output_is_nv12_ = (subtype == MFVideoFormat_NV12);
+                    UINT32 w = 0;
+                    UINT32 h = 0;
+                    if (SUCCEEDED(::MFGetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                        out_width_ = w;
+                        out_height_ = h;
+                    }
+                    UINT32 raw_stride = 0;
+                    if (SUCCEEDED(avail->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
+                        out_stride_ = static_cast<int32_t>(raw_stride);
+                    } else {
+                        out_stride_ = static_cast<int32_t>(out_width_);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool TryConfigureDecoderCandidateLocked(const MftCandidate& cand,
+                                            uint32_t init_w,
+                                            uint32_t init_h) {
+        ResetAttemptLocked();
+        if (!cand.activate) return false;
+
+        ComPtr<IMFTransform> candidate;
+        if (FAILED(cand.activate->ActivateObject(IID_PPV_ARGS(&candidate))) || !candidate) {
+            return false;
+        }
+        activate_ = cand.activate;
+        transform_ = candidate;
+        decoder_name_ = cand.friendly_name;
+        is_hardware_ = cand.is_hardware;
+
+        ComPtr<IMFAttributes> attrs;
+        if (SUCCEEDED(transform_->GetAttributes(&attrs)) && attrs) {
+            (void)attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            UINT32 async_val = 0;
+            if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &async_val)) && async_val != 0) {
+                if (FAILED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE))) {
+                    return false;
+                }
+                if (FAILED(transform_.As(&event_gen_)) || !event_gen_) {
+                    return false;
+                }
+                is_async_ = true;
+            }
+        }
+        if (SUCCEEDED(transform_.As(&codec_api_)) && codec_api_) {
+            VARIANT v;
+            ::VariantInit(&v);
+            v.vt = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            (void)codec_api_->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            ::VariantClear(&v);
+        }
+
+        DWORD in_count = 0;
+        DWORD out_count = 0;
+        if (SUCCEEDED(transform_->GetStreamCount(&in_count, &out_count)) && in_count > 0 && out_count > 0) {
+            std::vector<DWORD> in_ids(in_count);
+            std::vector<DWORD> out_ids(out_count);
+            if (SUCCEEDED(transform_->GetStreamIDs(in_count, in_ids.data(), out_count, out_ids.data()))) {
+                input_stream_id_ = in_ids[0];
+                output_stream_id_ = out_ids[0];
+            }
+        }
+
+        ComPtr<IMFMediaType> in_type;
+        if (FAILED(::MFCreateMediaType(&in_type)) || !in_type) return false;
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, desc_.subtype);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        ::MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, init_w, init_h);
+        if (FAILED(transform_->SetInputType(input_stream_id_, in_type.Get(), 0))) {
+            bool configured_in = false;
+            for (DWORD idx = 0;; ++idx) {
+                ComPtr<IMFMediaType> avail_in;
+                if (FAILED(transform_->GetInputAvailableType(input_stream_id_, idx, &avail_in)) || !avail_in) {
+                    break;
+                }
+                GUID subtype = GUID_NULL;
+                if (SUCCEEDED(avail_in->GetGUID(MF_MT_SUBTYPE, &subtype)) && subtype == desc_.subtype) {
+                    ::MFSetAttributeSize(avail_in.Get(), MF_MT_FRAME_SIZE, init_w, init_h);
+                    if (SUCCEEDED(transform_->SetInputType(input_stream_id_, avail_in.Get(), 0))) {
+                        configured_in = true;
+                        break;
+                    }
+                }
+            }
+            if (!configured_in) return false;
+        }
+        out_width_ = init_w;
+        out_height_ = init_h;
+        out_stride_ = static_cast<int32_t>(init_w);
+
+        if (!SelectDecoderOutputTypeLocked()) {
+            return false;
+        }
+
+        if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
+            FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
+            return false;
+        }
+        return true;
+    }
+
+    bool WaitForAsyncNeedInputAndDrainOutputsLocked() {
+        if (!event_gen_) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (need_input_count_ == 0) {
+            ComPtr<IMFMediaEvent> ev;
+            const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                ::Sleep(1);
+                continue;
+            }
+            if (FAILED(hr) || !ev) return false;
+            MediaEventType type = MEUnknown;
+            ev->GetType(&type);
+            if (type == METransformNeedInput) {
+                ++need_input_count_;
+            } else if (type == METransformHaveOutput) {
+                PullSingleOutputLocked();
+            } else if (type == MEError) {
+                return false;
+            }
+        }
+        DrainAsyncOutputsLocked();
+        return true;
+    }
+
+    void DrainAsyncOutputsLocked() {
+        if (!event_gen_) return;
+        for (int spin = 0; spin < 64; ++spin) {
+            ComPtr<IMFMediaEvent> ev;
+            const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !ev) break;
+            MediaEventType type = MEUnknown;
+            ev->GetType(&type);
+            if (type == METransformNeedInput) {
+                ++need_input_count_;
+            } else if (type == METransformHaveOutput) {
+                PullSingleOutputLocked();
+            }
+        }
+    }
+
+    void DrainSyncOutputsLocked() {
+        for (int i = 0; i < 16; ++i) {
+            if (!PullSingleOutputLocked()) break;
+        }
+    }
+
+    bool PullSingleOutputLocked() {
+        MFT_OUTPUT_STREAM_INFO stream_info{};
+        (void)transform_->GetOutputStreamInfo(output_stream_id_, &stream_info);
+        const bool mft_allocates =
+            (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+
+        ComPtr<IMFSample> local_sample;
+        MFT_OUTPUT_DATA_BUFFER out_buf{};
+        out_buf.dwStreamID = output_stream_id_;
+        if (!mft_allocates) {
+            if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
+            const DWORD fallback_sz = std::max<DWORD>(1, out_width_ * out_height_ * 3 / 2);
+            const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, fallback_sz);
+            ComPtr<IMFMediaBuffer> mem;
+            if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
+            local_sample->AddBuffer(mem.Get());
+            out_buf.pSample = local_sample.Get();
+        }
+
+        DWORD status = 0;
+        HRESULT hr = transform_->ProcessOutput(0, 1, &out_buf, &status);
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (out_buf.pEvents) out_buf.pEvents->Release();
+            if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
+            if (!SelectDecoderOutputTypeLocked()) return false;
+            return PullSingleOutputLocked();
+        }
+        if (out_buf.pEvents) out_buf.pEvents->Release();
+        if (FAILED(hr) || !out_buf.pSample) {
+            if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
+            return false;
+        }
+
+        ComPtr<IMFSample> output_sample;
+        if (mft_allocates) {
+            output_sample.Attach(out_buf.pSample);
+        } else {
+            output_sample = local_sample;
+        }
+
+        EmitDecodedSampleLocked(output_sample.Get());
+        return true;
+    }
+
+    void EmitDecodedSampleLocked(IMFSample* sample) {
+        if (!sample || !callback_ || out_width_ == 0 || out_height_ == 0) return;
+        ComPtr<IMFMediaBuffer> contiguous;
+        if (FAILED(sample->ConvertToContiguousBuffer(&contiguous)) || !contiguous) return;
+
+        BYTE* data = nullptr;
+        DWORD cur_len = 0;
+        if (FAILED(contiguous->Lock(&data, nullptr, &cur_len)) || !data || cur_len == 0) {
+            if (data) contiguous->Unlock();
+            return;
+        }
+
+        const int w = static_cast<int>(out_width_);
+        const int h = static_cast<int>(out_height_);
+        const int stride = std::max(w, std::abs(out_stride_));
+        auto i420 = ::webrtc::I420Buffer::Create(w, h);
+        if (i420) {
+            const size_t y_plane_bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+            if (output_is_nv12_) {
+                if (cur_len >= y_plane_bytes + (static_cast<size_t>(stride) * static_cast<size_t>((h + 1) / 2))) {
+                    libyuv::NV12ToI420(
+                        data, stride,
+                        data + y_plane_bytes, stride,
+                        i420->MutableDataY(), i420->StrideY(),
+                        i420->MutableDataU(), i420->StrideU(),
+                        i420->MutableDataV(), i420->StrideV(),
+                        w, h);
+                }
+            } else {
+                const int uv_w = (w + 1) / 2;
+                const int uv_h = (h + 1) / 2;
+                const int uv_stride = std::max(uv_w, stride / 2);
+                const size_t uv_plane_bytes = static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h);
+                if (cur_len >= y_plane_bytes + uv_plane_bytes * 2) {
+                    libyuv::CopyPlane(data, stride, i420->MutableDataY(), i420->StrideY(), w, h);
+                    libyuv::CopyPlane(data + y_plane_bytes, uv_stride,
+                                      i420->MutableDataU(), i420->StrideU(), uv_w, uv_h);
+                    libyuv::CopyPlane(data + y_plane_bytes + uv_plane_bytes, uv_stride,
+                                      i420->MutableDataV(), i420->StrideV(), uv_w, uv_h);
+                }
+            }
+        }
+        contiguous->Unlock();
+
+        PendingTimestamp ts;
+        if (!pending_timestamps_.empty()) {
+            ts = pending_timestamps_.front();
+            pending_timestamps_.pop_front();
+        }
+        if (!i420) return;
+
+        ::webrtc::VideoFrame decoded = ::webrtc::VideoFrame::Builder()
+            .set_video_frame_buffer(i420)
+            .set_rtp_timestamp(ts.rtp_timestamp)
+            .set_ntp_time_ms(ts.ntp_time_ms)
+            .build();
+        callback_->Decoded(decoded);
+    }
+
+    MfCodecKind kind_;
+    const MfCodecDescriptor& desc_;
+    std::string decoder_name_;
+    bool is_hardware_{false};
+    std::mutex mutex_;
+    ::webrtc::DecodedImageCallback* callback_{nullptr};
+    bool configured_{false};
+    bool mf_started_{false};
+    bool is_async_{false};
+    bool output_is_nv12_{true};
+    DWORD input_stream_id_{0};
+    DWORD output_stream_id_{0};
+    size_t need_input_count_{0};
+    uint32_t out_width_{0};
+    uint32_t out_height_{0};
+    int32_t out_stride_{0};
+    uint64_t sample_index_{0};
+    std::deque<PendingTimestamp> pending_timestamps_;
+
+    ComPtr<IMFActivate> activate_;
+    ComPtr<IMFTransform> transform_;
+    ComPtr<IMFMediaEventGenerator> event_gen_;
+    ComPtr<ICodecAPI> codec_api_;
+};
+
 class WinHardwareVideoEncoderFactory final : public ::webrtc::VideoEncoderFactory {
 public:
     WinHardwareVideoEncoderFactory(
         std::unique_ptr<::webrtc::VideoEncoderFactory> builtin,
         bool prefer_hw_codecs)
         : builtin_(std::move(builtin)),
-          prefer_hw_codecs_(prefer_hw_codecs),
-          hw_h264_name_(prefer_hw_codecs ? ProbeFirstHardwareH264Name() : std::string{}) {}
+          prefer_hw_codecs_(prefer_hw_codecs) {
+        mf_h264_ = ProbeFirstMft(MfCodecKind::kH264, /*is_encoder=*/true, prefer_hw_codecs_);
+        mf_h265_ = ProbeFirstMft(MfCodecKind::kH265, /*is_encoder=*/true, prefer_hw_codecs_);
+        mf_av1_ = ProbeFirstMft(MfCodecKind::kAv1, /*is_encoder=*/true, prefer_hw_codecs_);
+    }
 
     std::vector<::webrtc::SdpVideoFormat> GetSupportedFormats() const override {
         auto formats = builtin_->GetSupportedFormats();
-        if (prefer_hw_codecs_ && !hw_h264_name_.empty()) {
-            // Ensure H.264 High profile is advertised if OpenH264 didn't emit High.
-            const bool has_h264 = std::any_of(formats.begin(), formats.end(), [](const auto& f) {
-                return absl::EqualsIgnoreCase(f.name, "H264");
+        auto has_codec = [&formats](const char* name, const char* alt = nullptr) {
+            return std::any_of(formats.begin(), formats.end(), [&](const auto& f) {
+                return absl::EqualsIgnoreCase(f.name, name) ||
+                       (alt && absl::EqualsIgnoreCase(f.name, alt));
             });
-            if (!has_h264) {
-                formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
-                    "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
-            }
+        };
+        if (mf_h264_.available() && !has_codec("H264")) {
+            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
+            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "640c1f"}}));
+        }
+        if (mf_h265_.available() && !has_codec("H265", "HEVC")) {
+            formats.push_back(::webrtc::SdpVideoFormat::H265());
+        }
+        if (mf_av1_.available() && !has_codec("AV1")) {
+            formats.push_back(::webrtc::SdpVideoFormat::AV1Profile0());
+        }
+        if (prefer_hw_codecs_) {
             std::stable_sort(formats.begin(), formats.end(), [this](const auto& a, const auto& b) {
                 return WinCodecPriorityRank(a, prefer_hw_codecs_) <
                        WinCodecPriorityRank(b, prefer_hw_codecs_);
@@ -825,8 +1640,8 @@ public:
         const ::webrtc::SdpVideoFormat& format,
         std::optional<std::string> scalability_mode,
         std::optional<::webrtc::Resolution> resolution) const override {
-        if (prefer_hw_codecs_ && !hw_h264_name_.empty() && absl::EqualsIgnoreCase(format.name, "H264")) {
-            return {.is_supported = true, .is_power_efficient = true};
+        if (const auto* probe = ProbeForFormat(format); probe && probe->available()) {
+            return {.is_supported = true, .is_power_efficient = probe->is_hardware};
         }
         return builtin_->QueryCodecSupport(format, std::move(scalability_mode), resolution);
     }
@@ -834,18 +1649,21 @@ public:
     std::unique_ptr<::webrtc::VideoEncoder> Create(
         const ::webrtc::Environment& env,
         const ::webrtc::SdpVideoFormat& format) override {
-        if (prefer_hw_codecs_ && !hw_h264_name_.empty() && absl::EqualsIgnoreCase(format.name, "H264")) {
-            auto hw = std::make_unique<WinMfH264VideoEncoder>(format);
+        const auto kind = ParseMfCodecKind(format);
+        const auto* probe = kind ? ProbeForKind(*kind) : nullptr;
+        if (kind && probe && probe->available()) {
             auto sw = builtin_->Create(env, format);
-            if (!sw) {
+            if (!sw && *kind == MfCodecKind::kH264) {
                 sw = builtin_->Create(env, ::webrtc::SdpVideoFormat(
                     "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
             }
+            auto mf = std::make_unique<WinMfVideoEncoder>(
+                *kind, format, prefer_hw_codecs_, sw != nullptr);
             if (sw) {
                 return ::webrtc::CreateVideoEncoderSoftwareFallbackWrapper(
-                    env, std::move(sw), std::move(hw), /*prefer_temporal_support=*/false);
+                    env, std::move(sw), std::move(mf), /*prefer_temporal_support=*/false);
             }
-            return hw;
+            return mf;
         }
         return builtin_->Create(env, format);
     }
@@ -855,9 +1673,106 @@ public:
     }
 
 private:
+    const MftProbeInfo* ProbeForKind(MfCodecKind kind) const {
+        switch (kind) {
+            case MfCodecKind::kH264: return &mf_h264_;
+            case MfCodecKind::kH265: return &mf_h265_;
+            case MfCodecKind::kAv1: return &mf_av1_;
+        }
+        return nullptr;
+    }
+
+    const MftProbeInfo* ProbeForFormat(const ::webrtc::SdpVideoFormat& fmt) const {
+        const auto kind = ParseMfCodecKind(fmt);
+        return kind ? ProbeForKind(*kind) : nullptr;
+    }
+
     std::unique_ptr<::webrtc::VideoEncoderFactory> builtin_;
     bool prefer_hw_codecs_{true};
-    std::string hw_h264_name_;
+    MftProbeInfo mf_h264_;
+    MftProbeInfo mf_h265_;
+    MftProbeInfo mf_av1_;
+};
+
+class WinHardwareVideoDecoderFactory final : public ::webrtc::VideoDecoderFactory {
+public:
+    explicit WinHardwareVideoDecoderFactory(std::unique_ptr<::webrtc::VideoDecoderFactory> builtin)
+        : builtin_(std::move(builtin)) {
+        mf_h264_ = ProbeFirstMft(MfCodecKind::kH264, /*is_encoder=*/false, /*prefer_hw=*/true);
+        mf_h265_ = ProbeFirstMft(MfCodecKind::kH265, /*is_encoder=*/false, /*prefer_hw=*/true);
+        mf_av1_ = ProbeFirstMft(MfCodecKind::kAv1, /*is_encoder=*/false, /*prefer_hw=*/true);
+    }
+
+    std::vector<::webrtc::SdpVideoFormat> GetSupportedFormats() const override {
+        auto formats = builtin_->GetSupportedFormats();
+        auto has_codec = [&formats](const char* name, const char* alt = nullptr) {
+            return std::any_of(formats.begin(), formats.end(), [&](const auto& f) {
+                return absl::EqualsIgnoreCase(f.name, name) ||
+                       (alt && absl::EqualsIgnoreCase(f.name, alt));
+            });
+        };
+        if (mf_h264_.available() && !has_codec("H264")) {
+            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
+            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42001f"}}));
+            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "640c1f"}}));
+        }
+        if (mf_h265_.available() && !has_codec("H265", "HEVC")) {
+            formats.push_back(::webrtc::SdpVideoFormat::H265());
+        }
+        if (mf_av1_.available() && !has_codec("AV1")) {
+            formats.push_back(::webrtc::SdpVideoFormat::AV1Profile0());
+        }
+        return formats;
+    }
+
+    CodecSupport QueryCodecSupport(
+        const ::webrtc::SdpVideoFormat& format,
+        bool reference_scaling,
+        std::optional<::webrtc::Resolution> resolution) const override {
+        if (const auto* probe = ProbeForFormat(format); probe && probe->available()) {
+            return {.is_supported = true, .is_power_efficient = probe->is_hardware};
+        }
+        return builtin_->QueryCodecSupport(format, reference_scaling, resolution);
+    }
+
+    std::unique_ptr<::webrtc::VideoDecoder> Create(
+        const ::webrtc::Environment& env,
+        const ::webrtc::SdpVideoFormat& format) override {
+        const auto kind = ParseMfCodecKind(format);
+        const auto* probe = kind ? ProbeForKind(*kind) : nullptr;
+        if (kind && probe && probe->available()) {
+            auto mf = std::make_unique<WinMfVideoDecoder>(*kind);
+            if (auto sw = builtin_->Create(env, format)) {
+                return ::webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
+                    env, std::move(sw), std::move(mf));
+            }
+            return mf;
+        }
+        return builtin_->Create(env, format);
+    }
+
+private:
+    const MftProbeInfo* ProbeForKind(MfCodecKind kind) const {
+        switch (kind) {
+            case MfCodecKind::kH264: return &mf_h264_;
+            case MfCodecKind::kH265: return &mf_h265_;
+            case MfCodecKind::kAv1: return &mf_av1_;
+        }
+        return nullptr;
+    }
+
+    const MftProbeInfo* ProbeForFormat(const ::webrtc::SdpVideoFormat& fmt) const {
+        const auto kind = ParseMfCodecKind(fmt);
+        return kind ? ProbeForKind(*kind) : nullptr;
+    }
+
+    std::unique_ptr<::webrtc::VideoDecoderFactory> builtin_;
+    MftProbeInfo mf_h264_;
+    MftProbeInfo mf_h265_;
+    MftProbeInfo mf_av1_;
 };
 
 }  // namespace
@@ -869,7 +1784,8 @@ std::unique_ptr<::webrtc::VideoEncoderFactory> CreateWinVideoEncoderFactory(
 }
 
 std::unique_ptr<::webrtc::VideoDecoderFactory> CreateWinVideoDecoderFactory() {
-    return ::webrtc::CreateBuiltinVideoDecoderFactory();
+    return std::make_unique<WinHardwareVideoDecoderFactory>(
+        ::webrtc::CreateBuiltinVideoDecoderFactory());
 }
 
 }  // namespace rocc::webrtc::internal

@@ -396,6 +396,8 @@
                         <label for="cmdCodec">Codec</label>
                         <select id="cmdCodec" onchange="updateNativeCommand()">
                             <option value="H264">H.264</option>
+                            <option value="H265">H.265 (HEVC)</option>
+                            <option value="AV1">AV1</option>
                             <option value="VP9">VP9</option>
                             <option value="VP8">VP8</option>
                         </select>
@@ -1363,6 +1365,34 @@ function disconnectRoom() {
     document.getElementById('btnDisconnect').disabled = true;
 }
 
+function applyPreferredVideoCodec(vTr, peerId) {
+    if (!vTr || typeof vTr.setCodecPreferences !== 'function' || typeof RTCRtpReceiver?.getCapabilities !== 'function') {
+        return;
+    }
+    const want = (document.getElementById('cmdCodec')?.value || 'H264').toUpperCase();
+    const wantMimes = (want === 'H265' || want === 'HEVC')
+        ? ['VIDEO/H265', 'VIDEO/HEVC']
+        : [`VIDEO/${want}`];
+    const rxCaps = RTCRtpReceiver.getCapabilities('video')?.codecs || [];
+    let caps = rxCaps;
+    if (vTr.direction === 'sendrecv' && typeof RTCRtpSender?.getCapabilities === 'function') {
+        const txCaps = RTCRtpSender.getCapabilities('video')?.codecs || [];
+        const txKeys = new Set(txCaps.map(c => `${c.mimeType.toUpperCase()}|${c.sdpFmtpLine || ''}`));
+        caps = rxCaps.filter(c => txKeys.has(`${c.mimeType.toUpperCase()}|${c.sdpFmtpLine || ''}`));
+    }
+    const preferred = caps.filter(c => wantMimes.includes(c.mimeType.toUpperCase()));
+    const rest = caps.filter(c => !wantMimes.includes(c.mimeType.toUpperCase()));
+    if (preferred.length === 0) {
+        log(`[Peer:${peerId}] Browser reports no ${want} video codec capability; using default order.`, 'warn');
+        return;
+    }
+    try {
+        vTr.setCodecPreferences([...preferred, ...rest]);
+    } catch (err) {
+        log(`[Peer:${peerId}] setCodecPreferences(${want}) failed: ${err.message}`, 'warn');
+    }
+}
+
 function getOrCreatePeer(remoteId, remoteName, initiateDataTrack = false) {
     if (peers.has(remoteId)) return peers.get(remoteId);
 
@@ -1408,17 +1438,7 @@ function getOrCreatePeer(remoteId, remoteName, initiateDataTrack = false) {
         const localAudio = localStream?.getAudioTracks()[0] || null;
         const vTr = pc.addTransceiver('video', { direction: localVideo ? 'sendrecv' : 'recvonly' });
         const aTr = pc.addTransceiver('audio', { direction: localAudio ? 'sendrecv' : 'recvonly' });
-        if (typeof vTr.setCodecPreferences === 'function' && typeof RTCRtpReceiver.getCapabilities === 'function') {
-            try {
-                const want = (document.getElementById('cmdCodec')?.value || 'H264').toUpperCase();
-                const caps = RTCRtpReceiver.getCapabilities('video')?.codecs || [];
-                const preferred = caps.filter(c => c.mimeType.toUpperCase() === `VIDEO/${want}`);
-                const rest = caps.filter(c => c.mimeType.toUpperCase() !== `VIDEO/${want}`);
-                if (preferred.length > 0) {
-                    vTr.setCodecPreferences([...preferred, ...rest]);
-                }
-            } catch {}
-        }
+        applyPreferredVideoCodec(vTr, remoteId);
         if (localVideo) vTr.sender.replaceTrack(localVideo).catch(() => {});
         if (localAudio) aTr.sender.replaceTrack(localAudio).catch(() => {});
 
@@ -1577,15 +1597,18 @@ async function handleIncomingSdp(payload) {
         }
 
         if (description.type === 'offer') {
-            if (localStream) {
-                const localVideo = localStream.getVideoTracks()[0] || null;
-                const localAudio = localStream.getAudioTracks()[0] || null;
-                for (const tr of pc.getTransceivers()) {
-                    const kind = tr.receiver?.track?.kind;
-                    if (kind === 'video' && localVideo) {
+            for (const tr of pc.getTransceivers()) {
+                const kind = tr.receiver?.track?.kind;
+                if (kind === 'video') {
+                    const localVideo = localStream?.getVideoTracks()[0] || null;
+                    if (localVideo) {
                         await tr.sender.replaceTrack(localVideo);
                         tr.direction = 'sendrecv';
-                    } else if (kind === 'audio' && localAudio) {
+                    }
+                    applyPreferredVideoCodec(tr, remoteId);
+                } else if (kind === 'audio' && localStream) {
+                    const localAudio = localStream.getAudioTracks()[0] || null;
+                    if (localAudio) {
                         await tr.sender.replaceTrack(localAudio);
                         tr.direction = 'sendrecv';
                     }

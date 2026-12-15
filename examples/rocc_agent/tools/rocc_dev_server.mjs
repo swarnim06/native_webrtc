@@ -228,7 +228,9 @@ function buildNativeArgs(params = {}) {
     const width = Number(params.width) || 1920;
     const height = Number(params.height) || 1080;
     const fps = Number(params.fps) || 30;
-    const codec = ['H264', 'VP9', 'VP8', 'AV1'].includes(params.codec) ? params.codec : 'H264';
+    const rawCodec = String(params.codec || 'H264').toUpperCase();
+    const normalizedCodec = rawCodec === 'HEVC' ? 'H265' : rawCodec;
+    const codec = ['H264', 'H265', 'VP9', 'VP8', 'AV1'].includes(normalizedCodec) ? normalizedCodec : 'H264';
     args.push('--width', String(width), '--height', String(height), '--fps', String(fps), '--codec', codec);
 
     if (params.headless !== false) args.push('--headless');

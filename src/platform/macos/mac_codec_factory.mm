@@ -67,6 +67,30 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
 
 - (nullable id<RTC_OBJC_TYPE(RTCVideoEncoder)>)createEncoder:
     (RTC_OBJC_TYPE(RTCVideoCodecInfo) *)info {
+    // RTCDefaultVideoEncoderFactory advertises H.264 at level 3.1 (e.g. 42e01f / 640c1f),
+    // which causes VideoToolbox to fail with kVTParameterErr (-12902) above 720p@30fps
+    // and silently fall back to software VP9. Upgrade the encoder's profile-level-id
+    // level byte to 5.2 (0x34) when instantiating VideoToolbox so 1080p/1440p@60fps work.
+    if (info != nil && [[info.name uppercaseString] isEqualToString:@"H264"]) {
+        NSString* plid = info.parameters[@"profile-level-id"];
+        if (plid != nil && plid.length == 6) {
+            unsigned int levelByte = 0;
+            NSScanner* scanner = [NSScanner scannerWithString:[plid substringFromIndex:4]];
+            if ([scanner scanHexInt:&levelByte] && levelByte < 0x34) {
+                NSMutableDictionary<NSString*, NSString*>* upgradedParams =
+                    [NSMutableDictionary dictionaryWithDictionary:(info.parameters != nil ? info.parameters : @{})];
+                upgradedParams[@"profile-level-id"] =
+                    [[plid substringToIndex:4] stringByAppendingString:@"34"];
+                RTC_OBJC_TYPE(RTCVideoCodecInfo)* upgradedInfo =
+                    [[RTC_OBJC_TYPE(RTCVideoCodecInfo) alloc] initWithName:info.name
+                                                                parameters:upgradedParams];
+                id<RTC_OBJC_TYPE(RTCVideoEncoder)> enc = [_inner createEncoder:upgradedInfo];
+                if (enc != nil) {
+                    return enc;
+                }
+            }
+        }
+    }
     return [_inner createEncoder:info];
 }
 
