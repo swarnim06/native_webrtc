@@ -196,14 +196,26 @@ bool SignalingClient::RunSingleSession(const std::string& host,
         using NativeWsClient = WinHttpWsClient;
         constexpr const char* kNativeLabel = "WinHTTP WS";
 #endif
+        struct NativeWsSessionState {
+            explicit NativeWsSessionState(net::io_context& ioc)
+                : work(net::make_work_guard(ioc)),
+                  strand(net::make_strand(ioc)),
+                  hb_interval_timer(strand),
+                  hb_ack_timer(strand) {}
+
+            net::executor_work_guard<net::io_context::executor_type> work;
+            net::strand<net::io_context::executor_type> strand;
+            net::steady_timer hb_interval_timer;
+            net::steady_timer hb_ack_timer;
+            bool awaiting_hb_ack{false};
+            bool closing{false};
+            int close_code{0};
+            std::string close_reason;
+            std::unique_ptr<NativeWsClient> native_ws;
+        };
+
         net::io_context ioc;
-        auto work = net::make_work_guard(ioc);
-        auto strand = net::make_strand(ioc);
-        net::steady_timer hb_interval_timer(strand);
-        net::steady_timer hb_ack_timer(strand);
-        bool awaiting_hb_ack = false;
-        bool closing = false;
-        std::unique_ptr<NativeWsClient> native_ws;
+        auto st = std::make_shared<NativeWsSessionState>(ioc);
 
         const bool default_port = port.empty() || (use_tls_ && port == "443") || (!use_tls_ && port == "80");
         const std::string full_url = std::string(use_tls_ ? "wss://" : "ws://") + host +
@@ -212,84 +224,87 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             std::cerr << "[Signaling] WARNING: TLS certificate verification DISABLED (--insecure-tls)" << std::endl;
         }
 
-        std::function<void()> initiate_close;
-        std::function<void()> schedule_heartbeat;
-
-        initiate_close = [&]() {
-            if (closing) return;
-            closing = true;
-            hb_interval_timer.cancel();
-            hb_ack_timer.cancel();
-            if (native_ws) {
-                native_ws->Close(1000, "Client closing");
+        auto initiate_close = [st]() {
+            if (st->closing) return;
+            st->closing = true;
+            st->hb_interval_timer.cancel();
+            st->hb_ack_timer.cancel();
+            if (st->native_ws) {
+                st->native_ws->Close(1000, "Client closing");
             }
-            work.reset();
+            st->work.reset();
         };
 
-        schedule_heartbeat = [&]() {
-            if (closing || stop_requested_) return;
-            hb_interval_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatIntervalMs));
-            hb_interval_timer.async_wait(net::bind_executor(strand, [&](beast::error_code ec) {
-                if (ec || closing || stop_requested_) return;
-                if (is_rocc_mode_ && authenticated_ && native_ws) {
-                    native_ws->SendText(rocc::BuildHeartbeatMessage());
-                    awaiting_hb_ack = true;
-                    hb_ack_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatAckTimeoutMs));
-                    hb_ack_timer.async_wait(net::bind_executor(strand, [&](beast::error_code ack_ec) {
-                        if (ack_ec || closing || stop_requested_) return;
-                        if (awaiting_hb_ack) {
-                            std::cerr << "[Signaling] Heartbeat ack timeout ("
-                                      << rocc::kHeartbeatAckTimeoutMs
-                                      << "ms) - closing socket for reconnect" << std::endl;
-                            initiate_close();
-                        }
-                    }));
-                }
-                schedule_heartbeat();
-            }));
+        auto schedule_heartbeat = std::make_shared<std::function<void()>>();
+        *schedule_heartbeat = [this, st, initiate_close, schedule_heartbeat]() {
+            if (st->closing || stop_requested_) return;
+            st->hb_interval_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatIntervalMs));
+            st->hb_interval_timer.async_wait(net::bind_executor(
+                st->strand,
+                [this, st, initiate_close, schedule_heartbeat](beast::error_code ec) {
+                    if (ec || st->closing || stop_requested_) return;
+                    if (is_rocc_mode_ && authenticated_ && st->native_ws) {
+                        st->native_ws->SendText(rocc::BuildHeartbeatMessage());
+                        st->awaiting_hb_ack = true;
+                        st->hb_ack_timer.expires_after(std::chrono::milliseconds(rocc::kHeartbeatAckTimeoutMs));
+                        st->hb_ack_timer.async_wait(net::bind_executor(
+                            st->strand,
+                            [this, st, initiate_close](beast::error_code ack_ec) {
+                                if (ack_ec || st->closing || stop_requested_) return;
+                                if (st->awaiting_hb_ack) {
+                                    std::cerr << "[Signaling] Heartbeat ack timeout ("
+                                              << rocc::kHeartbeatAckTimeoutMs
+                                              << "ms) - closing socket for reconnect" << std::endl;
+                                    initiate_close();
+                                }
+                            }));
+                    }
+                    (*schedule_heartbeat)();
+                }));
         };
 
-        auto on_open_cb = [&]() {
-            net::post(strand, [&]() {
-                if (closing) return;
+        auto on_open_cb = [this, st, full_url, schedule_heartbeat]() {
+            net::post(st->strand, [this, st, full_url, schedule_heartbeat]() {
+                if (st->closing || stop_requested_) return;
                 std::cout << "[Signaling] Connected to " << full_url << std::endl;
                 connected_ = true;
                 if (is_rocc_mode_) {
                     SendRoccAuth();
-                    schedule_heartbeat();
+                    (*schedule_heartbeat)();
                 }
                 if (on_connected_) {
                     on_connected_();
                 }
             });
         };
-        auto on_msg_cb = [&](const std::string& msg) {
-            net::post(strand, [&, msg]() {
-                if (!closing) {
+        auto on_msg_cb = [this, st](const std::string& msg) {
+            net::post(st->strand, [this, st, msg]() {
+                if (!st->closing && !stop_requested_) {
                     DispatchIncomingMessage(msg);
                 }
             });
         };
-        auto on_close_cb = [&](int code, const std::string& reason, const std::string& err) {
-            net::post(strand, [&, code, reason, err]() {
-                if (!err.empty() && !closing && !stop_requested_) {
+        auto on_close_cb = [this, st, kNativeLabel](
+                               int code, const std::string& reason, const std::string& err) {
+            net::post(st->strand, [this, st, kNativeLabel, code, reason, err]() {
+                if (!err.empty() && !st->closing && !stop_requested_) {
                     std::cerr << "[Signaling] " << kNativeLabel << " error: " << err << std::endl;
                 } else if (code > 0) {
-                    out_close_code = code;
-                    out_close_reason = reason;
+                    st->close_code = code;
+                    st->close_reason = reason;
                     std::cout << "[Signaling] Server closed WebSocket: "
-                              << rocc::DescribeCloseCode(out_close_code)
-                              << " reason='" << out_close_reason << "'" << std::endl;
+                              << rocc::DescribeCloseCode(st->close_code)
+                              << " reason='" << st->close_reason << "'" << std::endl;
                 }
-                closing = true;
-                hb_interval_timer.cancel();
-                hb_ack_timer.cancel();
-                work.reset();
+                st->closing = true;
+                st->hb_interval_timer.cancel();
+                st->hb_ack_timer.cancel();
+                st->work.reset();
             });
         };
 
 #ifdef __APPLE__
-        native_ws = std::make_unique<MacWssClient>(
+        st->native_ws = std::make_unique<MacWssClient>(
             full_url, origin_, custom_headers_, insecure_tls_,
             std::move(on_open_cb), std::move(on_msg_cb), std::move(on_close_cb));
 #else
@@ -299,7 +314,7 @@ bool SignalingClient::RunSingleSession(const std::string& host,
                 port_num = std::stoi(port);
             } catch (...) {}
         }
-        native_ws = std::make_unique<WinHttpWsClient>(
+        st->native_ws = std::make_unique<WinHttpWsClient>(
             host, port_num, path, use_tls_, origin_, custom_headers_, insecure_tls_,
             std::move(on_open_cb), std::move(on_msg_cb), std::move(on_close_cb));
 #endif
@@ -307,31 +322,36 @@ bool SignalingClient::RunSingleSession(const std::string& host,
         {
             std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
             impl_->active_ioc = &ioc;
-            impl_->send_fn = [strand, &native_ws, &closing](std::string msg) {
-                net::post(strand, [msg = std::move(msg), &native_ws, &closing]() mutable {
-                    if (closing || !native_ws) return;
+            impl_->send_fn = [st](std::string msg) {
+                net::post(st->strand, [msg = std::move(msg), st]() mutable {
+                    if (st->closing || !st->native_ws) return;
                     if (rocc::ExceedsMaxWsFrame(msg)) {
-                        std::cerr << "[Signaling] ERROR: Outgoing frame (" << msg.size()
-                                  << " bytes) exceeds ROCC limit (" << rocc::kMaxWsTextFrameBytes
+                        std::cerr << "[Signaling] ERROR: Dropping outgoing frame (" << msg.size()
+                                  << " bytes) exceeding ROCC limit (" << rocc::kMaxWsTextFrameBytes
                                   << " bytes)!" << std::endl;
+                        return;
                     }
-                    native_ws->SendText(msg);
+                    st->native_ws->SendText(msg);
                 });
             };
-            impl_->close_fn = [strand, &initiate_close]() {
-                net::post(strand, [&initiate_close]() { initiate_close(); });
+            impl_->close_fn = [st, initiate_close]() {
+                net::post(st->strand, [initiate_close]() { initiate_close(); });
             };
-            impl_->ack_heartbeat_fn = [strand, &awaiting_hb_ack, &hb_ack_timer]() {
-                net::post(strand, [&awaiting_hb_ack, &hb_ack_timer]() {
-                    awaiting_hb_ack = false;
-                    hb_ack_timer.cancel();
+            impl_->ack_heartbeat_fn = [st]() {
+                net::post(st->strand, [st]() {
+                    st->awaiting_hb_ack = false;
+                    st->hb_ack_timer.cancel();
                 });
             };
         }
 
-        native_ws->Start();
+        st->native_ws->Start();
         ioc.run();
-        native_ws->Close(1000, "Session ended");
+        if (st->native_ws) {
+            st->native_ws->Close(1000, "Session ended");
+        }
+        out_close_code = st->close_code;
+        out_close_reason = st->close_reason;
 
         {
             std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
@@ -393,8 +413,36 @@ bool SignalingClient::RunSingleSession(const std::string& host,
             }
         };
 
+        // Register early cancellation hook before synchronous resolve/connect/handshake.
+        {
+            std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
+            impl_->active_ioc = &ioc;
+            impl_->close_fn = [&resolver, &plain_ws
+#ifndef __APPLE__
+                               , &tls_ws, this
+#endif
+            ]() {
+                resolver.cancel();
+                beast::error_code ec;
+#ifndef __APPLE__
+                if (use_tls_ && tls_ws) {
+                    beast::get_lowest_layer(*tls_ws).socket().close(ec);
+                } else
+#endif
+                if (plain_ws) {
+                    beast::get_lowest_layer(*plain_ws).socket().close(ec);
+                }
+            };
+        }
+
         // Synchronous connect setup on this dedicated IO thread, then async event loop.
         auto const results = resolver.resolve(host, port);
+        if (stop_requested_) {
+            std::lock_guard<std::mutex> lock(impl_->ioc_mutex);
+            impl_->active_ioc = nullptr;
+            impl_->close_fn = nullptr;
+            return false;
+        }
 #ifndef __APPLE__
         if (use_tls_) {
             beast::get_lowest_layer(*tls_ws).expires_after(std::chrono::seconds(15));

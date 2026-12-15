@@ -26,7 +26,7 @@ find_library(ROCC_WEBRTC_LIBRARY
 if(NOT ROCC_WEBRTC_INCLUDE_DIR OR NOT ROCC_WEBRTC_LIBRARY)
     message(FATAL_ERROR
         "Prebuilt libwebrtc not found under ROCC_WEBRTC_ROOT='${ROCC_WEBRTC_ROOT}'. "
-        "Run scripts/setup_webrtc.sh (macOS/Linux) or scripts/setup_webrtc.ps1 (Windows), "
+        "Run scripts/sync_webrtc.sh (macOS/Linux) or scripts/sync_webrtc.ps1 (Windows), "
         "or pass -DROCC_WEBRTC_ROOT=/path/to/libwebrtc.")
 endif()
 

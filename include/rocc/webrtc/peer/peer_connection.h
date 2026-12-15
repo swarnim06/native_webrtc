@@ -102,7 +102,10 @@ public:
 
     [[nodiscard]] Error CreateDataChannel(const std::string& label, bool ordered = true);
     [[nodiscard]] Error CreateDataChannel(const std::string& label, const DataChannelConfig& config);
-    [[nodiscard]] Error SendData(const std::string& label, const std::string& payload);
+    [[nodiscard]] Error SendData(const std::string& label,
+                                 const std::string& payload,
+                                 bool binary = false);
+    [[nodiscard]] int64_t GetDataChannelBufferedAmount(const std::string& label) const;
     void GetStatsSummary(StatsSummaryCallback callback);
 
     void Close();

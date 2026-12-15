@@ -82,6 +82,21 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Windows screen capture backend via DXGI Desktop Duplication (IDXGIOutputDuplication).
+class WinScreenCaptureBackend final : public ICaptureBackend {
+public:
+    explicit WinScreenCaptureBackend(size_t display_index = 0);
+    ~WinScreenCaptureBackend() override;
+
+    bool Start(int width, int height, int fps, ICaptureFrameSink* sink) override;
+    void Stop() override;
+    std::string Name() const override { return "WinDxgiScreen"; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 #endif
 
 } // namespace webrtc_demo

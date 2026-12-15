@@ -63,7 +63,8 @@ public:
     ~WebRtcClient();
 
     bool Initialize(SignalingClient* signaling,
-                    std::shared_ptr<VideoRenderer> remote_renderer = nullptr);
+                    std::shared_ptr<VideoRenderer> remote_renderer = nullptr,
+                    std::shared_ptr<VideoRenderer> local_renderer = nullptr);
     void Shutdown();
 
     void SetKmEventSink(std::shared_ptr<IKmEventSink> sink);
@@ -104,6 +105,7 @@ private:
     WebRtcClientConfig config_;
     SignalingClient* signaling_{nullptr};
     std::shared_ptr<VideoRenderer> remote_renderer_;
+    std::shared_ptr<VideoRenderer> local_renderer_;
     std::shared_ptr<IKmEventSink> km_sink_;
 
     std::unique_ptr<rocc::webrtc::WebRtcClient> sdk_client_;
@@ -113,6 +115,7 @@ private:
     std::shared_ptr<rocc::webrtc::AudioSource> audio_source_;
     std::shared_ptr<rocc::webrtc::AudioTrack> local_audio_track_;
 
+    mutable std::mutex audio_control_mutex_;
     std::atomic<bool> stop_audio_{false};
     std::thread audio_thread_;
 

@@ -12,6 +12,7 @@
 
 #include "api/audio/audio_device.h"
 #include "api/audio/audio_device_defines.h"
+#include "api/audio/builtin_audio_processing_builder.h"
 #include "api/audio/create_audio_device_module.h"
 #include "api/audio_options.h"
 #include "api/environment/environment_factory.h"
@@ -21,12 +22,18 @@
 #include "api/rtp_parameters.h"
 #include "api/video/adapted_video_track_source.h"
 #include "api/video/i420_buffer.h"
+#include "api/video/nv12_buffer.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_sink_interface.h"
 #include "libyuv/convert.h"
+#include "libyuv/convert_argb.h"
 #include "libyuv/scale.h"
 #include "modules/audio_device/include/audio_device_default.h"
 #include "rtc_base/time_utils.h"
+
+#ifdef __APPLE__
+#include "platform/macos/mac_codec_factory.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -41,13 +48,6 @@
 
 namespace rocc::webrtc::internal {
 namespace {
-
-std::string ToUpperAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    return s;
-}
 
 ::webrtc::VideoRotation ToNativeRotation(int rotation_deg) {
     switch (rotation_deg) {
@@ -89,6 +89,7 @@ TransceiverDirection FromNativeDirection(::webrtc::RtpTransceiverDirection dir) 
     return TransceiverDirection::SendRecv;
 }
 
+#ifndef __APPLE__
 ::webrtc::DegradationPreference ToNativeDegradation(int pref) {
     switch (static_cast<DegradationPreference>(pref)) {
         case DegradationPreference::Disabled:
@@ -102,6 +103,7 @@ TransceiverDirection FromNativeDirection(::webrtc::RtpTransceiverDirection dir) 
     }
     return ::webrtc::DegradationPreference::MAINTAIN_RESOLUTION;
 }
+#endif
 
 void ApplyEncodingSpec(const NativeEncodingSpec& spec, ::webrtc::RtpEncodingParameters& dst) {
     dst.active = spec.active;
@@ -164,8 +166,84 @@ public:
         }
 
         const int64_t ts_us = (timestamp_us > 0) ? timestamp_us : ::webrtc::TimeMicros();
-        ::webrtc::scoped_refptr<::webrtc::I420Buffer> i420;
         const auto fmt = static_cast<PixelFormat>(pixel_format);
+
+        if (fmt == PixelFormat::NV12) {
+            const int sy = (stride_y > 0) ? stride_y : width;
+            const int even_w = ((width + 1) / 2) * 2;
+            const int uv_h = (height + 1) / 2;
+            const int su = (stride_u > 0) ? stride_u : even_w;
+            if (sy < width || su < even_w) {
+                return Error::Make(ErrorCode::InvalidArgument, "Invalid NV12 stride");
+            }
+            const size_t y_bytes = static_cast<size_t>(sy) * static_cast<size_t>(height);
+            const size_t uv_bytes = static_cast<size_t>(su) * static_cast<size_t>(uv_h);
+            if (data_size < y_bytes + uv_bytes) {
+                return Error::Make(ErrorCode::InvalidArgument, "NV12 buffer smaller than planes");
+            }
+            const uint8_t* y_ptr = data;
+            const uint8_t* uv_ptr = y_ptr + y_bytes;
+
+            int adapted_w = 0;
+            int adapted_h = 0;
+            int crop_w = 0;
+            int crop_h = 0;
+            int crop_x = 0;
+            int crop_y = 0;
+            if (!AdaptFrame(width,
+                            height,
+                            ts_us,
+                            &adapted_w,
+                            &adapted_h,
+                            &crop_w,
+                            &crop_h,
+                            &crop_x,
+                            &crop_y)) {
+                dropped_frames_.fetch_add(1, std::memory_order_relaxed);
+                OnFrameDropped();
+                return Error::Ok();
+            }
+            if (adapted_w <= 0 || adapted_h <= 0 || crop_w <= 0 || crop_h <= 0) {
+                return Error::Make(ErrorCode::InternalError, "Invalid adapted NV12 dimensions");
+            }
+
+            ::webrtc::scoped_refptr<::webrtc::NV12Buffer> nv12 =
+                ::webrtc::NV12Buffer::Create(adapted_w, adapted_h);
+            if (nv12) {
+                const int x_even = crop_x & ~1;
+                const int y_even = crop_y & ~1;
+                const uint8_t* src_y = y_ptr + y_even * sy + x_even;
+                const uint8_t* src_uv = uv_ptr + (y_even / 2) * su + x_even;
+                if (libyuv::NV12Scale(src_y,
+                                      sy,
+                                      src_uv,
+                                      su,
+                                      crop_w,
+                                      crop_h,
+                                      nv12->MutableDataY(),
+                                      nv12->StrideY(),
+                                      nv12->MutableDataUV(),
+                                      nv12->StrideUV(),
+                                      adapted_w,
+                                      adapted_h,
+                                      libyuv::kFilterBox) != 0) {
+                    nv12 = nullptr;
+                }
+            }
+            if (!nv12) {
+                return Error::Make(ErrorCode::InternalError, "Failed to allocate NV12Buffer");
+            }
+            ::webrtc::VideoFrame out_frame = ::webrtc::VideoFrame::Builder()
+                                                 .set_video_frame_buffer(nv12)
+                                                 .set_timestamp_us(ts_us)
+                                                 .set_rotation(ToNativeRotation(rotation_deg))
+                                                 .build();
+            delivered_frames_.fetch_add(1, std::memory_order_relaxed);
+            OnFrame(out_frame);
+            return Error::Ok();
+        }
+
+        ::webrtc::scoped_refptr<::webrtc::I420Buffer> i420;
 
         if (fmt == PixelFormat::I420) {
             const int sy = (stride_y > 0) ? stride_y : width;
@@ -173,6 +251,9 @@ public:
             const int uv_h = (height + 1) / 2;
             const int su = (stride_u > 0) ? stride_u : uv_w;
             const int sv = (stride_v > 0) ? stride_v : uv_w;
+            if (sy < width || su < uv_w || sv < uv_w) {
+                return Error::Make(ErrorCode::InvalidArgument, "Invalid I420 stride");
+            }
             const size_t y_bytes = static_cast<size_t>(sy) * static_cast<size_t>(height);
             const size_t u_bytes = static_cast<size_t>(su) * static_cast<size_t>(uv_h);
             const size_t v_bytes = static_cast<size_t>(sv) * static_cast<size_t>(uv_h);
@@ -185,11 +266,17 @@ public:
             i420 = ::webrtc::I420Buffer::Copy(width, height, y_ptr, sy, u_ptr, su, v_ptr, sv);
         } else if (fmt == PixelFormat::BGRA || fmt == PixelFormat::RGBA) {
             const int src_stride = (stride_y > 0) ? stride_y : width * 4;
+            if (src_stride < width * 4) {
+                return Error::Make(ErrorCode::InvalidArgument, "Invalid packed frame stride");
+            }
             const size_t needed = static_cast<size_t>(src_stride) * static_cast<size_t>(height);
             if (data_size < needed) {
                 return Error::Make(ErrorCode::InvalidArgument, "Packed frame buffer too small");
             }
             i420 = ::webrtc::I420Buffer::Create(width, height);
+            if (!i420) {
+                return Error::Make(ErrorCode::InternalError, "Failed to allocate I420Buffer");
+            }
             const int rc = (fmt == PixelFormat::BGRA)
                                ? libyuv::ARGBToI420(data,
                                                     src_stride,
@@ -241,11 +328,17 @@ public:
             OnFrameDropped();
             return Error::Ok();
         }
+        if (adapted_w <= 0 || adapted_h <= 0 || crop_w <= 0 || crop_h <= 0) {
+            return Error::Make(ErrorCode::InternalError, "Invalid adapted I420 dimensions");
+        }
 
         ::webrtc::scoped_refptr<::webrtc::I420BufferInterface> out_buf = i420;
         if (adapted_w != width || adapted_h != height || crop_w != width || crop_h != height ||
             crop_x != 0 || crop_y != 0) {
             auto scaled = ::webrtc::I420Buffer::Create(adapted_w, adapted_h);
+            if (!scaled) {
+                return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
+            }
             const int x_even = crop_x & ~1;
             const int y_even = crop_y & ~1;
             const uint8_t* sy = i420->DataY() + y_even * i420->StrideY() + x_even;
@@ -312,10 +405,7 @@ public:
     }
 
     int32_t RegisterAudioCallback(::webrtc::AudioTransport* audioCallback) override {
-        {
-            std::lock_guard<std::mutex> lock(transport_mutex_);
-            audio_transport_ = audioCallback;
-        }
+        audio_transport_.store(audioCallback, std::memory_order_release);
         if (platform_adm_) {
             platform_adm_->RegisterAudioCallback(audioCallback ? &transport_proxy_ : nullptr);
         }
@@ -337,12 +427,7 @@ public:
             platform_adm_ = nullptr;
             return;
         }
-        ::webrtc::AudioTransport* cb = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(transport_mutex_);
-            cb = audio_transport_;
-        }
-        if (cb) {
+        if (audio_transport_.load(std::memory_order_acquire)) {
             platform_adm_->RegisterAudioCallback(&transport_proxy_);
         }
     }
@@ -350,7 +435,9 @@ public:
     int32_t Init() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
         if (initialized_.load(std::memory_order_acquire)) return 0;
-        EnsurePlatformAdmLocked();
+        if (!external_pcm_only_.load(std::memory_order_acquire)) {
+            EnsurePlatformAdmLocked();
+        }
         initialized_.store(true, std::memory_order_release);
         return 0;
     }
@@ -451,14 +538,9 @@ public:
 
     int32_t InitPlayout() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        EnsurePlatformAdmLocked();
         if (platform_adm_) {
-            if (selected_playout_index_ >= 0) {
-                (void)platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_));
-            } else {
-                (void)SetDefaultPlayoutDeviceLocked();
-            }
-            (void)platform_adm_->InitSpeaker();
-            (void)platform_adm_->InitPlayout();
+            PreparePlatformPlayoutLocked();
         }
         playout_initialized_.store(true, std::memory_order_release);
         return 0;
@@ -470,14 +552,11 @@ public:
 
     int32_t InitRecording() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
-            if (selected_recording_index_ >= 0) {
-                (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
-            } else {
-                (void)SetDefaultRecordingDeviceLocked();
+        if (!external_pcm_only_.load(std::memory_order_acquire)) {
+            EnsurePlatformAdmLocked();
+            if (platform_adm_) {
+                PreparePlatformRecordingLocked();
             }
-            (void)platform_adm_->InitMicrophone();
-            (void)platform_adm_->InitRecording();
         }
         recording_initialized_.store(true, std::memory_order_release);
         return 0;
@@ -530,19 +609,141 @@ public:
         return 0;
     }
 
+    bool SpeakerIsInitialized() const override {
+        return platform_adm_ ? platform_adm_->SpeakerIsInitialized() : true;
+    }
+    bool MicrophoneIsInitialized() const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MicrophoneIsInitialized();
+        }
+        return true;
+    }
+    int32_t SpeakerVolumeIsAvailable(bool* available) override {
+        if (platform_adm_) return platform_adm_->SpeakerVolumeIsAvailable(available);
+        if (available) *available = false;
+        return 0;
+    }
+    int32_t SetSpeakerVolume(uint32_t volume) override {
+        return platform_adm_ ? platform_adm_->SetSpeakerVolume(volume) : -1;
+    }
+    int32_t SpeakerVolume(uint32_t* volume) const override {
+        return platform_adm_ ? platform_adm_->SpeakerVolume(volume) : -1;
+    }
+    int32_t MaxSpeakerVolume(uint32_t* maxVolume) const override {
+        return platform_adm_ ? platform_adm_->MaxSpeakerVolume(maxVolume) : -1;
+    }
+    int32_t MinSpeakerVolume(uint32_t* minVolume) const override {
+        return platform_adm_ ? platform_adm_->MinSpeakerVolume(minVolume) : -1;
+    }
+    int32_t MicrophoneVolumeIsAvailable(bool* available) override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MicrophoneVolumeIsAvailable(available);
+        }
+        if (available) *available = false;
+        return 0;
+    }
+    int32_t SetMicrophoneVolume(uint32_t volume) override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->SetMicrophoneVolume(volume);
+        }
+        return -1;
+    }
+    int32_t MicrophoneVolume(uint32_t* volume) const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MicrophoneVolume(volume);
+        }
+        return -1;
+    }
+    int32_t MaxMicrophoneVolume(uint32_t* maxVolume) const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MaxMicrophoneVolume(maxVolume);
+        }
+        return -1;
+    }
+    int32_t MinMicrophoneVolume(uint32_t* minVolume) const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MinMicrophoneVolume(minVolume);
+        }
+        return -1;
+    }
+    int32_t SpeakerMuteIsAvailable(bool* available) override {
+        if (platform_adm_) return platform_adm_->SpeakerMuteIsAvailable(available);
+        if (available) *available = false;
+        return 0;
+    }
+    int32_t SetSpeakerMute(bool enable) override {
+        return platform_adm_ ? platform_adm_->SetSpeakerMute(enable) : -1;
+    }
+    int32_t SpeakerMute(bool* enabled) const override {
+        return platform_adm_ ? platform_adm_->SpeakerMute(enabled) : -1;
+    }
+    int32_t MicrophoneMuteIsAvailable(bool* available) override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MicrophoneMuteIsAvailable(available);
+        }
+        if (available) *available = false;
+        return 0;
+    }
+    int32_t SetMicrophoneMute(bool enable) override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->SetMicrophoneMute(enable);
+        }
+        return -1;
+    }
+    int32_t MicrophoneMute(bool* enabled) const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->MicrophoneMute(enabled);
+        }
+        return -1;
+    }
+    bool BuiltInAECIsAvailable() const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->BuiltInAECIsAvailable();
+        }
+        return false;
+    }
+    bool BuiltInAGCIsAvailable() const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->BuiltInAGCIsAvailable();
+        }
+        return false;
+    }
+    bool BuiltInNSIsAvailable() const override {
+        if (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire)) {
+            return platform_adm_->BuiltInNSIsAvailable();
+        }
+        return false;
+    }
+    int32_t EnableBuiltInAEC(bool enable) override {
+        return (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire))
+            ? platform_adm_->EnableBuiltInAEC(enable)
+            : -1;
+    }
+    int32_t EnableBuiltInAGC(bool enable) override {
+        return (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire))
+            ? platform_adm_->EnableBuiltInAGC(enable)
+            : -1;
+    }
+    int32_t EnableBuiltInNS(bool enable) override {
+        return (platform_adm_ && !external_pcm_only_.load(std::memory_order_acquire))
+            ? platform_adm_->EnableBuiltInNS(enable)
+            : -1;
+    }
+    std::optional<Stats> GetStats() const override {
+        return platform_adm_ ? platform_adm_->GetStats() : std::nullopt;
+    }
+
     int32_t StartPlayout() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        EnsurePlatformAdmLocked();
         if (platform_adm_ && platform_adm_->PlayoutDevices() > 0) {
             if (!platform_adm_->PlayoutIsInitialized()) {
-                if (selected_playout_index_ >= 0) {
-                    (void)platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_));
-                } else {
-                    (void)SetDefaultPlayoutDeviceLocked();
-                }
-                (void)platform_adm_->InitSpeaker();
-                (void)platform_adm_->InitPlayout();
+                PreparePlatformPlayoutLocked();
             }
-            (void)platform_adm_->StartPlayout();
+            const int32_t rc = platform_adm_->StartPlayout();
+            if (rc != 0) {
+                std::fprintf(stderr, "[SdkADM] platform_adm_->StartPlayout() failed rc=%d\n", rc);
+            }
         }
         playing_.store(true, std::memory_order_release);
         return 0;
@@ -560,20 +761,7 @@ public:
     int32_t StartRecording() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
         recording_.store(true, std::memory_order_release);
-        if (platform_adm_ && platform_mic_enabled_.load(std::memory_order_acquire) &&
-            !external_pcm_only_.load(std::memory_order_acquire) &&
-            platform_adm_->RecordingDevices() > 0) {
-            if (!platform_adm_->RecordingIsInitialized()) {
-                if (selected_recording_index_ >= 0) {
-                    (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
-                } else {
-                    (void)SetDefaultRecordingDeviceLocked();
-                }
-                (void)platform_adm_->InitMicrophone();
-                (void)platform_adm_->InitRecording();
-            }
-            (void)platform_adm_->StartRecording();
-        }
+        StartPlatformRecordingIfEnabledLocked();
         return 0;
     }
 
@@ -589,23 +777,14 @@ public:
     void ConfigureInputMode(int input_mode) {
         if (input_mode == static_cast<int>(AudioInputMode::ExternalPcm)) {
             SetExternalAudioInput(true);
-        } else if (input_mode == static_cast<int>(AudioInputMode::PlatformDevice)) {
-            std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-            external_pcm_only_.store(false, std::memory_order_release);
-            platform_mic_enabled_.store(true, std::memory_order_release);
-            if (recording_.load(std::memory_order_acquire) && platform_adm_ &&
-                platform_adm_->RecordingDevices() > 0 && !platform_adm_->Recording()) {
-                if (!platform_adm_->RecordingIsInitialized()) {
-                    if (selected_recording_index_ >= 0) {
-                        (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
-                    } else {
-                        (void)platform_adm_->SetRecordingDevice(kDefaultDevice);
-                    }
-                    (void)platform_adm_->InitMicrophone();
-                    (void)platform_adm_->InitRecording();
-                }
-                (void)platform_adm_->StartRecording();
-            }
+            return;
+        }
+        std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+        external_pcm_only_.store(false, std::memory_order_release);
+        platform_mic_enabled_.store(true, std::memory_order_release);
+        if (input_mode == static_cast<int>(AudioInputMode::PlatformDevice) &&
+            recording_.load(std::memory_order_acquire)) {
+            StartPlatformRecordingIfEnabledLocked();
         }
     }
 
@@ -615,19 +794,8 @@ public:
         platform_mic_enabled_.store(!external_only, std::memory_order_release);
         if (external_only && platform_adm_ && platform_adm_->Recording()) {
             (void)platform_adm_->StopRecording();
-        } else if (!external_only && recording_.load(std::memory_order_acquire) &&
-                   platform_adm_ && platform_adm_->RecordingDevices() > 0 &&
-                   !platform_adm_->Recording()) {
-            if (!platform_adm_->RecordingIsInitialized()) {
-                if (selected_recording_index_ >= 0) {
-                    (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_));
-                } else {
-                    (void)SetDefaultRecordingDeviceLocked();
-                }
-                (void)platform_adm_->InitMicrophone();
-                (void)platform_adm_->InitRecording();
-            }
-            (void)platform_adm_->StartRecording();
+        } else if (!external_only && recording_.load(std::memory_order_acquire)) {
+            StartPlatformRecordingIfEnabledLocked();
         }
     }
 
@@ -675,21 +843,33 @@ public:
                                "Unknown audio input device: " + spec);
         }
 
-        external_pcm_only_.store(false, std::memory_order_release);
-        platform_mic_enabled_.store(true, std::memory_order_release);
-        selected_recording_index_ = (idx >= 0) ? idx : -1;
-
+        const int prev_idx = selected_recording_index_;
         const bool was_recording = recording_.load(std::memory_order_acquire);
-        if (platform_adm_->Recording()) {
+        const bool adm_was_recording = platform_adm_->Recording();
+        if (adm_was_recording) {
             (void)platform_adm_->StopRecording();
         }
-        const int32_t sel_rc = (selected_recording_index_ >= 0)
-            ? platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_))
+        const int next_idx = (idx >= 0) ? idx : -1;
+        const int32_t sel_rc = (next_idx >= 0)
+            ? platform_adm_->SetRecordingDevice(static_cast<uint16_t>(next_idx))
             : SetDefaultRecordingDeviceLocked();
         if (sel_rc != 0) {
+            if (prev_idx >= 0) {
+                (void)platform_adm_->SetRecordingDevice(static_cast<uint16_t>(prev_idx));
+            } else {
+                (void)SetDefaultRecordingDeviceLocked();
+            }
+            if (adm_was_recording && count > 0) {
+                (void)platform_adm_->InitMicrophone();
+                (void)platform_adm_->InitRecording();
+                (void)platform_adm_->StartRecording();
+            }
             return Error::Make(ErrorCode::OperationFailed,
                                "Failed to select audio input device: " + spec);
         }
+        external_pcm_only_.store(false, std::memory_order_release);
+        platform_mic_enabled_.store(true, std::memory_order_release);
+        selected_recording_index_ = next_idx;
         if (was_recording && count > 0) {
             (void)platform_adm_->InitMicrophone();
             (void)platform_adm_->InitRecording();
@@ -714,18 +894,31 @@ public:
                                "Unknown audio output device: " + spec);
         }
 
-        selected_playout_index_ = (idx >= 0) ? idx : -1;
+        const int prev_idx = selected_playout_index_;
         const bool was_playing = playing_.load(std::memory_order_acquire) || platform_adm_->Playing();
-        if (platform_adm_->Playing()) {
+        const bool adm_was_playing = platform_adm_->Playing();
+        if (adm_was_playing) {
             (void)platform_adm_->StopPlayout();
         }
-        const int32_t sel_rc = (selected_playout_index_ >= 0)
-            ? platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_))
+        const int next_idx = (idx >= 0) ? idx : -1;
+        const int32_t sel_rc = (next_idx >= 0)
+            ? platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(next_idx))
             : SetDefaultPlayoutDeviceLocked();
         if (sel_rc != 0) {
+            if (prev_idx >= 0) {
+                (void)platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(prev_idx));
+            } else {
+                (void)SetDefaultPlayoutDeviceLocked();
+            }
+            if (adm_was_playing && count > 0) {
+                (void)platform_adm_->InitSpeaker();
+                (void)platform_adm_->InitPlayout();
+                (void)platform_adm_->StartPlayout();
+            }
             return Error::Make(ErrorCode::OperationFailed,
                                "Failed to select audio output device: " + spec);
         }
+        selected_playout_index_ = next_idx;
         if (was_playing && count > 0) {
             (void)platform_adm_->InitSpeaker();
             (void)platform_adm_->InitPlayout();
@@ -737,42 +930,54 @@ public:
         return Error::Ok();
     }
 
-    void PushRecordedPcm16(const int16_t* samples,
+    bool PushRecordedPcm16(const int16_t* samples,
                            int sample_rate_hz,
                            size_t channels,
                            size_t frames_per_channel) {
         // Auto mode switches cleanly to external PCM once PushPcm16 starts feeding samples.
-        if (!external_pcm_only_.load(std::memory_order_acquire)) {
-            SetExternalAudioInput(true);
-        }
+        external_pcm_only_.store(true, std::memory_order_release);
+        platform_mic_enabled_.store(false, std::memory_order_release);
         if (!recording_.load(std::memory_order_acquire) || !samples || sample_rate_hz <= 0 ||
             channels == 0 || frames_per_channel == 0) {
-            return;
+            return false;
         }
-        std::lock_guard<std::mutex> lock(transport_mutex_);
-        if (!audio_transport_) return;
+        ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
+        if (!transport) return false;
 
         const size_t chunk_10ms = static_cast<size_t>(sample_rate_hz / 100);
-        if (chunk_10ms == 0 || (frames_per_channel % chunk_10ms) != 0) {
-            uint32_t new_mic_level = 0;
-            audio_transport_->RecordedDataIsAvailable(
-                samples,
-                frames_per_channel,
-                sizeof(int16_t) * channels,
-                channels,
-                static_cast<uint32_t>(sample_rate_hz),
-                10,
-                0,
-                0,
-                false,
-                new_mic_level);
-            return;
-        }
+        if (chunk_10ms == 0) return false;
 
-        for (size_t offset = 0; offset < frames_per_channel; offset += chunk_10ms) {
+        std::lock_guard<std::mutex> acc_lock(accum_mutex_);
+        // Fast path: aligned 10ms multiples with empty accumulator avoid staging buffer copies.
+        if (pcm_accum_.empty() && (frames_per_channel % chunk_10ms) == 0) {
+            for (size_t offset = 0; offset < frames_per_channel; offset += chunk_10ms) {
+                uint32_t new_mic_level = 0;
+                transport->RecordedDataIsAvailable(
+                    samples + offset * channels,
+                    chunk_10ms,
+                    sizeof(int16_t) * channels,
+                    channels,
+                    static_cast<uint32_t>(sample_rate_hz),
+                    10,
+                    0,
+                    0,
+                    false,
+                    new_mic_level);
+            }
+            return true;
+        }
+        if (accum_rate_ != sample_rate_hz || accum_channels_ != channels) {
+            pcm_accum_.clear();
+            accum_rate_ = sample_rate_hz;
+            accum_channels_ = channels;
+        }
+        pcm_accum_.insert(pcm_accum_.end(), samples, samples + frames_per_channel * channels);
+        const size_t slice_samples = chunk_10ms * channels;
+        size_t offset = 0;
+        while (offset + slice_samples <= pcm_accum_.size()) {
             uint32_t new_mic_level = 0;
-            audio_transport_->RecordedDataIsAvailable(
-                samples + offset * channels,
+            transport->RecordedDataIsAvailable(
+                pcm_accum_.data() + offset,
                 chunk_10ms,
                 sizeof(int16_t) * channels,
                 channels,
@@ -782,7 +987,12 @@ public:
                 0,
                 false,
                 new_mic_level);
+            offset += slice_samples;
         }
+        if (offset > 0) {
+            pcm_accum_.erase(pcm_accum_.begin(), pcm_accum_.begin() + static_cast<ptrdiff_t>(offset));
+        }
+        return true;
     }
 
 protected:
@@ -881,6 +1091,60 @@ private:
 #endif
     }
 
+    void PreparePlatformRecordingLocked() {
+        if (!platform_adm_) return;
+        const int32_t dev_rc = (selected_recording_index_ >= 0)
+            ? platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_))
+            : SetDefaultRecordingDeviceLocked();
+        if (dev_rc != 0) {
+            std::fprintf(stderr, "[SdkADM] SetRecordingDevice failed rc=%d\n", dev_rc);
+        }
+        const int32_t mic_rc = platform_adm_->InitMicrophone();
+        if (mic_rc != 0) {
+            std::fprintf(stderr, "[SdkADM] InitMicrophone failed rc=%d\n", mic_rc);
+        }
+        const int32_t rec_rc = platform_adm_->InitRecording();
+        if (rec_rc != 0) {
+            std::fprintf(stderr, "[SdkADM] InitRecording failed rc=%d\n", rec_rc);
+        }
+    }
+
+    void PreparePlatformPlayoutLocked() {
+        if (!platform_adm_) return;
+        const int32_t dev_rc = (selected_playout_index_ >= 0)
+            ? platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_))
+            : SetDefaultPlayoutDeviceLocked();
+        if (dev_rc != 0) {
+            std::fprintf(stderr, "[SdkADM] SetPlayoutDevice failed rc=%d\n", dev_rc);
+        }
+        const int32_t spk_rc = platform_adm_->InitSpeaker();
+        if (spk_rc != 0) {
+            std::fprintf(stderr, "[SdkADM] InitSpeaker failed rc=%d\n", spk_rc);
+        }
+        const int32_t ply_rc = platform_adm_->InitPlayout();
+        if (ply_rc != 0) {
+            std::fprintf(stderr, "[SdkADM] InitPlayout failed rc=%d\n", ply_rc);
+        }
+    }
+
+    void StartPlatformRecordingIfEnabledLocked() {
+        if (!platform_mic_enabled_.load(std::memory_order_acquire) ||
+            external_pcm_only_.load(std::memory_order_acquire)) {
+            return;
+        }
+        EnsurePlatformAdmLocked();
+        if (!platform_adm_ || platform_adm_->RecordingDevices() <= 0 || platform_adm_->Recording()) {
+            return;
+        }
+        if (!platform_adm_->RecordingIsInitialized()) {
+            PreparePlatformRecordingLocked();
+        }
+        const int32_t rc = platform_adm_->StartRecording();
+        if (rc != 0) {
+            std::fprintf(stderr, "[SdkADM] platform_adm_->StartRecording() failed rc=%d\n", rc);
+        }
+    }
+
     int ResolveDeviceIndexLocked(int kind, int count, const std::string& spec) {
         if (count <= 0) return -1;
         if (IsDefaultSpec(spec)) {
@@ -947,9 +1211,9 @@ private:
             !recording_.load(std::memory_order_acquire)) {
             return 0;
         }
-        std::lock_guard<std::mutex> lock(transport_mutex_);
-        if (!audio_transport_) return 0;
-        return audio_transport_->RecordedDataIsAvailable(
+        ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
+        if (!transport) return 0;
+        return transport->RecordedDataIsAvailable(
             audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec,
             totalDelayMS, clockDrift, currentMicLevel, keyPressed, newMicLevel,
             estimatedCaptureTimeNS);
@@ -963,12 +1227,12 @@ private:
                                        size_t& nSamplesOut,
                                        int64_t* elapsed_time_ms,
                                        int64_t* ntp_time_ms) {
-        std::lock_guard<std::mutex> lock(transport_mutex_);
-        if (!audio_transport_) {
+        ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
+        if (!transport) {
             nSamplesOut = 0;
             return 0;
         }
-        return audio_transport_->NeedMorePlayData(
+        return transport->NeedMorePlayData(
             nSamples, nBytesPerSample, nChannels, samplesPerSec,
             audioSamples, nSamplesOut, elapsed_time_ms, ntp_time_ms);
     }
@@ -980,9 +1244,9 @@ private:
                                   void* audio_data,
                                   int64_t* elapsed_time_ms,
                                   int64_t* ntp_time_ms) {
-        std::lock_guard<std::mutex> lock(transport_mutex_);
-        if (!audio_transport_) return;
-        audio_transport_->PullRenderData(
+        ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
+        if (!transport) return;
+        transport->PullRenderData(
             bits_per_sample, sample_rate, number_of_channels,
             number_of_frames, audio_data, elapsed_time_ms, ntp_time_ms);
     }
@@ -997,12 +1261,15 @@ private:
     std::atomic<bool> stereo_recording_{false};
     std::atomic<bool> stereo_playout_{false};
     std::atomic<bool> external_pcm_only_{false};
-    std::atomic<bool> platform_mic_enabled_{false};
+    std::atomic<bool> platform_mic_enabled_{true};
     int selected_recording_index_{-1};
     int selected_playout_index_{-1};
     std::mutex ctrl_mutex_;
-    std::mutex transport_mutex_;
-    ::webrtc::AudioTransport* audio_transport_{nullptr};
+    std::mutex accum_mutex_;
+    int accum_rate_{0};
+    size_t accum_channels_{0};
+    std::vector<int16_t> pcm_accum_;
+    std::atomic<::webrtc::AudioTransport*> audio_transport_{nullptr};
 };
 
 class SdkAudioSource : public ::webrtc::Notifier<::webrtc::AudioSourceInterface> {
@@ -1040,14 +1307,19 @@ public:
             std::lock_guard<std::mutex> lock(sink_mutex_);
             snapshot = sinks_;
         }
+        bool delivered = !snapshot.empty();
         for (auto* sink : snapshot) {
             sink->OnData(samples, 16, sample_rate_hz, channels, frames_per_channel, std::nullopt);
         }
         if (adm_) {
-            static_cast<SdkAudioDeviceModule*>(adm_.get())->PushRecordedPcm16(
-                samples, sample_rate_hz, channels, frames_per_channel);
+            if (static_cast<SdkAudioDeviceModule*>(adm_.get())->PushRecordedPcm16(
+                    samples, sample_rate_hz, channels, frames_per_channel)) {
+                delivered = true;
+            }
         }
-        delivered_samples_.fetch_add(frames_per_channel, std::memory_order_relaxed);
+        if (delivered) {
+            delivered_samples_.fetch_add(frames_per_channel, std::memory_order_relaxed);
+        }
         return Error::Ok();
     }
 
@@ -1074,9 +1346,28 @@ public:
         if (!cb_) return;
         auto buf = frame.video_frame_buffer();
         if (!buf) return;
+        if (buf->type() == ::webrtc::VideoFrameBuffer::Type::kNV12) {
+            const auto* nv12 = buf->GetNV12();
+            if (nv12) {
+                cb_(ctx_,
+                    static_cast<int>(PixelFormat::NV12),
+                    nv12->width(),
+                    nv12->height(),
+                    static_cast<int>(frame.rotation()),
+                    frame.timestamp_us(),
+                    nv12->DataY(),
+                    nv12->StrideY(),
+                    nv12->DataUV(),
+                    nv12->StrideUV(),
+                    nullptr,
+                    0);
+                return;
+            }
+        }
         auto i420 = buf->ToI420();
         if (!i420) return;
         cb_(ctx_,
+            static_cast<int>(PixelFormat::I420),
             i420->width(),
             i420->height(),
             static_cast<int>(frame.rotation()),
@@ -1128,6 +1419,7 @@ struct RoccNativeAudioSource {
 
 struct RoccNativeTrack {
     std::shared_ptr<FactoryResourceRegistry> registry;
+    std::mutex mutex;
     ::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> track;
     std::unique_ptr<SdkVideoSinkBridge> video_sink;
     std::unique_ptr<SdkAudioSinkBridge> audio_sink;
@@ -1135,26 +1427,61 @@ struct RoccNativeTrack {
 
 namespace {
 
+::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> CopyTrackRef(RoccNativeTrack* track) {
+    if (!track) return nullptr;
+    std::lock_guard<std::mutex> lock(track->mutex);
+    return track->track;
+}
+
+::webrtc::scoped_refptr<::webrtc::RtpSenderInterface> CopySenderRef(RoccNativeSender* sender) {
+    if (!sender) return nullptr;
+    std::lock_guard<std::mutex> lock(sender->mutex);
+    return sender->sender;
+}
+
+::webrtc::scoped_refptr<::webrtc::RtpReceiverInterface> CopyReceiverRef(RoccNativeReceiver* receiver) {
+    if (!receiver) return nullptr;
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    return receiver->receiver;
+}
+
+::webrtc::scoped_refptr<::webrtc::RtpTransceiverInterface> CopyTransceiverRef(
+    RoccNativeTransceiver* tx) {
+    if (!tx) return nullptr;
+    std::lock_guard<std::mutex> lock(tx->mutex);
+    return tx->transceiver;
+}
+
 void ReleaseNativeTrackResources(void* raw) {
     auto* track = static_cast<RoccNativeTrack*>(raw);
     if (!track) return;
     NativeTrack_SetVideoSink(track, nullptr, nullptr);
     NativeTrack_SetAudioSink(track, nullptr, nullptr);
+    std::lock_guard<std::mutex> lock(track->mutex);
     track->track = nullptr;
 }
 
 void ReleaseNativeSenderResources(void* raw) {
-    if (auto* s = static_cast<RoccNativeSender*>(raw)) s->sender = nullptr;
+    if (auto* s = static_cast<RoccNativeSender*>(raw)) {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->sender = nullptr;
+        s->objc_factory = nullptr;
+    }
 }
 
 void ReleaseNativeReceiverResources(void* raw) {
-    if (auto* r = static_cast<RoccNativeReceiver*>(raw)) r->receiver = nullptr;
+    if (auto* r = static_cast<RoccNativeReceiver*>(raw)) {
+        std::lock_guard<std::mutex> lock(r->mutex);
+        r->receiver = nullptr;
+    }
 }
 
 void ReleaseNativeTransceiverResources(void* raw) {
     if (auto* tx = static_cast<RoccNativeTransceiver*>(raw)) {
+        std::lock_guard<std::mutex> lock(tx->mutex);
         tx->transceiver = nullptr;
         tx->factory = nullptr;
+        tx->objc_factory = nullptr;
     }
 }
 
@@ -1176,6 +1503,17 @@ void DestroyNativeHandle(HandleT* handle, void (*release_fn)(void*)) {
     return ::webrtc::make_ref_counted<SdkAudioDeviceModule>();
 }
 
+::webrtc::scoped_refptr<::webrtc::AudioProcessing> CreateSdkAudioProcessing() {
+    ::webrtc::AudioProcessing::Config cfg;
+    cfg.high_pass_filter.enabled = true;
+    cfg.echo_canceller.enabled = true;
+    cfg.noise_suppression.enabled = true;
+    cfg.noise_suppression.level = ::webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;
+    cfg.gain_controller2.enabled = true;
+    cfg.gain_controller2.adaptive_digital.enabled = true;
+    return ::webrtc::BuiltinAudioProcessingBuilder(cfg).Build(::webrtc::CreateEnvironment());
+}
+
 RoccNativeTrack* WrapNativeMediaTrack(
     ::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> track,
     const std::shared_ptr<FactoryResourceRegistry>& registry) {
@@ -1191,9 +1529,13 @@ RoccNativeTrack* WrapNativeMediaTrack(
 
 RoccNativeSender* WrapNativeSenderHandle(
     ::webrtc::scoped_refptr<::webrtc::RtpSenderInterface> sender,
-    const std::shared_ptr<FactoryResourceRegistry>& registry) {
+    const std::shared_ptr<FactoryResourceRegistry>& registry,
+    void* objc_factory) {
     if (!sender) return nullptr;
-    auto* wrapped = new RoccNativeSender{registry, std::move(sender)};
+    auto* wrapped = new RoccNativeSender();
+    wrapped->registry = registry;
+    wrapped->sender = std::move(sender);
+    wrapped->objc_factory = objc_factory;
     if (registry) {
         registry->Register(wrapped, &ReleaseNativeSenderResources);
     }
@@ -1204,7 +1546,9 @@ RoccNativeReceiver* WrapNativeReceiverHandle(
     ::webrtc::scoped_refptr<::webrtc::RtpReceiverInterface> receiver,
     const std::shared_ptr<FactoryResourceRegistry>& registry) {
     if (!receiver) return nullptr;
-    auto* wrapped = new RoccNativeReceiver{registry, std::move(receiver)};
+    auto* wrapped = new RoccNativeReceiver();
+    wrapped->registry = registry;
+    wrapped->receiver = std::move(receiver);
     if (registry) {
         registry->Register(wrapped, &ReleaseNativeReceiverResources);
     }
@@ -1214,9 +1558,14 @@ RoccNativeReceiver* WrapNativeReceiverHandle(
 RoccNativeTransceiver* WrapNativeTransceiverHandle(
     ::webrtc::scoped_refptr<::webrtc::RtpTransceiverInterface> tx,
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory,
-    const std::shared_ptr<FactoryResourceRegistry>& registry) {
+    const std::shared_ptr<FactoryResourceRegistry>& registry,
+    void* objc_factory) {
     if (!tx) return nullptr;
-    auto* wrapped = new RoccNativeTransceiver{registry, std::move(tx), std::move(factory)};
+    auto* wrapped = new RoccNativeTransceiver();
+    wrapped->registry = registry;
+    wrapped->transceiver = std::move(tx);
+    wrapped->factory = std::move(factory);
+    wrapped->objc_factory = objc_factory;
     if (registry) {
         registry->Register(wrapped, &ReleaseNativeTransceiverResources);
     }
@@ -1308,8 +1657,8 @@ RoccNativeAudioSource* NativeAudioSource_Create(RoccNativeFactory* factory,
     opts.highpass_filter = highpass_filter;
     if (factory && factory->adm) {
         auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
-        if (factory->worker_thread) {
-            factory->worker_thread->BlockingCall([&] { sdk_adm->ConfigureInputMode(input_mode); });
+        if (factory->worker_thread_raw) {
+            factory->worker_thread_raw->BlockingCall([&] { sdk_adm->ConfigureInputMode(input_mode); });
         } else {
             sdk_adm->ConfigureInputMode(input_mode);
         }
@@ -1336,8 +1685,8 @@ int NativeFactory_ListAudioDevices(RoccNativeFactory* factory,
         return static_cast<int>(ErrorCode::Unsupported);
     }
     auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
-    if (factory->worker_thread) {
-        factory->worker_thread->BlockingCall([&] { sdk_adm->EnumerateDevices(kind, cb, ctx); });
+    if (factory->worker_thread_raw) {
+        factory->worker_thread_raw->BlockingCall([&] { sdk_adm->EnumerateDevices(kind, cb, ctx); });
     } else {
         sdk_adm->EnumerateDevices(kind, cb, ctx);
     }
@@ -1355,8 +1704,8 @@ int NativeFactory_SetAudioInputDevice(RoccNativeFactory* factory,
     auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
     const std::string spec = device_id_or_index ? device_id_or_index : "";
     Error err = Error::Ok();
-    if (factory->worker_thread) {
-        factory->worker_thread->BlockingCall([&] { err = sdk_adm->SelectInputDevice(spec); });
+    if (factory->worker_thread_raw) {
+        factory->worker_thread_raw->BlockingCall([&] { err = sdk_adm->SelectInputDevice(spec); });
     } else {
         err = sdk_adm->SelectInputDevice(spec);
     }
@@ -1378,8 +1727,8 @@ int NativeFactory_SetAudioOutputDevice(RoccNativeFactory* factory,
     auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
     const std::string spec = device_id_or_index ? device_id_or_index : "";
     Error err = Error::Ok();
-    if (factory->worker_thread) {
-        factory->worker_thread->BlockingCall([&] { err = sdk_adm->SelectOutputDevice(spec); });
+    if (factory->worker_thread_raw) {
+        factory->worker_thread_raw->BlockingCall([&] { err = sdk_adm->SelectOutputDevice(spec); });
     } else {
         err = sdk_adm->SelectOutputDevice(spec);
     }
@@ -1399,8 +1748,8 @@ int NativeFactory_SetExternalAudioInput(RoccNativeFactory* factory,
         return static_cast<int>(ErrorCode::Unsupported);
     }
     auto* sdk_adm = static_cast<SdkAudioDeviceModule*>(factory->adm.get());
-    if (factory->worker_thread) {
-        factory->worker_thread->BlockingCall([&] { sdk_adm->SetExternalAudioInput(external_only); });
+    if (factory->worker_thread_raw) {
+        factory->worker_thread_raw->BlockingCall([&] { sdk_adm->SetExternalAudioInput(external_only); });
     } else {
         sdk_adm->SetExternalAudioInput(external_only);
     }
@@ -1483,28 +1832,32 @@ void NativeTrack_Destroy(RoccNativeTrack* track) {
 }
 
 int NativeTrack_Kind(RoccNativeTrack* track) {
-    if (!track || !track->track) return static_cast<int>(MediaKind::Video);
-    return (track->track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
+    auto t = CopyTrackRef(track);
+    if (!t) return static_cast<int>(MediaKind::Video);
+    return (t->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
                ? static_cast<int>(MediaKind::Audio)
                : static_cast<int>(MediaKind::Video);
 }
 
 void NativeTrack_Id(RoccNativeTrack* track, NativeStringItemFn cb, void* ctx) {
-    if (!track || !track->track || !cb) return;
-    const std::string id = track->track->id();
+    auto t = CopyTrackRef(track);
+    if (!t || !cb) return;
+    const std::string id = t->id();
     cb(ctx, id.c_str());
 }
 
 bool NativeTrack_IsEnabled(RoccNativeTrack* track) {
-    return (track && track->track) ? track->track->enabled() : false;
+    auto t = CopyTrackRef(track);
+    return t ? t->enabled() : false;
 }
 
 int NativeTrack_SetEnabled(RoccNativeTrack* track, bool enabled, char* err_buf, size_t err_cap) {
-    if (!track || !track->track) {
+    auto t = CopyTrackRef(track);
+    if (!t) {
         WriteNativeErr(err_buf, err_cap, "Track is null");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    if (!track->track->set_enabled(enabled)) {
+    if (!t->set_enabled(enabled)) {
         WriteNativeErr(err_buf, err_cap, "set_enabled failed");
         return static_cast<int>(ErrorCode::OperationFailed);
     }
@@ -1512,15 +1865,19 @@ int NativeTrack_SetEnabled(RoccNativeTrack* track, bool enabled, char* err_buf, 
 }
 
 int NativeTrack_State(RoccNativeTrack* track) {
-    if (!track || !track->track) return static_cast<int>(TrackState::Ended);
-    return (track->track->state() == ::webrtc::MediaStreamTrackInterface::kLive)
+    auto t = CopyTrackRef(track);
+    if (!t) return static_cast<int>(TrackState::Ended);
+    return (t->state() == ::webrtc::MediaStreamTrackInterface::kLive)
                ? static_cast<int>(TrackState::Live)
                : static_cast<int>(TrackState::Ended);
 }
 
 int NativeTrack_GetContentHint(RoccNativeTrack* track) {
-    auto* vt = NativeTrack_RawVideo(track);
-    if (!vt) return static_cast<int>(VideoContentHint::None);
+    auto t = CopyTrackRef(track);
+    if (!t || t->kind() != ::webrtc::MediaStreamTrackInterface::kVideoKind) {
+        return static_cast<int>(VideoContentHint::None);
+    }
+    auto* vt = static_cast<::webrtc::VideoTrackInterface*>(t.get());
     switch (vt->content_hint()) {
         case ::webrtc::VideoTrackInterface::ContentHint::kFluid:
             return static_cast<int>(VideoContentHint::Fluid);
@@ -1536,11 +1893,12 @@ int NativeTrack_GetContentHint(RoccNativeTrack* track) {
 
 int NativeTrack_SetContentHint(
     RoccNativeTrack* track, int hint, char* err_buf, size_t err_cap) {
-    auto* vt = NativeTrack_RawVideo(track);
-    if (!vt) {
+    auto t = CopyTrackRef(track);
+    if (!t || t->kind() != ::webrtc::MediaStreamTrackInterface::kVideoKind) {
         WriteNativeErr(err_buf, err_cap, "Not a VideoTrack");
         return static_cast<int>(ErrorCode::InvalidState);
     }
+    auto* vt = static_cast<::webrtc::VideoTrackInterface*>(t.get());
     ::webrtc::VideoTrackInterface::ContentHint native_hint =
         ::webrtc::VideoTrackInterface::ContentHint::kNone;
     switch (static_cast<VideoContentHint>(hint)) {
@@ -1562,8 +1920,12 @@ int NativeTrack_SetContentHint(
 }
 
 void NativeTrack_SetVideoSink(RoccNativeTrack* track, NativeVideoFrameFn cb, void* ctx) {
-    auto* vt = NativeTrack_RawVideo(track);
     if (!track) return;
+    std::lock_guard<std::mutex> lock(track->mutex);
+    auto* vt = (track->track &&
+                track->track->kind() == ::webrtc::MediaStreamTrackInterface::kVideoKind)
+                   ? static_cast<::webrtc::VideoTrackInterface*>(track->track.get())
+                   : nullptr;
     if (track->video_sink) {
         if (vt) vt->RemoveSink(track->video_sink.get());
         track->video_sink.reset();
@@ -1575,8 +1937,12 @@ void NativeTrack_SetVideoSink(RoccNativeTrack* track, NativeVideoFrameFn cb, voi
 }
 
 void NativeTrack_SetAudioSink(RoccNativeTrack* track, NativeAudioDataFn cb, void* ctx) {
-    auto* at = NativeTrack_RawAudio(track);
     if (!track) return;
+    std::lock_guard<std::mutex> lock(track->mutex);
+    auto* at = (track->track &&
+                track->track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
+                   ? static_cast<::webrtc::AudioTrackInterface*>(track->track.get())
+                   : nullptr;
     if (track->audio_sink) {
         if (at) at->RemoveSink(track->audio_sink.get());
         track->audio_sink.reset();
@@ -1588,19 +1954,19 @@ void NativeTrack_SetAudioSink(RoccNativeTrack* track, NativeAudioDataFn cb, void
 }
 
 ::webrtc::MediaStreamTrackInterface* NativeTrack_Raw(RoccNativeTrack* track) {
-    return track ? track->track.get() : nullptr;
+    return CopyTrackRef(track).get();
 }
 
 ::webrtc::VideoTrackInterface* NativeTrack_RawVideo(RoccNativeTrack* track) {
-    if (!track || !track->track) return nullptr;
-    if (track->track->kind() != ::webrtc::MediaStreamTrackInterface::kVideoKind) return nullptr;
-    return static_cast<::webrtc::VideoTrackInterface*>(track->track.get());
+    auto t = CopyTrackRef(track);
+    if (!t || t->kind() != ::webrtc::MediaStreamTrackInterface::kVideoKind) return nullptr;
+    return static_cast<::webrtc::VideoTrackInterface*>(t.get());
 }
 
 ::webrtc::AudioTrackInterface* NativeTrack_RawAudio(RoccNativeTrack* track) {
-    if (!track || !track->track) return nullptr;
-    if (track->track->kind() != ::webrtc::MediaStreamTrackInterface::kAudioKind) return nullptr;
-    return static_cast<::webrtc::AudioTrackInterface*>(track->track.get());
+    auto t = CopyTrackRef(track);
+    if (!t || t->kind() != ::webrtc::MediaStreamTrackInterface::kAudioKind) return nullptr;
+    return static_cast<::webrtc::AudioTrackInterface*>(t.get());
 }
 
 // -----------------------------------------------------------------------------
@@ -1619,7 +1985,8 @@ RoccNativeSender* NativePc_AddTrack(RoccNativePc* pc,
         WriteNativeErr(err_buf, err_cap, "PeerConnection is closed");
         return nullptr;
     }
-    if (!track || !track->track) {
+    auto native_track = CopyTrackRef(track);
+    if (!native_track) {
         if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::InvalidArgument);
         WriteNativeErr(err_buf, err_cap, "Track is null");
         return nullptr;
@@ -1631,7 +1998,7 @@ RoccNativeSender* NativePc_AddTrack(RoccNativePc* pc,
         if (stream_ids && stream_ids[i]) ids.emplace_back(stream_ids[i]);
     }
     ToChromiumVector(ids);
-    auto res = pc->pc->AddTrack(track->track, ids);
+    auto res = pc->pc->AddTrack(native_track, ids);
     ToAppleVector(ids);
 
     if (!res.ok()) {
@@ -1639,7 +2006,7 @@ RoccNativeSender* NativePc_AddTrack(RoccNativePc* pc,
         WriteNativeErr(err_buf, err_cap, res.error().message());
         return nullptr;
     }
-    return WrapNativeSenderHandle(res.MoveValue(), pc->registry);
+    return WrapNativeSenderHandle(res.MoveValue(), pc->registry, pc->objc_factory);
 }
 
 int NativePc_RemoveTrack(
@@ -1648,11 +2015,12 @@ int NativePc_RemoveTrack(
         WriteNativeErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    if (!sender || !sender->sender) {
+    auto native_sender = CopySenderRef(sender);
+    if (!native_sender) {
         WriteNativeErr(err_buf, err_cap, "RtpSender is null");
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
-    auto err = pc->pc->RemoveTrackOrError(sender->sender);
+    auto err = pc->pc->RemoveTrackOrError(native_sender);
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
         return static_cast<int>(ErrorCode::OperationFailed);
@@ -1682,7 +2050,7 @@ RoccNativeTransceiver* NativePc_AddTransceiverByKind(RoccNativePc* pc,
         WriteNativeErr(err_buf, err_cap, res.error().message());
         return nullptr;
     }
-    return WrapNativeTransceiverHandle(res.MoveValue(), pc->factory, pc->registry);
+    return WrapNativeTransceiverHandle(res.MoveValue(), pc->factory, pc->registry, pc->objc_factory);
 }
 
 RoccNativeTransceiver* NativePc_AddTransceiverByTrack(RoccNativePc* pc,
@@ -1696,7 +2064,8 @@ RoccNativeTransceiver* NativePc_AddTransceiverByTrack(RoccNativePc* pc,
         WriteNativeErr(err_buf, err_cap, "PeerConnection is closed");
         return nullptr;
     }
-    if (!track || !track->track) {
+    auto native_track = CopyTrackRef(track);
+    if (!native_track) {
         if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::InvalidArgument);
         WriteNativeErr(err_buf, err_cap, "Track is null");
         return nullptr;
@@ -1704,7 +2073,7 @@ RoccNativeTransceiver* NativePc_AddTransceiverByTrack(RoccNativePc* pc,
     auto native_init = BuildNativeTransceiverInit(init);
     ToChromiumVector(native_init.stream_ids);
     ToChromiumVector(native_init.send_encodings);
-    auto res = pc->pc->AddTransceiver(track->track, native_init);
+    auto res = pc->pc->AddTransceiver(native_track, native_init);
     ToAppleVector(native_init.send_encodings);
     ToAppleVector(native_init.stream_ids);
     if (!res.ok()) {
@@ -1712,7 +2081,7 @@ RoccNativeTransceiver* NativePc_AddTransceiverByTrack(RoccNativePc* pc,
         WriteNativeErr(err_buf, err_cap, res.error().message());
         return nullptr;
     }
-    return WrapNativeTransceiverHandle(res.MoveValue(), pc->factory, pc->registry);
+    return WrapNativeTransceiverHandle(res.MoveValue(), pc->factory, pc->registry, pc->objc_factory);
 }
 
 void NativePc_ForEachSender(
@@ -1721,7 +2090,7 @@ void NativePc_ForEachSender(
     auto senders = pc->pc->GetSenders();
     ToAppleVector(senders);
     for (auto& s : senders) {
-        if (s) cb(ctx, WrapNativeSenderHandle(s, pc->registry));
+        if (s) cb(ctx, WrapNativeSenderHandle(s, pc->registry, pc->objc_factory));
     }
 }
 
@@ -1741,7 +2110,7 @@ void NativePc_ForEachTransceiver(
     auto transceivers = pc->pc->GetTransceivers();
     ToAppleVector(transceivers);
     for (auto& tx : transceivers) {
-        if (tx) cb(ctx, WrapNativeTransceiverHandle(tx, pc->factory, pc->registry));
+        if (tx) cb(ctx, WrapNativeTransceiverHandle(tx, pc->factory, pc->registry, pc->objc_factory));
     }
 }
 
@@ -1754,32 +2123,38 @@ void NativeSender_Destroy(RoccNativeSender* sender) {
 }
 
 void NativeSender_Id(RoccNativeSender* sender, NativeStringItemFn cb, void* ctx) {
-    if (!sender || !sender->sender || !cb) return;
-    const std::string id = sender->sender->id();
+    auto s = CopySenderRef(sender);
+    if (!s || !cb) return;
+    const std::string id = s->id();
     cb(ctx, id.c_str());
 }
 
 int NativeSender_Kind(RoccNativeSender* sender) {
-    if (!sender || !sender->sender) return static_cast<int>(MediaKind::Video);
-    return static_cast<int>(FromNativeMediaType(sender->sender->media_type()));
+    auto s = CopySenderRef(sender);
+    if (!s) return static_cast<int>(MediaKind::Video);
+    return static_cast<int>(FromNativeMediaType(s->media_type()));
 }
 
 uint32_t NativeSender_Ssrc(RoccNativeSender* sender) {
-    return (sender && sender->sender) ? sender->sender->ssrc() : 0;
+    auto s = CopySenderRef(sender);
+    return s ? s->ssrc() : 0;
 }
 
 RoccNativeTrack* NativeSender_Track(RoccNativeSender* sender) {
-    if (!sender || !sender->sender) return nullptr;
-    return WrapNativeMediaTrack(sender->sender->track(), sender->registry);
+    auto s = CopySenderRef(sender);
+    if (!s) return nullptr;
+    return WrapNativeMediaTrack(s->track(), sender->registry);
 }
 
 int NativeSender_SetTrack(
     RoccNativeSender* sender, RoccNativeTrack* track, char* err_buf, size_t err_cap) {
-    if (!sender || !sender->sender) {
+    auto s = CopySenderRef(sender);
+    if (!s) {
         WriteNativeErr(err_buf, err_cap, "Sender is null");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    if (!sender->sender->SetTrack(track ? track->track.get() : nullptr)) {
+    auto native_track = CopyTrackRef(track);
+    if (!s->SetTrack(native_track.get())) {
         WriteNativeErr(err_buf, err_cap, "RtpSender::SetTrack failed");
         return static_cast<int>(ErrorCode::OperationFailed);
     }
@@ -1788,8 +2163,9 @@ int NativeSender_SetTrack(
 
 void NativeSender_ForEachStreamId(
     RoccNativeSender* sender, NativeStringItemFn cb, void* ctx) {
-    if (!sender || !sender->sender || !cb) return;
-    auto ids = sender->sender->stream_ids();
+    auto s = CopySenderRef(sender);
+    if (!s || !cb) return;
+    auto ids = s->stream_ids();
     ToAppleVector(ids);
     for (const auto& id : ids) {
         cb(ctx, id.c_str());
@@ -1801,29 +2177,45 @@ int NativeSender_SetEncodingConfig(RoccNativeSender* sender,
                                    int degradation_pref,
                                    char* err_buf,
                                    size_t err_cap) {
-    if (!sender || !sender->sender || !encoding) {
+    auto s = CopySenderRef(sender);
+    if (!s || !encoding) {
         WriteNativeErr(err_buf, err_cap, "Invalid RtpSender or encoding spec");
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
-    ::webrtc::RtpParameters params = sender->sender->GetParameters();
-    ToAppleVector(params.encodings);
+#ifdef __APPLE__
+    void* objc_factory = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(sender->mutex);
+        objc_factory = sender->objc_factory;
+    }
+    return MacSetSenderEncodingConfig(objc_factory,
+                                      s.get(),
+                                      encoding->max_bitrate_bps,
+                                      encoding->min_bitrate_bps,
+                                      encoding->max_framerate,
+                                      encoding->active,
+                                      degradation_pref,
+                                      err_buf,
+                                      err_cap);
+#else
+    ::webrtc::RtpParameters params = s->GetParameters();
     if (params.encodings.empty()) {
         params.encodings.emplace_back();
     }
     ApplyEncodingSpec(*encoding, params.encodings[0]);
     params.degradation_preference = ToNativeDegradation(degradation_pref);
-    ToChromiumVector(params.encodings);
 
-    ::webrtc::RTCError err = sender->sender->SetParameters(params);
+    ::webrtc::RTCError err = s->SetParameters(params);
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
         return static_cast<int>(ErrorCode::OperationFailed);
     }
     return 0;
+#endif
 }
 
 ::webrtc::RtpSenderInterface* NativeSender_Raw(RoccNativeSender* sender) {
-    return sender ? sender->sender.get() : nullptr;
+    return CopySenderRef(sender).get();
 }
 
 void NativeReceiver_Destroy(RoccNativeReceiver* receiver) {
@@ -1831,25 +2223,29 @@ void NativeReceiver_Destroy(RoccNativeReceiver* receiver) {
 }
 
 void NativeReceiver_Id(RoccNativeReceiver* receiver, NativeStringItemFn cb, void* ctx) {
-    if (!receiver || !receiver->receiver || !cb) return;
-    const std::string id = receiver->receiver->id();
+    auto r = CopyReceiverRef(receiver);
+    if (!r || !cb) return;
+    const std::string id = r->id();
     cb(ctx, id.c_str());
 }
 
 int NativeReceiver_Kind(RoccNativeReceiver* receiver) {
-    if (!receiver || !receiver->receiver) return static_cast<int>(MediaKind::Video);
-    return static_cast<int>(FromNativeMediaType(receiver->receiver->media_type()));
+    auto r = CopyReceiverRef(receiver);
+    if (!r) return static_cast<int>(MediaKind::Video);
+    return static_cast<int>(FromNativeMediaType(r->media_type()));
 }
 
 RoccNativeTrack* NativeReceiver_Track(RoccNativeReceiver* receiver) {
-    if (!receiver || !receiver->receiver) return nullptr;
-    return WrapNativeMediaTrack(receiver->receiver->track(), receiver->registry);
+    auto r = CopyReceiverRef(receiver);
+    if (!r) return nullptr;
+    return WrapNativeMediaTrack(r->track(), receiver->registry);
 }
 
 void NativeReceiver_ForEachStreamId(
     RoccNativeReceiver* receiver, NativeStringItemFn cb, void* ctx) {
-    if (!receiver || !receiver->receiver || !cb) return;
-    auto ids = receiver->receiver->stream_ids();
+    auto r = CopyReceiverRef(receiver);
+    if (!r || !cb) return;
+    auto ids = r->stream_ids();
     ToAppleVector(ids);
     for (const auto& id : ids) {
         cb(ctx, id.c_str());
@@ -1857,7 +2253,7 @@ void NativeReceiver_ForEachStreamId(
 }
 
 ::webrtc::RtpReceiverInterface* NativeReceiver_Raw(RoccNativeReceiver* receiver) {
-    return receiver ? receiver->receiver.get() : nullptr;
+    return CopyReceiverRef(receiver).get();
 }
 
 void NativeTransceiver_Destroy(RoccNativeTransceiver* tx) {
@@ -1865,30 +2261,34 @@ void NativeTransceiver_Destroy(RoccNativeTransceiver* tx) {
 }
 
 bool NativeTransceiver_Mid(RoccNativeTransceiver* tx, NativeStringItemFn cb, void* ctx) {
-    if (!tx || !tx->transceiver) return false;
-    auto m = tx->transceiver->mid();
+    auto t = CopyTransceiverRef(tx);
+    if (!t) return false;
+    auto m = t->mid();
     if (!m.has_value()) return false;
     if (cb) cb(ctx, m->c_str());
     return true;
 }
 
 int NativeTransceiver_Kind(RoccNativeTransceiver* tx) {
-    if (!tx || !tx->transceiver) return static_cast<int>(MediaKind::Video);
-    return static_cast<int>(FromNativeMediaType(tx->transceiver->media_type()));
+    auto t = CopyTransceiverRef(tx);
+    if (!t) return static_cast<int>(MediaKind::Video);
+    return static_cast<int>(FromNativeMediaType(t->media_type()));
 }
 
 int NativeTransceiver_Direction(RoccNativeTransceiver* tx) {
-    if (!tx || !tx->transceiver) return static_cast<int>(TransceiverDirection::Stopped);
-    return static_cast<int>(FromNativeDirection(tx->transceiver->direction()));
+    auto t = CopyTransceiverRef(tx);
+    if (!t) return static_cast<int>(TransceiverDirection::Stopped);
+    return static_cast<int>(FromNativeDirection(t->direction()));
 }
 
 int NativeTransceiver_SetDirection(
     RoccNativeTransceiver* tx, int direction, char* err_buf, size_t err_cap) {
-    if (!tx || !tx->transceiver) {
+    auto t = CopyTransceiverRef(tx);
+    if (!t) {
         WriteNativeErr(err_buf, err_cap, "Transceiver is null");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    auto err = tx->transceiver->SetDirectionWithError(ToNativeDirection(direction));
+    auto err = t->SetDirectionWithError(ToNativeDirection(direction));
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
         return static_cast<int>(ErrorCode::OperationFailed);
@@ -1897,23 +2297,26 @@ int NativeTransceiver_SetDirection(
 }
 
 bool NativeTransceiver_CurrentDirection(RoccNativeTransceiver* tx, int* out_direction) {
-    if (!tx || !tx->transceiver || !out_direction) return false;
-    auto dir = tx->transceiver->current_direction();
+    auto t = CopyTransceiverRef(tx);
+    if (!t || !out_direction) return false;
+    auto dir = t->current_direction();
     if (!dir.has_value()) return false;
     *out_direction = static_cast<int>(FromNativeDirection(*dir));
     return true;
 }
 
 bool NativeTransceiver_IsStopped(RoccNativeTransceiver* tx) {
-    return (tx && tx->transceiver) ? tx->transceiver->stopped() : true;
+    auto t = CopyTransceiverRef(tx);
+    return t ? t->stopped() : true;
 }
 
 int NativeTransceiver_Stop(RoccNativeTransceiver* tx, char* err_buf, size_t err_cap) {
-    if (!tx || !tx->transceiver) {
+    auto t = CopyTransceiverRef(tx);
+    if (!t) {
         WriteNativeErr(err_buf, err_cap, "Transceiver is null");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    auto err = tx->transceiver->StopStandard();
+    auto err = t->StopStandard();
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
         return static_cast<int>(ErrorCode::OperationFailed);
@@ -1922,13 +2325,20 @@ int NativeTransceiver_Stop(RoccNativeTransceiver* tx, char* err_buf, size_t err_
 }
 
 RoccNativeSender* NativeTransceiver_Sender(RoccNativeTransceiver* tx) {
-    if (!tx || !tx->transceiver) return nullptr;
-    return WrapNativeSenderHandle(tx->transceiver->sender(), tx->registry);
+    auto t = CopyTransceiverRef(tx);
+    if (!t) return nullptr;
+    void* objc_factory = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(tx->mutex);
+        objc_factory = tx->objc_factory;
+    }
+    return WrapNativeSenderHandle(t->sender(), tx->registry, objc_factory);
 }
 
 RoccNativeReceiver* NativeTransceiver_Receiver(RoccNativeTransceiver* tx) {
-    if (!tx || !tx->transceiver) return nullptr;
-    return WrapNativeReceiverHandle(tx->transceiver->receiver(), tx->registry);
+    auto t = CopyTransceiverRef(tx);
+    if (!t) return nullptr;
+    return WrapNativeReceiverHandle(t->receiver(), tx->registry);
 }
 
 int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
@@ -1936,7 +2346,15 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
                                           size_t count,
                                           char* err_buf,
                                           size_t err_cap) {
-    if (!tx || !tx->transceiver || !tx->factory) {
+    auto t = CopyTransceiverRef(tx);
+    ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+    void* objc_factory = nullptr;
+    if (tx) {
+        std::lock_guard<std::mutex> lock(tx->mutex);
+        factory = tx->factory;
+        objc_factory = tx->objc_factory;
+    }
+    if (!t || !factory) {
         WriteNativeErr(err_buf, err_cap, "Transceiver or factory is null");
         return static_cast<int>(ErrorCode::InvalidState);
     }
@@ -1945,6 +2363,10 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
 
+#ifdef __APPLE__
+    return MacSetTransceiverCodecPreferences(
+        objc_factory, t.get(), codec_names, count, err_buf, err_cap);
+#else
     auto canonical_codec = [](const std::string& name) -> std::string {
         std::string upper = ToUpperAscii(name);
         if (upper == "HEVC") return "H265";
@@ -1963,7 +2385,7 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
 
-    auto caps = tx->factory->GetRtpSenderCapabilities(tx->transceiver->media_type());
+    auto caps = factory->GetRtpSenderCapabilities(t->media_type());
     auto rank_codec = [&wanted, &canonical_codec](const std::string& name) -> size_t {
         const std::string upper = canonical_codec(name);
         for (size_t i = 0; i < wanted.size(); ++i) {
@@ -1972,43 +2394,6 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
         return wanted.size();
     };
 
-#ifdef __APPLE__
-    ToAppleVector(caps.codecs);
-    std::vector<size_t> order;
-    order.reserve(caps.codecs.size());
-    bool found_any = false;
-    for (size_t i = 0; i < caps.codecs.size(); ++i) {
-        if (rank_codec(caps.codecs[i].name) < wanted.size()) {
-            found_any = true;
-            order.push_back(i);
-        }
-    }
-    if (!found_any) {
-        ToChromiumVector(caps.codecs);
-        WriteNativeErr(err_buf, err_cap, "No matching codec found in sender capabilities");
-        return static_cast<int>(ErrorCode::InvalidArgument);
-    }
-    for (size_t i = 0; i < caps.codecs.size(); ++i) {
-        if (rank_codec(caps.codecs[i].name) >= wanted.size()) {
-            order.push_back(i);
-        }
-    }
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return rank_codec(caps.codecs[a].name) < rank_codec(caps.codecs[b].name);
-    });
-    // Permute Chromium-constructed RtpCodecCapability objects in-place as raw bytes
-    // so nested Chromium std::vector/std::map members are never copied by Apple libc++.
-    std::vector<uint8_t> perm_buf(order.size() * sizeof(::webrtc::RtpCodecCapability));
-    for (size_t k = 0; k < order.size(); ++k) {
-        std::memcpy(perm_buf.data() + k * sizeof(::webrtc::RtpCodecCapability),
-                    static_cast<const void*>(&caps.codecs[order[k]]),
-                    sizeof(::webrtc::RtpCodecCapability));
-    }
-    std::memcpy(static_cast<void*>(caps.codecs.data()), perm_buf.data(), perm_buf.size());
-    ToChromiumVector(caps.codecs);
-    auto err = tx->transceiver->SetCodecPreferences(
-        std::span<::webrtc::RtpCodecCapability>(caps.codecs.data(), order.size()));
-#else
     bool found_any = false;
     for (const auto& c : caps.codecs) {
         if (rank_codec(c.name) < wanted.size()) {
@@ -2023,19 +2408,58 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
     std::stable_sort(caps.codecs.begin(), caps.codecs.end(), [&](const auto& a, const auto& b) {
         return rank_codec(a.name) < rank_codec(b.name);
     });
-    auto err = tx->transceiver->SetCodecPreferences(
+    auto err = t->SetCodecPreferences(
         std::span<::webrtc::RtpCodecCapability>(caps.codecs.data(), caps.codecs.size()));
-#endif
 
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
         return static_cast<int>(ErrorCode::OperationFailed);
     }
     return 0;
+#endif
 }
 
 ::webrtc::RtpTransceiverInterface* NativeTransceiver_Raw(RoccNativeTransceiver* tx) {
-    return tx ? tx->transceiver.get() : nullptr;
+    return CopyTransceiverRef(tx).get();
+}
+
+bool NativeVideoFrame_ConvertToBgra(int pixel_format,
+                                    int width,
+                                    int height,
+                                    const uint8_t* plane_y,
+                                    int stride_y,
+                                    const uint8_t* plane_u,
+                                    int stride_u,
+                                    const uint8_t* plane_v,
+                                    int stride_v,
+                                    uint8_t* dst_bgra,
+                                    int dst_stride_bytes) {
+    if (width <= 0 || height <= 0 || !plane_y || !dst_bgra || dst_stride_bytes < width * 4) {
+        return false;
+    }
+    switch (static_cast<PixelFormat>(pixel_format)) {
+        case PixelFormat::I420: {
+            if (!plane_u || !plane_v) return false;
+            return libyuv::I420ToARGB(
+                       plane_y, stride_y, plane_u, stride_u, plane_v, stride_v,
+                       dst_bgra, dst_stride_bytes, width, height) == 0;
+        }
+        case PixelFormat::NV12: {
+            if (!plane_u) return false;
+            return libyuv::NV12ToARGB(
+                       plane_y, stride_y, plane_u, stride_u,
+                       dst_bgra, dst_stride_bytes, width, height) == 0;
+        }
+        case PixelFormat::BGRA: {
+            libyuv::CopyPlane(plane_y, stride_y, dst_bgra, dst_stride_bytes, width * 4, height);
+            return true;
+        }
+        case PixelFormat::RGBA: {
+            return libyuv::ABGRToARGB(
+                       plane_y, stride_y, dst_bgra, dst_stride_bytes, width, height) == 0;
+        }
+    }
+    return false;
 }
 
 }  // namespace rocc::webrtc::internal

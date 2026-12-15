@@ -28,8 +28,8 @@ inline void ToChromiumVector(std::vector<T>& vec) {
         size_t cap;
     };
     auto* a = reinterpret_cast<AppleLayout*>(&vec);
-    const size_t n = static_cast<size_t>(a->end - a->begin);
-    const size_t c = static_cast<size_t>(a->cap - a->begin);
+    const size_t n = a->begin ? static_cast<size_t>(a->end - a->begin) : 0;
+    const size_t c = a->begin ? static_cast<size_t>(a->cap - a->begin) : 0;
     auto* cr = reinterpret_cast<ChromiumLayout*>(&vec);
     cr->size = n;
     cr->cap = c;
@@ -49,11 +49,11 @@ inline void ToAppleVector(std::vector<T>& vec) {
     };
     auto* cr = reinterpret_cast<ChromiumLayout*>(&vec);
     T* b = cr->begin;
-    const size_t n = cr->size;
-    const size_t c = cr->cap;
+    const size_t n = b ? cr->size : 0;
+    const size_t c = b ? cr->cap : 0;
     auto* a = reinterpret_cast<AppleLayout*>(&vec);
-    a->end = b + n;
-    a->cap = b + c;
+    a->end = b ? (b + n) : nullptr;
+    a->cap = b ? (b + c) : nullptr;
 }
 
 }  // namespace rocc::webrtc::internal

@@ -1,6 +1,7 @@
 #if ENABLE_WIN32_UI
 
 #include "win32_window.h"
+#include <cstring>
 #include <iostream>
 
 namespace webrtc_demo {
@@ -14,6 +15,12 @@ Win32Window::Win32Window(HINSTANCE instance, int width, int height)
     : hinstance_(instance), width_(width), height_(height) {}
 
 Win32Window::~Win32Window() {
+    if (auto local = local_panel_.renderer.lock()) {
+        local->SetFrameCallback(nullptr);
+    }
+    if (auto remote = remote_panel_.renderer.lock()) {
+        remote->SetFrameCallback(nullptr);
+    }
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -76,19 +83,30 @@ int Win32Window::RunMessageLoop() {
     return static_cast<int>(msg.wParam);
 }
 
-void Win32Window::AttachLocalRenderer(rtc::scoped_refptr<VideoRenderer> local_renderer) {
+void Win32Window::AttachLocalRenderer(std::shared_ptr<VideoRenderer> local_renderer) {
     if (!local_renderer) return;
+    local_panel_.renderer = local_renderer;
 
     local_renderer->SetFrameCallback([this](const uint8_t* argb, int w, int h, size_t stride) {
+        if (!argb || w <= 0 || h <= 0) return;
         {
             std::lock_guard<std::mutex> lock(local_panel_.mutex);
             local_panel_.width = w;
             local_panel_.height = h;
-            size_t size = w * h * 4;
+            const size_t row_bytes = static_cast<size_t>(w) * 4;
+            const size_t size = row_bytes * static_cast<size_t>(h);
             if (local_panel_.buffer.size() != size) {
                 local_panel_.buffer.resize(size);
             }
-            std::memcpy(local_panel_.buffer.data(), argb, size);
+            if (stride == row_bytes) {
+                std::memcpy(local_panel_.buffer.data(), argb, size);
+            } else {
+                for (int r = 0; r < h; ++r) {
+                    std::memcpy(local_panel_.buffer.data() + static_cast<size_t>(r) * row_bytes,
+                                argb + static_cast<size_t>(r) * stride,
+                                row_bytes);
+                }
+            }
 
             // Configure top-down DIB header (negative biHeight indicates top-down ARGB)
             BITMAPINFOHEADER& bih = local_panel_.bmi.bmiHeader;
@@ -106,19 +124,30 @@ void Win32Window::AttachLocalRenderer(rtc::scoped_refptr<VideoRenderer> local_re
     });
 }
 
-void Win32Window::AttachRemoteRenderer(rtc::scoped_refptr<VideoRenderer> remote_renderer) {
+void Win32Window::AttachRemoteRenderer(std::shared_ptr<VideoRenderer> remote_renderer) {
     if (!remote_renderer) return;
+    remote_panel_.renderer = remote_renderer;
 
     remote_renderer->SetFrameCallback([this](const uint8_t* argb, int w, int h, size_t stride) {
+        if (!argb || w <= 0 || h <= 0) return;
         {
             std::lock_guard<std::mutex> lock(remote_panel_.mutex);
             remote_panel_.width = w;
             remote_panel_.height = h;
-            size_t size = w * h * 4;
+            const size_t row_bytes = static_cast<size_t>(w) * 4;
+            const size_t size = row_bytes * static_cast<size_t>(h);
             if (remote_panel_.buffer.size() != size) {
                 remote_panel_.buffer.resize(size);
             }
-            std::memcpy(remote_panel_.buffer.data(), argb, size);
+            if (stride == row_bytes) {
+                std::memcpy(remote_panel_.buffer.data(), argb, size);
+            } else {
+                for (int r = 0; r < h; ++r) {
+                    std::memcpy(remote_panel_.buffer.data() + static_cast<size_t>(r) * row_bytes,
+                                argb + static_cast<size_t>(r) * stride,
+                                row_bytes);
+                }
+            }
 
             BITMAPINFOHEADER& bih = remote_panel_.bmi.bmiHeader;
             bih.biSize = sizeof(BITMAPINFOHEADER);

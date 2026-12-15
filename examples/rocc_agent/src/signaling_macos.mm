@@ -58,13 +58,15 @@ struct MacWssClient::Impl : public std::enable_shared_from_this<MacWssClient::Im
     (void)protocol;
     auto impl = self.weakImpl.lock();
     if (!impl) return;
+    webrtc_demo::MacWssClient::OnOpenFn open_cb;
     {
         std::lock_guard<std::mutex> lock(impl->mutex);
         if (impl->closed) return;
+        open_cb = impl->on_open;
     }
     impl->ReceiveNext();
-    if (impl->on_open) {
-        impl->on_open();
+    if (open_cb) {
+        open_cb();
     }
 }
 

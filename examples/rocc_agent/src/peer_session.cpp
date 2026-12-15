@@ -155,6 +155,15 @@ public:
                 self->callbacks_.on_remote_video_track(self->remote_participant_.id, info.video_track);
             }
         }
+        if (info.audio_track) {
+            {
+                std::lock_guard<std::mutex> lock(self->state_mutex_);
+                self->remote_audio_tracks_.push_back(info.audio_track);
+            }
+            if (self->callbacks_.on_remote_audio_track) {
+                self->callbacks_.on_remote_audio_track(self->remote_participant_.id, info.audio_track);
+            }
+        }
     }
 
     void OnDataChannelStateChanged(const std::string& label, bool is_open) override {
@@ -226,21 +235,35 @@ bool PeerSession::Initialize(
         pc_cfg.ice_servers.push_back(std::move(srv));
     }
 
-    observer_ = std::make_shared<ObserverAdapter>(weak_from_this());
-    auto pc_res = sdk_client.CreatePeerConnection(pc_cfg, observer_);
+    std::shared_ptr<rocc::webrtc::PeerConnectionObserver> obs;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (closed_) return false;
+        observer_ = std::make_shared<ObserverAdapter>(weak_from_this());
+        obs = observer_;
+    }
+    auto pc_res = sdk_client.CreatePeerConnection(pc_cfg, obs);
     if (!pc_res.ok()) {
         std::cerr << "[Peer:" << remote_participant_.id << "] CreatePeerConnection failed: "
                   << pc_res.error().message << std::endl;
         return false;
     }
-    pc_ = pc_res.value();
+    auto pc = pc_res.value();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (closed_) {
+            pc->Close();
+            return false;
+        }
+        pc_ = pc;
+    }
 
     std::cout << "[Peer:" << remote_participant_.id << "] Initialized PeerConnection (polite="
               << (negotiation_.polite() ? "true" : "false")
               << ", name='" << remote_participant_.unique_name << "')" << std::endl;
 
     // Pre-negotiated ROCC heartbeat DataChannel (id=0, negotiated=true, ordered=true).
-    auto dc_err = pc_->CreateDataChannel(
+    auto dc_err = pc->CreateDataChannel(
         "heartbeat",
         rocc::webrtc::DataChannelConfig{.ordered = true, .negotiated = true, .id = 0});
     if (!dc_err.ok()) {
@@ -248,23 +271,29 @@ bool PeerSession::Initialize(
                   << dc_err.message << std::endl;
     }
 
-    auto sender_res = pc_->AddTrack(local_video_track, {"rocc_console_stream"});
+    auto sender_res = pc->AddTrack(local_video_track, {"rocc_console_stream"});
     if (!sender_res.ok()) {
         std::cerr << "[Peer:" << remote_participant_.id << "] AddTrack failed: "
                   << sender_res.error().message << std::endl;
         return false;
     }
-    video_sender_ = sender_res.value();
-    ConfigureVideoTransceiver(video_sender_);
+    auto vsender = sender_res.value();
+    ConfigureVideoTransceiver(vsender);
 
+    std::shared_ptr<rocc::webrtc::RtpSender> asender;
     if (local_audio_track) {
-        auto audio_res = pc_->AddTrack(local_audio_track, {"rocc_console_stream"});
+        auto audio_res = pc->AddTrack(local_audio_track, {"rocc_console_stream"});
         if (!audio_res.ok()) {
             std::cerr << "[Peer:" << remote_participant_.id << "] Audio AddTrack warning: "
                       << audio_res.error().message << std::endl;
         } else {
-            audio_sender_ = audio_res.value();
+            asender = audio_res.value();
         }
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        video_sender_ = std::move(vsender);
+        audio_sender_ = std::move(asender);
     }
 
     if (initiate_offer) {
@@ -376,6 +405,7 @@ void PeerSession::Close() {
         video_sender_.reset();
         audio_sender_.reset();
         remote_video_tracks_.clear();
+        remote_audio_tracks_.clear();
         observer_.reset();
     }
     if (pc) {
@@ -440,6 +470,7 @@ void PeerSession::ApplyRemoteDescription(rocc::SdpMessagePayload sdp) {
                       << "] SetRemoteDescription failed: " << error.message << std::endl;
             std::lock_guard<std::mutex> lock(self->state_mutex_);
             self->negotiation_.ResetIgnoreOffer();
+            self->negotiation_.ClearRemoteAnswerPending();
             return;
         }
         self->DrainPendingIceCandidates();
@@ -513,12 +544,16 @@ void PeerSession::CreateAndSendOffer() {
     pc->CreateOffer([weak_self, pc](rocc::webrtc::Result<rocc::webrtc::SessionDescription> res) {
         auto self = weak_self.lock();
         if (!self) return;
-        {
+        if (self->closed_) {
             std::lock_guard<std::mutex> lock(self->state_mutex_);
             self->negotiation_.EndCreateOffer();
+            return;
         }
-        if (self->closed_) return;
         if (!res.ok()) {
+            {
+                std::lock_guard<std::mutex> lock(self->state_mutex_);
+                self->negotiation_.EndCreateOffer();
+            }
             std::cerr << "[Peer:" << self->remote_participant_.id << "] CreateOffer failed: "
                       << res.error().message << std::endl;
             return;
@@ -528,7 +563,12 @@ void PeerSession::CreateAndSendOffer() {
             desc,
             [weak_self, sdp_str = desc.sdp](const rocc::webrtc::Error& set_err) {
                 auto s = weak_self.lock();
-                if (!s || s->closed_) return;
+                if (!s) return;
+                {
+                    std::lock_guard<std::mutex> lock(s->state_mutex_);
+                    s->negotiation_.EndCreateOffer();
+                }
+                if (s->closed_) return;
                 if (!set_err.ok()) {
                     std::cerr << "[Peer:" << s->remote_participant_.id
                               << "] SetLocalDescription(offer) failed: "
@@ -656,6 +696,10 @@ void PeerSession::CollectStats() {
         out.current_rtt_ms = stats.current_rtt_ms;
         out.available_outgoing_bitrate_bps = stats.available_outgoing_bitrate_bps;
         out.packets_lost = stats.packets_lost;
+        out.audio_bytes_sent = stats.audio_bytes_sent;
+        out.audio_packets_sent = stats.audio_packets_sent;
+        out.audio_bytes_received = stats.audio_bytes_received;
+        out.audio_packets_received = stats.audio_packets_received;
         self->callbacks_.on_stats(out);
     });
 }

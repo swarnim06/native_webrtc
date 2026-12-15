@@ -9,9 +9,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const ROOT_DIR = path.resolve(__dirname, '..');
 
-const FALLBACK_PLAYWRIGHT_ENV =
-    '/Users/swarnim/Datasource/github/philips-internals/rocc-media-client-sdk/playwright-test/tests/.env';
-
 function parseEnvFile(filePath) {
     if (!fs.existsSync(filePath)) return false;
     const content = fs.readFileSync(filePath, 'utf8');
@@ -41,7 +38,9 @@ export function loadRoccDotEnv() {
     const repoRootEnv = path.resolve(ROOT_DIR, '..', '..', '.env');
     if (parseEnvFile(localEnv)) loadedFrom.push(localEnv);
     if (parseEnvFile(repoRootEnv)) loadedFrom.push(repoRootEnv);
-    if (parseEnvFile(FALLBACK_PLAYWRIGHT_ENV)) loadedFrom.push(FALLBACK_PLAYWRIGHT_ENV);
+    if (process.env.ROCC_ENV_FILE && parseEnvFile(process.env.ROCC_ENV_FILE)) {
+        loadedFrom.push(process.env.ROCC_ENV_FILE);
+    }
     return loadedFrom;
 }
 

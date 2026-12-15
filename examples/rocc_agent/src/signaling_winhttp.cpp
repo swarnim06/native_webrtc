@@ -249,6 +249,11 @@ void WinHttpWsClient::Impl::Run() {
             buf_type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
             buf_type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE ||
             buf_type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
+            constexpr size_t kMaxWinHttpMessageBytes = 4 * 1024 * 1024;
+            if (message_acc.size() + bytes_read > kMaxWinHttpMessageBytes) {
+                NotifyClose(1009, "Message too big", "WinHTTP incoming message exceeds 4MB limit");
+                return;
+            }
             message_acc.append(chunk.data(), bytes_read);
             if (buf_type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
                 buf_type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
@@ -306,6 +311,7 @@ void WinHttpWsClient::Start() {
 }
 
 void WinHttpWsClient::SendText(const std::string& text) {
+    std::lock_guard<std::mutex> send_lock(impl_->send_mutex);
     HINTERNET ws = nullptr;
     {
         std::lock_guard<std::mutex> lock(impl_->handle_mutex);
@@ -313,7 +319,6 @@ void WinHttpWsClient::SendText(const std::string& text) {
         ws = impl_->h_websocket;
     }
 
-    std::lock_guard<std::mutex> send_lock(impl_->send_mutex);
     DWORD err = WinHttpWebSocketSend(
         ws,
         WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
@@ -342,6 +347,7 @@ void WinHttpWsClient::Close(int code, const std::string& reason) {
             reason.empty() ? nullptr : const_cast<char*>(reason.data()),
             static_cast<DWORD>(reason.size()));
     }
+    std::lock_guard<std::mutex> send_lock(impl_->send_mutex);
     impl_->CloseHandles();
 }
 

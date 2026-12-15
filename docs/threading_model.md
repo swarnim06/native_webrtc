@@ -1,7 +1,7 @@
 # Threading Model (`rocc-webrtc-sdk`)
 
 ## 1. Execution Contexts
-`FactoryManager` (`native_bridge.cpp`) creates two `webrtc::Thread` instances per `WebRtcClient`:
+On Windows/Linux, `FactoryManager` (`native_bridge.cpp`) creates dedicated `webrtc::Thread` instances per `WebRtcClient` (`rocc_webrtc_net`, `rocc_webrtc_wrk`, `rocc_webrtc_sig`); on macOS, `RTCPeerConnectionFactory` owns the corresponding network, worker, and signaling threads:
 1. **`rocc_webrtc_net` (`network_thread`)**: socket I/O, ICE connectivity checks, DTLS, SRTP, SCTP.
 2. **`rocc_webrtc_sig` (`signaling_thread`)**: PeerConnection state machine, SDP offer/answer generation, `PeerConnectionObserver` notifications, and `DataChannelObserver` callbacks.
 

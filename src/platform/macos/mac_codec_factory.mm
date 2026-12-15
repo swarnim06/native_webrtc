@@ -1,6 +1,24 @@
 #include "platform/macos/mac_codec_factory.h"
+#include "adapters/libwebrtc/native_internal_handles.h"
+#include "rocc/webrtc/peer/rtp_sender.h"
+#include "rocc/webrtc/webrtc_error.h"
 
 #import <Foundation/Foundation.h>
+#include "api/audio_codecs/builtin_audio_decoder_factory.h"
+#include "api/audio_codecs/builtin_audio_encoder_factory.h"
+#include "api/video_codecs/builtin_video_decoder_factory.h"
+#include "api/video_codecs/builtin_video_encoder_factory.h"
+#import "sdk/objc/api/peerconnection/RTCMediaStreamTrack.h"
+#import "sdk/objc/api/peerconnection/RTCPeerConnectionFactory+Native.h"
+#import "sdk/objc/api/peerconnection/RTCPeerConnectionFactory+Private.h"
+#import "sdk/objc/api/peerconnection/RTCRtpCapabilities.h"
+#import "sdk/objc/api/peerconnection/RTCRtpCodecCapability.h"
+#import "sdk/objc/api/peerconnection/RTCRtpEncodingParameters.h"
+#import "sdk/objc/api/peerconnection/RTCRtpParameters.h"
+#import "sdk/objc/api/peerconnection/RTCRtpSender+Private.h"
+#import "sdk/objc/api/peerconnection/RTCRtpSender.h"
+#import "sdk/objc/api/peerconnection/RTCRtpTransceiver+Private.h"
+#import "sdk/objc/api/peerconnection/RTCRtpTransceiver.h"
 #import "sdk/objc/components/video_codec/RTCDefaultVideoDecoderFactory.h"
 #import "sdk/objc/components/video_codec/RTCDefaultVideoEncoderFactory.h"
 #include "sdk/objc/native/api/video_decoder_factory.h"
@@ -139,6 +157,215 @@ std::unique_ptr<::webrtc::VideoEncoderFactory> CreateMacVideoEncoderFactory(
 
 std::unique_ptr<::webrtc::VideoDecoderFactory> CreateMacVideoDecoderFactory() {
     return ::webrtc::ObjCToNativeVideoDecoderFactory([[RTCDefaultVideoDecoderFactory alloc] init]);
+}
+
+bool CreateMacPeerConnectionFactory(RoccNativeFactory* out_factory,
+                                    bool enable_video,
+                                    bool prefer_hw_codecs) {
+    if (!out_factory) return false;
+    @autoreleasepool {
+        std::unique_ptr<::webrtc::VideoEncoderFactory> video_enc;
+        std::unique_ptr<::webrtc::VideoDecoderFactory> video_dec;
+        if (enable_video) {
+            if (prefer_hw_codecs) {
+                video_enc = CreateMacVideoEncoderFactory(true);
+                video_dec = CreateMacVideoDecoderFactory();
+            } else {
+                video_enc = ::webrtc::CreateBuiltinVideoEncoderFactory();
+                video_dec = ::webrtc::CreateBuiltinVideoDecoderFactory();
+            }
+        }
+        ::webrtc::scoped_refptr<::webrtc::AudioProcessing> apm =
+            out_factory->adm ? CreateSdkAudioProcessing() : nullptr;
+        RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory = [[RTC_OBJC_TYPE(RTCPeerConnectionFactory) alloc]
+            initWithNativeAudioEncoderFactory: ::webrtc::CreateBuiltinAudioEncoderFactory()
+                    nativeAudioDecoderFactory: ::webrtc::CreateBuiltinAudioDecoderFactory()
+                    nativeVideoEncoderFactory:std::move(video_enc)
+                    nativeVideoDecoderFactory:std::move(video_dec)
+                            audioDeviceModule:out_factory->adm.get()
+                        audioProcessingModule:std::move(apm)];
+        if (!objcFactory || !objcFactory.nativeFactory) {
+            return false;
+        }
+        out_factory->factory = objcFactory.nativeFactory;
+        out_factory->objc_factory = (__bridge_retained void*)objcFactory;
+        out_factory->worker_thread_raw = objcFactory.workerThread;
+        if (auto* net = objcFactory.networkThread) net->BlockingCall([] {});
+        if (auto* wrk = objcFactory.workerThread) wrk->BlockingCall([] {});
+        if (auto* sig = objcFactory.signalingThread) sig->BlockingCall([] {});
+        return true;
+    }
+}
+
+void DestroyMacPeerConnectionFactory(RoccNativeFactory* factory) {
+    if (!factory) return;
+    @autoreleasepool {
+        RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
+            (__bridge_transfer RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)factory->objc_factory;
+        factory->objc_factory = nullptr;
+        if (factory->adm) {
+            if (objcFactory && objcFactory.workerThread) {
+                objcFactory.workerThread->BlockingCall([&] { (void)factory->adm->Terminate(); });
+            } else {
+                (void)factory->adm->Terminate();
+            }
+            factory->adm = nullptr;
+        }
+        if (objcFactory && objcFactory.signalingThread) {
+            objcFactory.signalingThread->BlockingCall([] {});
+        }
+        if (objcFactory && objcFactory.workerThread) {
+            objcFactory.workerThread->BlockingCall([] {});
+        }
+        if (objcFactory && objcFactory.networkThread) {
+            objcFactory.networkThread->BlockingCall([] {});
+        }
+        objcFactory = nil;
+    }
+}
+
+int MacSetTransceiverCodecPreferences(void* objc_factory,
+                                      ::webrtc::RtpTransceiverInterface* transceiver,
+                                      const char* const* codec_names,
+                                      size_t count,
+                                      char* err_buf,
+                                      size_t err_cap) {
+    if (!objc_factory || !transceiver) {
+        WriteNativeErr(err_buf, err_cap, "Transceiver or factory is null");
+        return static_cast<int>(ErrorCode::InvalidState);
+    }
+    if (!codec_names || count == 0) {
+        WriteNativeErr(err_buf, err_cap, "Codec preference list must not be empty");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    @autoreleasepool {
+        auto canonicalCodec = ^NSString*(NSString* name) {
+            NSString* upper = [name uppercaseString];
+            return [upper isEqualToString:@"HEVC"] ? @"H265" : upper;
+        };
+        NSMutableArray<NSString*>* wanted = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            if (codec_names[i] && codec_names[i][0] != '\0') {
+                NSString* s = [NSString stringWithUTF8String:codec_names[i]];
+                if (s.length > 0) {
+                    [wanted addObject:canonicalCodec(s)];
+                }
+            }
+        }
+        if (wanted.count == 0) {
+            WriteNativeErr(err_buf, err_cap, "Codec preference names must not be empty");
+            return static_cast<int>(ErrorCode::InvalidArgument);
+        }
+
+        RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
+            (__bridge RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)objc_factory;
+        NSString* kind = (transceiver->media_type() == ::webrtc::MediaType::AUDIO)
+            ? kRTCMediaStreamTrackKindAudio
+            : kRTCMediaStreamTrackKindVideo;
+        RTC_OBJC_TYPE(RTCRtpCapabilities)* caps = [objcFactory rtpSenderCapabilitiesForKind:kind];
+        NSArray<RTC_OBJC_TYPE(RTCRtpCodecCapability)*>* codecs = caps.codecs;
+
+        auto rankCodec = ^NSUInteger(NSString* name) {
+            NSString* upper = canonicalCodec(name);
+            NSUInteger idx = [wanted indexOfObject:upper];
+            return (idx == NSNotFound) ? wanted.count : idx;
+        };
+
+        BOOL foundAny = NO;
+        for (RTC_OBJC_TYPE(RTCRtpCodecCapability)* cap in codecs) {
+            if (rankCodec(cap.name) < wanted.count) {
+                foundAny = YES;
+                break;
+            }
+        }
+        if (!foundAny) {
+            WriteNativeErr(err_buf, err_cap, "No matching codec found in sender capabilities");
+            return static_cast<int>(ErrorCode::InvalidArgument);
+        }
+
+        NSArray<RTC_OBJC_TYPE(RTCRtpCodecCapability)*>* sorted = [codecs
+            sortedArrayWithOptions:NSSortStable
+                   usingComparator:^NSComparisonResult(
+                       RTC_OBJC_TYPE(RTCRtpCodecCapability)* a,
+                       RTC_OBJC_TYPE(RTCRtpCodecCapability)* b) {
+                       const NSUInteger ra = rankCodec(a.name);
+                       const NSUInteger rb = rankCodec(b.name);
+                       if (ra < rb) return NSOrderedAscending;
+                       if (ra > rb) return NSOrderedDescending;
+                       return NSOrderedSame;
+                   }];
+
+        RTC_OBJC_TYPE(RTCRtpTransceiver)* objcTx = [[RTC_OBJC_TYPE(RTCRtpTransceiver) alloc]
+                 initWithFactory:objcFactory
+            nativeRtpTransceiver: ::webrtc::scoped_refptr<::webrtc::RtpTransceiverInterface>(transceiver)];
+        NSError* nsErr = nil;
+        if (![objcTx setCodecPreferences:sorted error:&nsErr]) {
+            WriteNativeErr(err_buf,
+                           err_cap,
+                           nsErr ? [[nsErr localizedDescription] UTF8String]
+                                 : "RTCRtpTransceiver setCodecPreferences failed");
+            return static_cast<int>(ErrorCode::OperationFailed);
+        }
+        return 0;
+    }
+}
+
+int MacSetSenderEncodingConfig(void* objc_factory,
+                               ::webrtc::RtpSenderInterface* sender,
+                               int max_bitrate_bps,
+                               int min_bitrate_bps,
+                               double max_framerate,
+                               bool active,
+                               int degradation_pref,
+                               char* err_buf,
+                               size_t err_cap) {
+    if (!objc_factory || !sender) {
+        WriteNativeErr(err_buf, err_cap, "Sender or factory is null");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    @autoreleasepool {
+        RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
+            (__bridge RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)objc_factory;
+        RTC_OBJC_TYPE(RTCRtpSender)* objcSender = [[RTC_OBJC_TYPE(RTCRtpSender) alloc]
+            initWithFactory:objcFactory
+            nativeRtpSender: ::webrtc::scoped_refptr<::webrtc::RtpSenderInterface>(sender)];
+        RTC_OBJC_TYPE(RTCRtpParameters)* params = objcSender.parameters;
+        if (!params) {
+            WriteNativeErr(err_buf, err_cap, "RtpSender::parameters returned null");
+            return static_cast<int>(ErrorCode::OperationFailed);
+        }
+
+        NSMutableArray<RTC_OBJC_TYPE(RTCRtpEncodingParameters)*>* encodings =
+            params.encodings ? [params.encodings mutableCopy] : [NSMutableArray array];
+        if (encodings.count == 0) {
+            [encodings addObject:[[RTC_OBJC_TYPE(RTCRtpEncodingParameters) alloc] init]];
+        }
+        RTC_OBJC_TYPE(RTCRtpEncodingParameters)* enc = encodings[0];
+        enc.isActive = active ? YES : NO;
+        enc.maxBitrateBps = (max_bitrate_bps > 0) ? @(max_bitrate_bps) : nil;
+        enc.minBitrateBps = (min_bitrate_bps > 0) ? @(min_bitrate_bps) : nil;
+        enc.maxFramerate = (max_framerate > 0.0) ? @(max_framerate) : nil;
+        params.encodings = encodings;
+
+        RTCDegradationPreference mappedDeg = RTCDegradationPreferenceMaintainResolution;
+        switch (static_cast<DegradationPreference>(degradation_pref)) {
+            case DegradationPreference::Disabled:
+                mappedDeg = RTCDegradationPreferenceDisabled;
+                break;
+            case DegradationPreference::MaintainFramerate:
+                mappedDeg = RTCDegradationPreferenceMaintainFramerate;
+                break;
+            case DegradationPreference::MaintainResolution:
+                mappedDeg = RTCDegradationPreferenceMaintainResolution;
+                break;
+            case DegradationPreference::Balanced:
+                mappedDeg = RTCDegradationPreferenceBalanced;
+                break;
+        }
+        params.degradationPreference = @(mappedDeg);
+        objcSender.parameters = params;
+        return 0;
+    }
 }
 
 }  // namespace rocc::webrtc::internal

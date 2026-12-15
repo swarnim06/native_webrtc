@@ -200,6 +200,11 @@ void TestPerfectNegotiationState() {
         "answer", rocc::webrtc::SignalingState::HaveLocalOffer);
     EXPECT_EQ(d_ans, webrtc_demo::IncomingSdpDecision::ApplyRemoteAnswer);
     EXPECT_TRUE(impolite.is_setting_remote_answer_pending());
+    impolite.ClearRemoteAnswerPending();
+    EXPECT_FALSE(impolite.is_setting_remote_answer_pending());
+    d_ans = impolite.EvaluateIncomingSdp(
+        "answer", rocc::webrtc::SignalingState::HaveLocalOffer);
+    EXPECT_EQ(d_ans, webrtc_demo::IncomingSdpDecision::ApplyRemoteAnswer);
     impolite.OnRemoteDescriptionApplied();
     EXPECT_FALSE(impolite.is_setting_remote_answer_pending());
     EXPECT_TRUE(impolite.has_remote_description());

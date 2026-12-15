@@ -2,7 +2,7 @@
 
 ## 1. Ownership Hierarchy
 - Consumer owns `std::unique_ptr<WebRtcClient>` via `WebRtcClient::Create(config)`.
-- `WebRtcClient::CreatePeerConnection(...)` returns `Result<std::shared_ptr<PeerConnection>>` while `SdkContext` retains only `std::weak_ptr<PeerConnection>`.
+- `WebRtcClient::CreatePeerConnection(...)` returns `Result<std::shared_ptr<PeerConnection>>` while `WebRtcClient::Impl` retains only `std::weak_ptr<PeerConnection>`.
 - `PeerConnection` stores its `PeerConnectionObserver` as a `std::weak_ptr<PeerConnectionObserver>`.
 
 ## 2. Cancellation & Destruction Guarantees

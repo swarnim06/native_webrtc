@@ -7,6 +7,7 @@ namespace rocc::webrtc {
 namespace {
 
 void OnNativeVideoFrame(void* ctx,
+                        int pixel_format,
                         int width,
                         int height,
                         int rotation_deg,
@@ -38,7 +39,8 @@ public:
         }
     }
 
-    void HandleFrame(int width,
+    void HandleFrame(int pixel_format,
+                     int width,
                      int height,
                      int rotation_deg,
                      int64_t timestamp_us,
@@ -48,34 +50,70 @@ public:
                      int su,
                      const uint8_t* v,
                      int sv) {
-        if (width <= 0 || height <= 0 || !y || !u || !v) return;
-        VideoFrame frame = VideoFrame::CreateI420(width, height, timestamp_us);
-        if (!frame.IsValid()) return;
-        frame.rotation = static_cast<VideoRotation>(rotation_deg);
+        if (width <= 0 || height <= 0 || !y || !u || sy <= 0 || su <= 0) return;
 
-        const int uv_width = (width + 1) / 2;
-        const int uv_height = (height + 1) / 2;
-        uint8_t* dst_y = frame.MutablePlaneY();
-        uint8_t* dst_u = frame.MutablePlaneU();
-        uint8_t* dst_v = frame.MutablePlaneV();
-        for (int row = 0; row < height; ++row) {
-            std::memcpy(dst_y + row * frame.stride_y, y + row * sy, static_cast<size_t>(width));
-        }
-        for (int row = 0; row < uv_height; ++row) {
-            std::memcpy(dst_u + row * frame.stride_u, u + row * su, static_cast<size_t>(uv_width));
-            std::memcpy(dst_v + row * frame.stride_v, v + row * sv, static_cast<size_t>(uv_width));
+        VideoFrame frame;
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            const auto fmt = static_cast<PixelFormat>(pixel_format);
+            if (fmt == PixelFormat::NV12) {
+                scratch_frame_.PrepareNV12(width, height, timestamp_us);
+                if (!scratch_frame_.IsValid()) return;
+                scratch_frame_.rotation = static_cast<VideoRotation>(rotation_deg);
+                const int uv_width_bytes = ((width + 1) / 2) * 2;
+                const int uv_height = (height + 1) / 2;
+                uint8_t* dst_y = scratch_frame_.MutablePlaneY();
+                uint8_t* dst_uv = scratch_frame_.MutablePlaneU();
+                for (int row = 0; row < height; ++row) {
+                    std::memcpy(dst_y + row * scratch_frame_.stride_y,
+                                y + row * sy,
+                                static_cast<size_t>(width));
+                }
+                for (int row = 0; row < uv_height; ++row) {
+                    std::memcpy(dst_uv + row * scratch_frame_.stride_u,
+                                u + row * su,
+                                static_cast<size_t>(uv_width_bytes));
+                }
+            } else {
+                if (!v || sv <= 0) return;
+                scratch_frame_.PrepareI420(width, height, timestamp_us);
+                if (!scratch_frame_.IsValid()) return;
+                scratch_frame_.rotation = static_cast<VideoRotation>(rotation_deg);
+                const int uv_width = (width + 1) / 2;
+                const int uv_height = (height + 1) / 2;
+                uint8_t* dst_y = scratch_frame_.MutablePlaneY();
+                uint8_t* dst_u = scratch_frame_.MutablePlaneU();
+                uint8_t* dst_v = scratch_frame_.MutablePlaneV();
+                for (int row = 0; row < height; ++row) {
+                    std::memcpy(dst_y + row * scratch_frame_.stride_y,
+                                y + row * sy,
+                                static_cast<size_t>(width));
+                }
+                for (int row = 0; row < uv_height; ++row) {
+                    std::memcpy(dst_u + row * scratch_frame_.stride_u,
+                                u + row * su,
+                                static_cast<size_t>(uv_width));
+                    std::memcpy(dst_v + row * scratch_frame_.stride_v,
+                                v + row * sv,
+                                static_cast<size_t>(uv_width));
+                }
+            }
+            frame = scratch_frame_;
         }
 
         sinks_.Dispatch([&frame](VideoSink& sink) { sink.OnFrame(frame); });
     }
 
     internal::RoccNativeTrack* native_track_{nullptr};
+    std::mutex frame_mutex_;
+    VideoFrame scratch_frame_;
     internal::WeakSinkList<VideoSink> sinks_;
 };
 
 namespace {
 
 void OnNativeVideoFrame(void* ctx,
+                        int pixel_format,
                         int width,
                         int height,
                         int rotation_deg,
@@ -87,7 +125,8 @@ void OnNativeVideoFrame(void* ctx,
                         const uint8_t* v,
                         int sv) {
     if (auto* impl = static_cast<VideoTrack::Impl*>(ctx)) {
-        impl->HandleFrame(width, height, rotation_deg, timestamp_us, y, sy, u, su, v, sv);
+        impl->HandleFrame(
+            pixel_format, width, height, rotation_deg, timestamp_us, y, sy, u, su, v, sv);
     }
 }
 

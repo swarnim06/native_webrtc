@@ -106,6 +106,7 @@ using NativeAudioDeviceFn = void (*)(void* ctx, const NativeAudioDeviceItem* ite
 
 struct NativePcCallbacks {
     void* user_data{nullptr};
+    void (*release_user_data)(void* user_data){nullptr};
     void (*on_signaling_state)(void* user_data, int state){nullptr};
     void (*on_ice_connection_state)(void* user_data, int state){nullptr};
     void (*on_ice_gathering_state)(void* user_data, int state){nullptr};
@@ -133,6 +134,7 @@ using NativeCompletionFn = void (*)(void* ctx, int err_code, const char* err_msg
 using NativeLogFn = void (*)(void* ctx, int level, const char* msg);
 using NativeStringItemFn = void (*)(void* ctx, const char* item);
 using NativeVideoFrameFn = void (*)(void* ctx,
+                                    int pixel_format,
                                     int width,
                                     int height,
                                     int rotation_deg,
@@ -210,11 +212,6 @@ ROCC_NATIVE_API int NativePc_AddIceCandidate(RoccNativePc* pc,
                                              char* err_buf,
                                              size_t err_cap);
 ROCC_NATIVE_API int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap);
-ROCC_NATIVE_API int NativePc_CreateDataChannel(RoccNativePc* pc,
-                                               const char* label,
-                                               bool ordered,
-                                               char* err_buf,
-                                               size_t err_cap);
 ROCC_NATIVE_API int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
                                                          const char* label,
                                                          bool ordered,
@@ -226,8 +223,10 @@ ROCC_NATIVE_API int NativePc_SendData(RoccNativePc* pc,
                                       const char* label,
                                       const char* data,
                                       size_t len,
+                                      bool binary,
                                       char* err_buf,
                                       size_t err_cap);
+ROCC_NATIVE_API int64_t NativePc_DataChannelBufferedAmount(RoccNativePc* pc, const char* label);
 ROCC_NATIVE_API void NativePc_GetStatsSummary(RoccNativePc* pc,
                                               NativeStatsSummaryFn cb,
                                               void* ctx);
@@ -384,5 +383,18 @@ ROCC_NATIVE_API int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver*
                                                           size_t err_cap);
 ROCC_NATIVE_API ::webrtc::RtpTransceiverInterface* NativeTransceiver_Raw(
     RoccNativeTransceiver* tx);
+
+// VideoFrame conversion (SIMD via libyuv)
+ROCC_NATIVE_API bool NativeVideoFrame_ConvertToBgra(int pixel_format,
+                                                    int width,
+                                                    int height,
+                                                    const uint8_t* plane_y,
+                                                    int stride_y,
+                                                    const uint8_t* plane_u,
+                                                    int stride_u,
+                                                    const uint8_t* plane_v,
+                                                    int stride_v,
+                                                    uint8_t* dst_bgra,
+                                                    int dst_stride_bytes);
 
 }  // namespace rocc::webrtc::internal

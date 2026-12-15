@@ -49,14 +49,18 @@ const OPTS = parseCliArgs();
 const LOCAL_JWT_SECRET = crypto.randomBytes(32);
 
 function findNativeBinary() {
+    const repoRoot = path.resolve(ROOT_DIR, '..', '..');
     const candidates = process.platform === 'win32'
         ? [
               path.join(ROOT_DIR, 'build', 'Release', 'NativeWebRtcClient.exe'),
               path.join(ROOT_DIR, 'build', 'Debug', 'NativeWebRtcClient.exe'),
-              path.join(ROOT_DIR, 'build', 'NativeWebRtcClient.exe')
+              path.join(ROOT_DIR, 'build', 'NativeWebRtcClient.exe'),
+              path.join(repoRoot, 'build', 'windows-x64-release', 'examples', 'rocc_agent', 'Release', 'NativeWebRtcClient.exe')
           ]
         : [
-              path.join(ROOT_DIR, 'build', 'NativeWebRtcClient')
+              path.join(ROOT_DIR, 'build', 'NativeWebRtcClient'),
+              path.join(repoRoot, 'build', 'macos-release', 'examples', 'rocc_agent', 'NativeWebRtcClient'),
+              path.join(repoRoot, 'build', 'linux-x64-release', 'examples', 'rocc_agent', 'NativeWebRtcClient')
           ];
     for (const p of candidates) {
         if (fs.existsSync(p)) return p;
@@ -135,7 +139,7 @@ function feedNativeOutput(stream, chunk) {
                 nativeState.sdkVersion = sdkMatch[1];
                 broadcastSse('status', getNativeStatusSummary());
             }
-            const statsMatch = line.match(/\[Stats:[^\]]+\].*?\bimpl=([^\s]+)(?:\s+hw=([01]))?/);
+            const statsMatch = line.match(/\[Stats:[^\]]+\].*?\bimpl=(.+?)(?:\s+hw=([01]))?\s*$/);
             if (statsMatch) {
                 const nextImpl = statsMatch[1] === '?' ? '' : statsMatch[1];
                 const nextHw = statsMatch[2] === '1' ? true : (statsMatch[2] === '0' ? false : null);
@@ -361,7 +365,12 @@ class WebSocketConnection {
     }
 
     handleData(chunk) {
-        this.buffer = Buffer.concat([this.buffer, chunk]);
+        const kMaxWsFrameBytes = 16 * 1024 * 1024;
+        if (this.buffer.length + chunk.length > kMaxWsFrameBytes) {
+            this.close(1009, 'Frame buffer limit exceeded');
+            return;
+        }
+        this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
         while (this.buffer.length >= 2) {
             const b0 = this.buffer[0];
             const b1 = this.buffer[1];
@@ -378,8 +387,16 @@ class WebSocketConnection {
             } else if (len === 127) {
                 if (this.buffer.length < offset + 8) return;
                 const bigLen = this.buffer.readBigUInt64BE(offset);
+                if (bigLen > BigInt(kMaxWsFrameBytes)) {
+                    this.close(1009, 'Frame too large');
+                    return;
+                }
                 len = Number(bigLen);
                 offset += 8;
+            }
+            if (len > kMaxWsFrameBytes) {
+                this.close(1009, 'Frame too large');
+                return;
             }
 
             if (masked) {
@@ -426,13 +443,23 @@ class WebSocketConnection {
                 } else {
                     this.fragmentedOpcode = opcode;
                     this.fragmentChunks = [payload];
+                    this.fragmentBytes = payload.length;
                 }
             } else if (opcode === 0x0 && this.fragmentedOpcode !== null) {
+                this.fragmentBytes = (this.fragmentBytes || 0) + payload.length;
+                if (this.fragmentBytes > kMaxWsFrameBytes) {
+                    this.fragmentedOpcode = null;
+                    this.fragmentChunks = [];
+                    this.fragmentBytes = 0;
+                    this.close(1009, 'Fragmented message too large');
+                    return;
+                }
                 this.fragmentChunks.push(payload);
                 if (fin) {
                     const combined = Buffer.concat(this.fragmentChunks).toString('utf8');
                     this.fragmentedOpcode = null;
                     this.fragmentChunks = [];
+                    this.fragmentBytes = 0;
                     if (this.onMessage) this.onMessage(combined);
                 }
             }
@@ -525,7 +552,14 @@ function readJsonBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    let reqUrl;
+    try {
+        reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('Bad Request');
+        return;
+    }
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -855,7 +889,14 @@ function handleWsOriginProxy(req, clientSocket, reqUrl) {
 }
 
 server.on('upgrade', (req, socket) => {
-    const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    let reqUrl;
+    try {
+        reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+    }
     if (reqUrl.pathname === '/proxy') {
         handleWsOriginProxy(req, socket, reqUrl);
         return;

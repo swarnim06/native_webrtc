@@ -96,43 +96,58 @@ void HandleNativeCompletion(void* raw_ctx, int err_code, const char* err_msg) {
                                         err_msg ? err_msg : "Operation failed"));
 }
 
+void ReleaseObserverStateHolder(void* raw_holder) {
+    delete static_cast<std::shared_ptr<ObserverState>*>(raw_holder);
+}
+
+ObserverState* UnwrapObserverState(void* raw_holder) {
+    if (!raw_holder) return nullptr;
+    return static_cast<std::shared_ptr<ObserverState>*>(raw_holder)->get();
+}
+
 void OnNativeSignalingState(void* user_data, int s) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     const auto mapped = static_cast<SignalingState>(s);
     state->signaling_state.store(mapped, std::memory_order_release);
     if (auto obs = state->LockObserver()) obs->OnSignalingStateChanged(mapped);
 }
 
 void OnNativeIceConnectionState(void* user_data, int s) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     const auto mapped = static_cast<IceConnectionState>(s);
     state->ice_connection_state.store(mapped, std::memory_order_release);
     if (auto obs = state->LockObserver()) obs->OnIceConnectionStateChanged(mapped);
 }
 
 void OnNativeIceGatheringState(void* user_data, int s) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     const auto mapped = static_cast<IceGatheringState>(s);
     state->ice_gathering_state.store(mapped, std::memory_order_release);
     if (auto obs = state->LockObserver()) obs->OnIceGatheringStateChanged(mapped);
 }
 
 void OnNativeConnectionState(void* user_data, int s) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     const auto mapped = static_cast<PeerConnectionState>(s);
     state->connection_state.store(mapped, std::memory_order_release);
     if (auto obs = state->LockObserver()) obs->OnConnectionStateChanged(mapped);
 }
 
 void OnNativeIceCandidate(void* user_data, const char* mid, int mline, const char* cand) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     if (auto obs = state->LockObserver()) {
         obs->OnIceCandidate(IceCandidate{mid ? mid : "", mline, cand ? cand : ""});
     }
 }
 
 void OnNativeRenegotiationNeeded(void* user_data) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     if (auto obs = state->LockObserver()) obs->OnRenegotiationNeeded();
 }
 
@@ -143,8 +158,8 @@ void OnNativeTrack(void* user_data,
                    internal::RoccNativeTrack* track,
                    internal::RoccNativeReceiver* receiver,
                    internal::RoccNativeTransceiver* transceiver) {
-    auto* state = static_cast<ObserverState*>(user_data);
-    auto obs = state->LockObserver();
+    auto* state = UnwrapObserverState(user_data);
+    auto obs = state ? state->LockObserver() : nullptr;
     if (!obs) {
         if (track) internal::NativeTrack_Destroy(track);
         if (receiver) internal::NativeReceiver_Destroy(receiver);
@@ -196,14 +211,16 @@ void CollectWrappedItem(void* ctx, NativeT* native_item) {
 }
 
 void OnNativeDcState(void* user_data, const char* label, bool is_open) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     if (auto obs = state->LockObserver()) {
         obs->OnDataChannelStateChanged(label ? label : "", is_open);
     }
 }
 
 void OnNativeDcMessage(void* user_data, const char* label, const char* data, size_t len) {
-    auto* state = static_cast<ObserverState*>(user_data);
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
     if (auto obs = state->LockObserver()) {
         obs->OnDataChannelMessage(label ? label : "", std::string(data ? data : "", len));
     }
@@ -249,8 +266,11 @@ Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
     auto state = std::make_shared<ObserverState>();
     state->observer = observer;
 
+    auto* state_holder = new std::shared_ptr<ObserverState>(state);
+
     internal::NativePcCallbacks cbs;
-    cbs.user_data = state.get();
+    cbs.user_data = state_holder;
+    cbs.release_user_data = &ReleaseObserverStateHolder;
     cbs.on_signaling_state = &OnNativeSignalingState;
     cbs.on_ice_connection_state = &OnNativeIceConnectionState;
     cbs.on_ice_gathering_state = &OnNativeIceGatheringState;
@@ -286,6 +306,7 @@ Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
     internal::RoccNativePc* native_pc =
         internal::NativePc_Create(factory, &native_cfg, &cbs, &err_code, err_buf, sizeof(err_buf));
     if (!native_pc) {
+        delete state_holder;
         return Result<std::shared_ptr<PeerConnection>>::Err(
             static_cast<ErrorCode>(err_code ? err_code : static_cast<int>(ErrorCode::OperationFailed)),
             err_buf);
@@ -539,15 +560,30 @@ Error PeerConnection::CreateDataChannel(const std::string& label,
     return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
 }
 
-Error PeerConnection::SendData(const std::string& label, const std::string& payload) {
+Error PeerConnection::SendData(const std::string& label,
+                                 const std::string& payload,
+                                 bool binary) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Error::Make(ErrorCode::InvalidState, "PeerConnection is closed");
+    }
     char err_buf[512] = {0};
     int code = internal::NativePc_SendData(
-        impl_->native_pc_, label.c_str(), payload.data(), payload.size(), err_buf, sizeof(err_buf));
+        impl_->native_pc_, label.c_str(), payload.data(), payload.size(), binary, err_buf, sizeof(err_buf));
     return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+}
+
+int64_t PeerConnection::GetDataChannelBufferedAmount(const std::string& label) const {
+    if (IsClosed() || !impl_->native_pc_) {
+        return -1;
+    }
+    return internal::NativePc_DataChannelBufferedAmount(impl_->native_pc_, label.c_str());
 }
 
 void PeerConnection::GetStatsSummary(StatsSummaryCallback callback) {
     if (IsClosed() || !impl_->native_pc_) {
+        if (callback) {
+            callback(PeerStatsSummary{});
+        }
         return;
     }
     auto* ctx = new PendingStatsCtx{impl_->state_, std::move(callback)};

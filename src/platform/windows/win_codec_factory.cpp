@@ -38,11 +38,14 @@
 #include "third_party/libyuv/include/libyuv/planar_functions.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -96,6 +99,182 @@ std::string ReadActivateFriendlyName(IMFActivate* activate) {
     std::string out = WideToUtf8(name);
     ::CoTaskMemFree(name);
     return out;
+}
+
+class MfAsyncEventPump final : public IMFAsyncCallback {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        const LONG rc = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rc == 0) {
+            delete this;
+        }
+        return static_cast<ULONG>(rc);
+    }
+
+    STDMETHODIMP GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override {
+        if (!pdwFlags || !pdwQueue) return E_POINTER;
+        *pdwFlags = MFASYNC_FAST_IO_PROCESSING_CALLBACK;
+        *pdwQueue = MFASYNC_CALLBACK_QUEUE_STANDARD;
+        return S_OK;
+    }
+
+    STDMETHODIMP Invoke(IMFAsyncResult* pAsyncResult) override {
+        if (!pAsyncResult || stopped_.load(std::memory_order_acquire)) {
+            return S_OK;
+        }
+        ComPtr<IUnknown> state_unk;
+        ComPtr<IMFMediaEventGenerator> gen;
+        if (FAILED(pAsyncResult->GetState(&state_unk)) || !state_unk ||
+            FAILED(state_unk.As(&gen)) || !gen) {
+            return S_OK;
+        }
+        ComPtr<IMFMediaEvent> ev;
+        const HRESULT hr = gen->EndGetEvent(pAsyncResult, &ev);
+        if (SUCCEEDED(hr) && ev) {
+            MediaEventType type = MEUnknown;
+            ev->GetType(&type);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!stopped_.load(std::memory_order_relaxed)) {
+                    events_.push_back(type);
+                }
+            }
+            cv_.notify_all();
+        }
+        if (!stopped_.load(std::memory_order_acquire)) {
+            (void)gen->BeginGetEvent(this, gen.Get());
+        }
+        return S_OK;
+    }
+
+    bool Start(IMFMediaEventGenerator* gen) {
+        if (!gen) return false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            events_.clear();
+            stopped_.store(false, std::memory_order_release);
+        }
+        return SUCCEEDED(gen->BeginGetEvent(this, gen));
+    }
+
+    void Stop() {
+        stopped_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            events_.clear();
+        }
+        cv_.notify_all();
+    }
+
+    bool WaitForNeedInput(size_t& need_input_count,
+                          std::chrono::milliseconds timeout,
+                          const std::function<void()>& on_have_output) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (need_input_count == 0) {
+            MediaEventType next_ev = MEUnknown;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (events_.empty()) {
+                    if (!cv_.wait_until(lock, deadline, [this] {
+                            return stopped_.load(std::memory_order_acquire) || !events_.empty();
+                        })) {
+                        return false;
+                    }
+                }
+                if (stopped_.load(std::memory_order_acquire)) return false;
+                next_ev = events_.front();
+                events_.pop_front();
+            }
+            if (next_ev == METransformNeedInput) {
+                ++need_input_count;
+            } else if (next_ev == METransformHaveOutput) {
+                on_have_output();
+            } else if (next_ev == MEError) {
+                return false;
+            }
+        }
+        (void)DrainEvents(need_input_count, on_have_output, std::chrono::milliseconds(0));
+        return true;
+    }
+
+    bool DrainEvents(size_t& need_input_count,
+                     const std::function<void()>& on_have_output,
+                     std::chrono::milliseconds wait_for_output = std::chrono::milliseconds(0)) {
+        bool produced_output = false;
+        if (wait_for_output.count() > 0) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (events_.empty() && !stopped_.load(std::memory_order_acquire)) {
+                (void)cv_.wait_for(lock, wait_for_output, [this] {
+                    return stopped_.load(std::memory_order_acquire) || !events_.empty();
+                });
+            }
+        }
+        for (int spin = 0; spin < 64; ++spin) {
+            MediaEventType next_ev = MEUnknown;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (events_.empty() || stopped_.load(std::memory_order_acquire)) break;
+                next_ev = events_.front();
+                events_.pop_front();
+            }
+            if (next_ev == METransformNeedInput) {
+                ++need_input_count;
+            } else if (next_ev == METransformHaveOutput) {
+                on_have_output();
+                produced_output = true;
+            }
+        }
+        return produced_output;
+    }
+
+private:
+    ~MfAsyncEventPump() = default;
+
+    std::atomic<LONG> ref_count_{1};
+    std::atomic<bool> stopped_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<MediaEventType> events_;
+};
+
+template <typename T>
+void PushPendingWithCap(std::deque<T>& queue, const T& item, size_t cap = 64) {
+    while (queue.size() >= cap) {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+template <typename T>
+T ConsumePendingByPts(std::deque<T>& queue, int64_t pts_100ns) {
+    if (queue.empty()) return T{};
+    if (pts_100ns >= 0) {
+        for (auto it = queue.begin(); it != queue.end(); ++it) {
+            if (std::abs(it->pts_100ns - pts_100ns) <= 10'000LL) {
+                T matched = *it;
+                queue.erase(queue.begin(), std::next(it));
+                return matched;
+            }
+        }
+    }
+    T front = queue.front();
+    queue.pop_front();
+    return front;
 }
 
 int WinCodecPriorityRank(const ::webrtc::SdpVideoFormat& fmt, bool prefer_hw_codecs) {
@@ -429,7 +608,8 @@ public:
         target_bitrate_bps_ = std::max<uint32_t>(
             150'000,
             (codec_settings->startBitrate > 0 ? codec_settings->startBitrate : 2'000) * 1000u);
-        frame_index_ = 0;
+        next_pts_100ns_ = 0;
+        consecutive_async_drain_misses_ = 0;
         pending_frames_.clear();
         initialized_ = true;
         return WEBRTC_VIDEO_CODEC_OK;
@@ -468,12 +648,17 @@ public:
             }
         }
 
-        ComPtr<IMFSample> input_sample = CreateInputSampleLocked(frame);
+        const LONGLONG dur_100ns =
+            10'000'000LL / static_cast<LONGLONG>(std::max<uint32_t>(1, fps_));
+        const LONGLONG pts_100ns = next_pts_100ns_;
+        next_pts_100ns_ += dur_100ns;
+        ComPtr<IMFSample> input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
         if (!input_sample) {
             return WEBRTC_VIDEO_CODEC_ERROR;
         }
 
         PendingFrameMeta meta;
+        meta.pts_100ns = pts_100ns;
         meta.rtp_timestamp = frame.rtp_timestamp();
         meta.capture_time_ms = frame.render_time_ms();
         meta.ntp_time_ms = frame.ntp_time_ms();
@@ -481,7 +666,7 @@ public:
         meta.height = static_cast<uint32_t>(frame.height());
         meta.rotation = frame.rotation();
         meta.encode_start_ms = frame.render_time_ms();
-        pending_frames_.push_back(meta);
+        PushPendingWithCap(pending_frames_, meta);
 
         HRESULT hr = S_OK;
         if (is_async_) {
@@ -495,7 +680,14 @@ public:
                 return FailCode();
             }
             if (need_input_count_ > 0) --need_input_count_;
-            DrainAsyncOutputsLocked(/*wait_first_ms=*/0);
+            const auto wait_budget =
+                (consecutive_async_drain_misses_ < 2) ? std::chrono::milliseconds(2)
+                                                      : std::chrono::milliseconds(0);
+            if (!DrainAsyncOutputsLocked(wait_budget)) {
+                ++consecutive_async_drain_misses_;
+            } else {
+                consecutive_async_drain_misses_ = 0;
+            }
         } else {
             hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
             if (hr == MF_E_NOTACCEPTING) {
@@ -532,6 +724,7 @@ public:
     }
 
     EncoderInfo GetEncoderInfo() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
         EncoderInfo info;
         const std::string prefix = is_hardware_ ? "MediaFoundation-HW" : "MediaFoundation-SW";
         info.implementation_name = adapter_name_.empty()
@@ -556,6 +749,7 @@ private:
     }
 
     struct PendingFrameMeta {
+        int64_t pts_100ns{-1};
         uint32_t rtp_timestamp{0};
         int64_t capture_time_ms{0};
         int64_t ntp_time_ms{0};
@@ -565,7 +759,17 @@ private:
         int64_t encode_start_ms{0};
     };
 
+    struct PooledInputSample {
+        ComPtr<IMFSample> sample;
+        ComPtr<IMFMediaBuffer> buffer;
+        size_t capacity{0};
+    };
+
     void ReleaseLocked() {
+        if (async_pump_) {
+            async_pump_->Stop();
+            async_pump_.Reset();
+        }
         if (transform_) {
             (void)transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             (void)transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
@@ -588,12 +792,19 @@ private:
         is_async_ = false;
         input_is_nv12_ = true;
         need_input_count_ = 0;
+        next_pts_100ns_ = 0;
+        consecutive_async_drain_misses_ = 0;
+        input_sample_pool_.clear();
         pending_frames_.clear();
         seq_header_.clear();
         initialized_ = false;
     }
 
     void ResetMftAttemptLocked() {
+        if (async_pump_) {
+            async_pump_->Stop();
+            async_pump_.Reset();
+        }
         event_gen_.Reset();
         codec_api_.Reset();
         transform_.Reset();
@@ -608,6 +819,7 @@ private:
         input_is_nv12_ = true;
         input_stream_id_ = 0;
         output_stream_id_ = 0;
+        input_sample_pool_.clear();
         seq_header_.clear();
     }
 
@@ -636,6 +848,12 @@ private:
                 if (FAILED(transform_.As(&event_gen_)) || !event_gen_) {
                     return false;
                 }
+                ComPtr<MfAsyncEventPump> pump;
+                pump.Attach(new MfAsyncEventPump());
+                if (!pump->Start(event_gen_.Get())) {
+                    return false;
+                }
+                async_pump_ = std::move(pump);
                 is_async_ = true;
             }
         }
@@ -720,10 +938,6 @@ private:
             hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
         }
         if (FAILED(hr)) return false;
-        ComPtr<IMFMediaType> current_out;
-        if (SUCCEEDED(transform_->GetOutputCurrentType(output_stream_id_, &current_out)) && current_out) {
-            seq_header_ = ExtractSequenceHeaderFromMediaType(current_out.Get());
-        }
 
         // Configure Input MediaType (prefer NV12, fallback IYUV).
         auto try_set_input = [&](const GUID& subtype) -> bool {
@@ -745,6 +959,11 @@ private:
             input_is_nv12_ = false;
         } else {
             return false;
+        }
+
+        ComPtr<IMFMediaType> current_out;
+        if (SUCCEEDED(transform_->GetOutputCurrentType(output_stream_id_, &current_out)) && current_out) {
+            seq_header_ = ExtractSequenceHeaderFromMediaType(current_out.Get());
         }
 
         if (SUCCEEDED(transform_.As(&codec_api_)) && codec_api_) {
@@ -815,15 +1034,54 @@ private:
         ::VariantClear(&v);
     }
 
-    ComPtr<IMFSample> CreateInputSampleLocked(const ::webrtc::VideoFrame& frame) {
+    bool AcquirePooledInputSampleLocked(size_t total_bytes,
+                                         ComPtr<IMFSample>* out_sample,
+                                         ComPtr<IMFMediaBuffer>* out_buffer) {
+        for (auto& entry : input_sample_pool_) {
+            if (entry.sample && entry.buffer && entry.capacity >= total_bytes) {
+                entry.sample->AddRef();
+                const ULONG refs = entry.sample->Release();
+                if (refs == 1) {
+                    entry.buffer->AddRef();
+                    const ULONG buf_refs = entry.buffer->Release();
+                    // Pool owns 1 ref on buffer plus 1 ref held by IMFSample == 2.
+                    if (buf_refs <= 2) {
+                        *out_sample = entry.sample;
+                        *out_buffer = entry.buffer;
+                        return true;
+                    }
+                }
+            }
+        }
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(total_bytes), &buf)) || !buf) {
+            return false;
+        }
+        ComPtr<IMFSample> sample;
+        if (FAILED(::MFCreateSample(&sample)) || !sample) {
+            return false;
+        }
+        sample->AddBuffer(buf.Get());
+        if (input_sample_pool_.size() < 4) {
+            input_sample_pool_.push_back(PooledInputSample{sample, buf, total_bytes});
+        }
+        *out_sample = std::move(sample);
+        *out_buffer = std::move(buf);
+        return true;
+    }
+
+    ComPtr<IMFSample> CreateInputSampleLocked(const ::webrtc::VideoFrame& frame,
+                                              LONGLONG pts_100ns,
+                                              LONGLONG dur_100ns) {
         const size_t w = width_;
         const size_t h = height_;
         const size_t y_bytes = w * h;
         const size_t uv_bytes = (w * h) / 2;
         const size_t total_bytes = y_bytes + uv_bytes;
 
+        ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
-        if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(total_bytes), &buffer)) || !buffer) {
+        if (!AcquirePooledInputSampleLocked(total_bytes, &sample, &buffer)) {
             return nullptr;
         }
 
@@ -879,57 +1137,25 @@ private:
         buffer->Unlock();
         buffer->SetCurrentLength(static_cast<DWORD>(total_bytes));
 
-        ComPtr<IMFSample> sample;
-        if (FAILED(::MFCreateSample(&sample)) || !sample) return nullptr;
-        sample->AddBuffer(buffer.Get());
-        const LONGLONG dur_100ns = 10'000'000LL / static_cast<LONGLONG>(std::max<uint32_t>(1, fps_));
-        sample->SetSampleTime(static_cast<LONGLONG>(frame_index_++) * dur_100ns);
+        sample->SetSampleTime(pts_100ns);
         sample->SetSampleDuration(dur_100ns);
         return sample;
     }
 
     bool WaitForAsyncNeedInputAndDrainOutputsLocked() {
-        if (!event_gen_) return false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
-        while (need_input_count_ == 0) {
-            ComPtr<IMFMediaEvent> ev;
-            HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
-            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    return false;
-                }
-                ::Sleep(1);
-                continue;
-            }
-            if (FAILED(hr) || !ev) return false;
-            MediaEventType type = MEUnknown;
-            ev->GetType(&type);
-            if (type == METransformNeedInput) {
-                ++need_input_count_;
-            } else if (type == METransformHaveOutput) {
-                PullSingleOutputLocked();
-            } else if (type == MEError) {
-                return false;
-            }
-        }
-        DrainAsyncOutputsLocked(/*wait_first_ms=*/0);
-        return true;
+        if (!async_pump_) return false;
+        return async_pump_->WaitForNeedInput(
+            need_input_count_,
+            std::chrono::milliseconds(150),
+            [this]() { (void)PullSingleOutputLocked(); });
     }
 
-    void DrainAsyncOutputsLocked(int /*wait_first_ms*/) {
-        if (!event_gen_) return;
-        for (int spin = 0; spin < 64; ++spin) {
-            ComPtr<IMFMediaEvent> ev;
-            const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
-            if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !ev) break;
-            MediaEventType type = MEUnknown;
-            ev->GetType(&type);
-            if (type == METransformNeedInput) {
-                ++need_input_count_;
-            } else if (type == METransformHaveOutput) {
-                PullSingleOutputLocked();
-            }
-        }
+    bool DrainAsyncOutputsLocked(std::chrono::milliseconds wait_budget) {
+        if (!async_pump_) return false;
+        return async_pump_->DrainEvents(
+            need_input_count_,
+            [this]() { (void)PullSingleOutputLocked(); },
+            wait_budget);
     }
 
     void DrainSyncOutputsLocked() {
@@ -939,53 +1165,57 @@ private:
     }
 
     bool PullSingleOutputLocked() {
-        MFT_OUTPUT_STREAM_INFO stream_info{};
-        (void)transform_->GetOutputStreamInfo(output_stream_id_, &stream_info);
-        const bool mft_allocates =
-            (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+        for (int change = 0; change < 4; ++change) {
+            MFT_OUTPUT_STREAM_INFO stream_info{};
+            (void)transform_->GetOutputStreamInfo(output_stream_id_, &stream_info);
+            const bool mft_allocates =
+                (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
 
-        ComPtr<IMFSample> local_sample;
-        MFT_OUTPUT_DATA_BUFFER out_buf{};
-        out_buf.dwStreamID = output_stream_id_;
-        if (!mft_allocates) {
-            if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
-            ComPtr<IMFMediaBuffer> mem;
-            const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, 256 * 1024);
-            if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
-            local_sample->AddBuffer(mem.Get());
-            out_buf.pSample = local_sample.Get();
-        }
+            ComPtr<IMFSample> local_sample;
+            MFT_OUTPUT_DATA_BUFFER out_buf{};
+            out_buf.dwStreamID = output_stream_id_;
+            if (!mft_allocates) {
+                if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
+                ComPtr<IMFMediaBuffer> mem;
+                const DWORD min_floor = std::max<DWORD>(256 * 1024, width_ * height_);
+                const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, min_floor);
+                if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
+                local_sample->AddBuffer(mem.Get());
+                out_buf.pSample = local_sample.Get();
+            }
 
-        DWORD status = 0;
-        HRESULT hr = transform_->ProcessOutput(0, 1, &out_buf, &status);
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            ComPtr<IMFMediaType> new_out;
-            if (SUCCEEDED(transform_->GetOutputAvailableType(output_stream_id_, 0, &new_out)) && new_out) {
-                (void)transform_->SetOutputType(output_stream_id_, new_out.Get(), 0);
+            DWORD status = 0;
+            const HRESULT hr = transform_->ProcessOutput(0, 1, &out_buf, &status);
+            if (out_buf.pEvents) out_buf.pEvents->Release();
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
+                ComPtr<IMFMediaType> new_out;
+                if (FAILED(transform_->GetOutputAvailableType(output_stream_id_, 0, &new_out)) || !new_out ||
+                    FAILED(transform_->SetOutputType(output_stream_id_, new_out.Get(), 0))) {
+                    return false;
+                }
                 auto hdr = ExtractSequenceHeaderFromMediaType(new_out.Get());
                 if (!hdr.empty()) {
                     seq_header_ = std::move(hdr);
                 }
+                continue;
             }
-            if (out_buf.pEvents) out_buf.pEvents->Release();
-            if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
-            return PullSingleOutputLocked();
-        }
-        if (out_buf.pEvents) out_buf.pEvents->Release();
-        if (FAILED(hr) || !out_buf.pSample) {
-            if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
-            return false;
-        }
+            if (FAILED(hr) || !out_buf.pSample) {
+                if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
+                return false;
+            }
 
-        ComPtr<IMFSample> output_sample;
-        if (mft_allocates) {
-            output_sample.Attach(out_buf.pSample);
-        } else {
-            output_sample = local_sample;
-        }
+            ComPtr<IMFSample> output_sample;
+            if (mft_allocates) {
+                output_sample.Attach(out_buf.pSample);
+            } else {
+                output_sample = local_sample;
+            }
 
-        EmitEncodedSampleLocked(output_sample.Get());
-        return true;
+            EmitEncodedSampleLocked(output_sample.Get());
+            return true;
+        }
+        return false;
     }
 
     void EmitEncodedSampleLocked(IMFSample* sample) {
@@ -1060,11 +1290,9 @@ private:
         }
         contiguous->Unlock();
 
-        PendingFrameMeta meta;
-        if (!pending_frames_.empty()) {
-            meta = pending_frames_.front();
-            pending_frames_.pop_front();
-        }
+        LONGLONG out_pts_100ns = -1;
+        (void)sample->GetSampleTime(&out_pts_100ns);
+        const PendingFrameMeta meta = ConsumePendingByPts(pending_frames_, out_pts_100ns);
         encoded.SetRtpTimestamp(meta.rtp_timestamp);
         encoded.capture_time_ms_ = meta.capture_time_ms;
         encoded.ntp_time_ms_ = meta.ntp_time_ms;
@@ -1075,6 +1303,7 @@ private:
                                       : ::webrtc::VideoFrameType::kVideoFrameDelta);
 
         ::webrtc::CodecSpecificInfo info;
+        std::memset(&info.codecSpecific, 0, sizeof(info.codecSpecific));
         info.codecType = desc_.webrtc_type;
         info.end_of_picture = true;
         if (kind_ == MfCodecKind::kH264) {
@@ -1094,7 +1323,7 @@ private:
     bool has_sw_fallback_{false};
     bool is_hardware_{false};
     std::string adapter_name_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 
     ::webrtc::EncodedImageCallback* callback_{nullptr};
     bool initialized_{false};
@@ -1108,13 +1337,16 @@ private:
     uint32_t height_{0};
     uint32_t fps_{30};
     uint32_t target_bitrate_bps_{2'000'000};
-    uint64_t frame_index_{0};
+    LONGLONG next_pts_100ns_{0};
+    int consecutive_async_drain_misses_{0};
+    std::vector<PooledInputSample> input_sample_pool_;
     std::deque<PendingFrameMeta> pending_frames_;
     std::vector<uint8_t> seq_header_;
 
     ComPtr<IMFActivate> activate_;
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFMediaEventGenerator> event_gen_;
+    ComPtr<MfAsyncEventPump> async_pump_;
     ComPtr<ICodecAPI> codec_api_;
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
@@ -1204,11 +1436,14 @@ public:
         if (input_image.frame_type() == ::webrtc::VideoFrameType::kVideoFrameKey) {
             (void)sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
         }
-        const LONGLONG pts_100ns = static_cast<LONGLONG>(sample_index_++) * 333'333LL;
+        const LONGLONG pts_100ns = next_pts_100ns_;
+        next_pts_100ns_ += 333'333LL;
         (void)sample->SetSampleTime(pts_100ns);
         (void)sample->SetSampleDuration(333'333LL);
 
-        pending_timestamps_.push_back({input_image.RtpTimestamp(), input_image.NtpTimeMs()});
+        PushPendingWithCap(
+            pending_timestamps_,
+            PendingTimestamp{pts_100ns, input_image.RtpTimestamp(), input_image.NtpTimeMs()});
 
         HRESULT hr = S_OK;
         if (is_async_) {
@@ -1222,7 +1457,14 @@ public:
                 return WEBRTC_VIDEO_CODEC_ERROR;
             }
             if (need_input_count_ > 0) --need_input_count_;
-            DrainAsyncOutputsLocked();
+            const auto wait_budget =
+                (consecutive_async_drain_misses_ < 2) ? std::chrono::milliseconds(2)
+                                                      : std::chrono::milliseconds(0);
+            if (!DrainAsyncOutputsLocked(wait_budget)) {
+                ++consecutive_async_drain_misses_;
+            } else {
+                consecutive_async_drain_misses_ = 0;
+            }
         } else {
             hr = transform_->ProcessInput(input_stream_id_, sample.Get(), 0);
             if (hr == MF_E_NOTACCEPTING) {
@@ -1251,6 +1493,7 @@ public:
     }
 
     DecoderInfo GetDecoderInfo() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
         DecoderInfo info;
         const std::string prefix = is_hardware_ ? "MediaFoundation-HW" : "MediaFoundation-SW";
         info.implementation_name = decoder_name_.empty()
@@ -1262,11 +1505,16 @@ public:
 
 private:
     struct PendingTimestamp {
+        int64_t pts_100ns{-1};
         uint32_t rtp_timestamp{0};
         int64_t ntp_time_ms{0};
     };
 
     void ResetAttemptLocked() {
+        if (async_pump_) {
+            async_pump_->Stop();
+            async_pump_.Reset();
+        }
         event_gen_.Reset();
         codec_api_.Reset();
         transform_.Reset();
@@ -1282,9 +1530,13 @@ private:
         out_width_ = 0;
         out_height_ = 0;
         out_stride_ = 0;
+        consecutive_async_drain_misses_ = 0;
     }
 
     void ReleaseLocked() {
+        if (async_pump_) {
+            async_pump_->Stop();
+        }
         if (transform_) {
             (void)transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             (void)transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
@@ -1292,7 +1544,7 @@ private:
         }
         ResetAttemptLocked();
         pending_timestamps_.clear();
-        sample_index_ = 0;
+        next_pts_100ns_ = 0;
         if (mf_started_) {
             ::MFShutdown();
             mf_started_ = false;
@@ -1355,6 +1607,12 @@ private:
                 if (FAILED(transform_.As(&event_gen_)) || !event_gen_) {
                     return false;
                 }
+                ComPtr<MfAsyncEventPump> pump;
+                pump.Attach(new MfAsyncEventPump());
+                if (!pump->Start(event_gen_.Get())) {
+                    return false;
+                }
+                async_pump_ = std::move(pump);
                 is_async_ = true;
             }
         }
@@ -1418,47 +1676,20 @@ private:
     }
 
     bool WaitForAsyncNeedInputAndDrainOutputsLocked() {
-        if (!event_gen_) return false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
-        while (need_input_count_ == 0) {
-            ComPtr<IMFMediaEvent> ev;
-            const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
-            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    return false;
-                }
-                ::Sleep(1);
-                continue;
-            }
-            if (FAILED(hr) || !ev) return false;
-            MediaEventType type = MEUnknown;
-            ev->GetType(&type);
-            if (type == METransformNeedInput) {
-                ++need_input_count_;
-            } else if (type == METransformHaveOutput) {
-                PullSingleOutputLocked();
-            } else if (type == MEError) {
-                return false;
-            }
-        }
-        DrainAsyncOutputsLocked();
-        return true;
+        if (!async_pump_) return false;
+        return async_pump_->WaitForNeedInput(
+            need_input_count_,
+            std::chrono::milliseconds(150),
+            [this]() { (void)PullSingleOutputLocked(); });
     }
 
-    void DrainAsyncOutputsLocked() {
-        if (!event_gen_) return;
-        for (int spin = 0; spin < 64; ++spin) {
-            ComPtr<IMFMediaEvent> ev;
-            const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
-            if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !ev) break;
-            MediaEventType type = MEUnknown;
-            ev->GetType(&type);
-            if (type == METransformNeedInput) {
-                ++need_input_count_;
-            } else if (type == METransformHaveOutput) {
-                PullSingleOutputLocked();
-            }
-        }
+    bool DrainAsyncOutputsLocked(
+        std::chrono::milliseconds wait_budget = std::chrono::milliseconds(0)) {
+        if (!async_pump_) return false;
+        return async_pump_->DrainEvents(
+            need_input_count_,
+            [this]() { (void)PullSingleOutputLocked(); },
+            wait_budget);
     }
 
     void DrainSyncOutputsLocked() {
@@ -1468,99 +1699,163 @@ private:
     }
 
     bool PullSingleOutputLocked() {
-        MFT_OUTPUT_STREAM_INFO stream_info{};
-        (void)transform_->GetOutputStreamInfo(output_stream_id_, &stream_info);
-        const bool mft_allocates =
-            (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+        for (int change = 0; change < 4; ++change) {
+            MFT_OUTPUT_STREAM_INFO stream_info{};
+            (void)transform_->GetOutputStreamInfo(output_stream_id_, &stream_info);
+            const bool mft_allocates =
+                (stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
 
-        ComPtr<IMFSample> local_sample;
-        MFT_OUTPUT_DATA_BUFFER out_buf{};
-        out_buf.dwStreamID = output_stream_id_;
-        if (!mft_allocates) {
-            if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
-            const DWORD fallback_sz = std::max<DWORD>(1, out_width_ * out_height_ * 3 / 2);
-            const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, fallback_sz);
-            ComPtr<IMFMediaBuffer> mem;
-            if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
-            local_sample->AddBuffer(mem.Get());
-            out_buf.pSample = local_sample.Get();
-        }
+            ComPtr<IMFSample> local_sample;
+            MFT_OUTPUT_DATA_BUFFER out_buf{};
+            out_buf.dwStreamID = output_stream_id_;
+            if (!mft_allocates) {
+                if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
+                const DWORD fallback_sz = std::max<DWORD>(1, out_width_ * out_height_ * 3 / 2);
+                const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, fallback_sz);
+                ComPtr<IMFMediaBuffer> mem;
+                if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
+                local_sample->AddBuffer(mem.Get());
+                out_buf.pSample = local_sample.Get();
+            }
 
-        DWORD status = 0;
-        HRESULT hr = transform_->ProcessOutput(0, 1, &out_buf, &status);
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            DWORD status = 0;
+            const HRESULT hr = transform_->ProcessOutput(0, 1, &out_buf, &status);
             if (out_buf.pEvents) out_buf.pEvents->Release();
-            if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
-            if (!SelectDecoderOutputTypeLocked()) return false;
-            return PullSingleOutputLocked();
-        }
-        if (out_buf.pEvents) out_buf.pEvents->Release();
-        if (FAILED(hr) || !out_buf.pSample) {
-            if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
-            return false;
-        }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
+                if (!SelectDecoderOutputTypeLocked()) return false;
+                continue;
+            }
+            if (FAILED(hr) || !out_buf.pSample) {
+                if (mft_allocates && out_buf.pSample) out_buf.pSample->Release();
+                return false;
+            }
 
-        ComPtr<IMFSample> output_sample;
-        if (mft_allocates) {
-            output_sample.Attach(out_buf.pSample);
-        } else {
-            output_sample = local_sample;
-        }
+            ComPtr<IMFSample> output_sample;
+            if (mft_allocates) {
+                output_sample.Attach(out_buf.pSample);
+            } else {
+                output_sample = local_sample;
+            }
 
-        EmitDecodedSampleLocked(output_sample.Get());
-        return true;
+            EmitDecodedSampleLocked(output_sample.Get());
+            return true;
+        }
+        return false;
     }
 
     void EmitDecodedSampleLocked(IMFSample* sample) {
         if (!sample || !callback_ || out_width_ == 0 || out_height_ == 0) return;
-        ComPtr<IMFMediaBuffer> contiguous;
-        if (FAILED(sample->ConvertToContiguousBuffer(&contiguous)) || !contiguous) return;
-
-        BYTE* data = nullptr;
-        DWORD cur_len = 0;
-        if (FAILED(contiguous->Lock(&data, nullptr, &cur_len)) || !data || cur_len == 0) {
-            if (data) contiguous->Unlock();
-            return;
-        }
 
         const int w = static_cast<int>(out_width_);
         const int h = static_cast<int>(out_height_);
-        const int stride = std::max(w, std::abs(out_stride_));
         auto i420 = ::webrtc::I420Buffer::Create(w, h);
-        if (i420) {
-            const size_t y_plane_bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
-            if (output_is_nv12_) {
-                if (cur_len >= y_plane_bytes + (static_cast<size_t>(stride) * static_cast<size_t>((h + 1) / 2))) {
+        if (!i420) return;
+
+        bool copied = false;
+        ComPtr<IMFMediaBuffer> first_buf;
+        ComPtr<IMF2DBuffer> buf2d;
+        BYTE* locked_data = nullptr;
+        LONG pitch_2d = 0;
+        if (SUCCEEDED(sample->GetBufferByIndex(0, &first_buf)) && first_buf &&
+            SUCCEEDED(first_buf.As(&buf2d)) && buf2d &&
+            SUCCEEDED(buf2d->Lock2D(&locked_data, &pitch_2d)) && locked_data) {
+            const int abs_pitch = std::abs(static_cast<int>(pitch_2d));
+            if (abs_pitch >= w) {
+                if (output_is_nv12_) {
+                    const uint8_t* y_ptr = locked_data;
+                    const uint8_t* uv_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(h);
+                    const int eff_stride = static_cast<int>(pitch_2d);
+                    if (pitch_2d < 0) {
+                        y_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(h - 1);
+                        const int uv_h = (h + 1) / 2;
+                        uv_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(h + uv_h - 1);
+                    }
                     libyuv::NV12ToI420(
-                        data, stride,
-                        data + y_plane_bytes, stride,
+                        y_ptr, eff_stride,
+                        uv_ptr, eff_stride,
                         i420->MutableDataY(), i420->StrideY(),
                         i420->MutableDataU(), i420->StrideU(),
                         i420->MutableDataV(), i420->StrideV(),
                         w, h);
+                    copied = true;
+                }
+            }
+            (void)buf2d->Unlock2D();
+        }
+
+        if (!copied) {
+            ComPtr<IMFMediaBuffer> contiguous;
+            if (FAILED(sample->ConvertToContiguousBuffer(&contiguous)) || !contiguous) return;
+
+            BYTE* data = nullptr;
+            DWORD cur_len = 0;
+            if (FAILED(contiguous->Lock(&data, nullptr, &cur_len)) || !data || cur_len == 0) {
+                if (data) contiguous->Unlock();
+                return;
+            }
+
+            const int raw_stride = (out_stride_ != 0) ? static_cast<int>(out_stride_) : w;
+            const int abs_stride = std::max(w, std::abs(raw_stride));
+            if (output_is_nv12_) {
+                const int uv_h = (h + 1) / 2;
+                const int aligned_h = (h + 15) & ~15;
+                size_t slice_h = static_cast<size_t>(h);
+                if (aligned_h > h &&
+                    cur_len == static_cast<size_t>(abs_stride) * static_cast<size_t>(aligned_h) * 3 / 2) {
+                    slice_h = static_cast<size_t>(aligned_h);
+                }
+                const size_t y_plane_bytes = static_cast<size_t>(abs_stride) * slice_h;
+                const size_t min_uv_bytes = static_cast<size_t>(abs_stride) * static_cast<size_t>(uv_h);
+                if (cur_len >= y_plane_bytes + min_uv_bytes) {
+                    const uint8_t* y_ptr = data;
+                    const uint8_t* uv_ptr = data + y_plane_bytes;
+                    const int eff_stride = (raw_stride < 0) ? -abs_stride : abs_stride;
+                    if (raw_stride < 0) {
+                        y_ptr = data + static_cast<size_t>(abs_stride) * static_cast<size_t>(h - 1);
+                        uv_ptr = data + y_plane_bytes + static_cast<size_t>(abs_stride) * static_cast<size_t>(uv_h - 1);
+                    }
+                    libyuv::NV12ToI420(
+                        y_ptr, eff_stride,
+                        uv_ptr, eff_stride,
+                        i420->MutableDataY(), i420->StrideY(),
+                        i420->MutableDataU(), i420->StrideU(),
+                        i420->MutableDataV(), i420->StrideV(),
+                        w, h);
+                    copied = true;
                 }
             } else {
                 const int uv_w = (w + 1) / 2;
                 const int uv_h = (h + 1) / 2;
-                const int uv_stride = std::max(uv_w, stride / 2);
+                const int uv_stride = std::max(uv_w, abs_stride / 2);
+                const size_t y_plane_bytes = static_cast<size_t>(abs_stride) * static_cast<size_t>(h);
                 const size_t uv_plane_bytes = static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h);
                 if (cur_len >= y_plane_bytes + uv_plane_bytes * 2) {
-                    libyuv::CopyPlane(data, stride, i420->MutableDataY(), i420->StrideY(), w, h);
-                    libyuv::CopyPlane(data + y_plane_bytes, uv_stride,
-                                      i420->MutableDataU(), i420->StrideU(), uv_w, uv_h);
-                    libyuv::CopyPlane(data + y_plane_bytes + uv_plane_bytes, uv_stride,
-                                      i420->MutableDataV(), i420->StrideV(), uv_w, uv_h);
+                    const int y_eff = (raw_stride < 0) ? -abs_stride : abs_stride;
+                    const int uv_eff = (raw_stride < 0) ? -uv_stride : uv_stride;
+                    const uint8_t* y_ptr = (raw_stride < 0)
+                        ? (data + static_cast<size_t>(abs_stride) * static_cast<size_t>(h - 1))
+                        : data;
+                    const uint8_t* u_ptr = (raw_stride < 0)
+                        ? (data + y_plane_bytes + static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h - 1))
+                        : (data + y_plane_bytes);
+                    const uint8_t* v_ptr = (raw_stride < 0)
+                        ? (data + y_plane_bytes + uv_plane_bytes + static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h - 1))
+                        : (data + y_plane_bytes + uv_plane_bytes);
+                    libyuv::CopyPlane(y_ptr, y_eff, i420->MutableDataY(), i420->StrideY(), w, h);
+                    libyuv::CopyPlane(u_ptr, uv_eff, i420->MutableDataU(), i420->StrideU(), uv_w, uv_h);
+                    libyuv::CopyPlane(v_ptr, uv_eff, i420->MutableDataV(), i420->StrideV(), uv_w, uv_h);
+                    copied = true;
                 }
             }
+            contiguous->Unlock();
         }
-        contiguous->Unlock();
 
-        PendingTimestamp ts;
-        if (!pending_timestamps_.empty()) {
-            ts = pending_timestamps_.front();
-            pending_timestamps_.pop_front();
-        }
-        if (!i420) return;
+        if (!copied) return;
+
+        LONGLONG out_pts_100ns = -1;
+        (void)sample->GetSampleTime(&out_pts_100ns);
+        const PendingTimestamp ts = ConsumePendingByPts(pending_timestamps_, out_pts_100ns);
 
         ::webrtc::VideoFrame decoded = ::webrtc::VideoFrame::Builder()
             .set_video_frame_buffer(i420)
@@ -1574,7 +1869,7 @@ private:
     const MfCodecDescriptor& desc_;
     std::string decoder_name_;
     bool is_hardware_{false};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     ::webrtc::DecodedImageCallback* callback_{nullptr};
     bool configured_{false};
     bool mf_started_{false};
@@ -1586,12 +1881,14 @@ private:
     uint32_t out_width_{0};
     uint32_t out_height_{0};
     int32_t out_stride_{0};
-    uint64_t sample_index_{0};
+    LONGLONG next_pts_100ns_{0};
+    int consecutive_async_drain_misses_{0};
     std::deque<PendingTimestamp> pending_timestamps_;
 
     ComPtr<IMFActivate> activate_;
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFMediaEventGenerator> event_gen_;
+    ComPtr<MfAsyncEventPump> async_pump_;
     ComPtr<ICodecAPI> codec_api_;
 };
 
@@ -1615,11 +1912,22 @@ public:
                        (alt && absl::EqualsIgnoreCase(f.name, alt));
             });
         };
-        if (mf_h264_.available() && !has_codec("H264")) {
-            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
-                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
-            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
-                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "640c1f"}}));
+        auto has_h264_profile = [&formats](const char* plid) {
+            return std::any_of(formats.begin(), formats.end(), [&](const auto& f) {
+                if (!absl::EqualsIgnoreCase(f.name, "H264")) return false;
+                auto it = f.parameters.find("profile-level-id");
+                return it != f.parameters.end() && absl::EqualsIgnoreCase(it->second, plid);
+            });
+        };
+        if (mf_h264_.available()) {
+            if (!has_h264_profile("42e01f")) {
+                formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                    "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
+            }
+            if (!has_h264_profile("640c1f")) {
+                formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                    "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "640c1f"}}));
+            }
         }
         if (mf_h265_.available() && !has_codec("H265", "HEVC")) {
             formats.push_back(::webrtc::SdpVideoFormat::H265());
@@ -1656,6 +1964,9 @@ public:
             if (!sw && *kind == MfCodecKind::kH264) {
                 sw = builtin_->Create(env, ::webrtc::SdpVideoFormat(
                     "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
+            }
+            if (!prefer_hw_codecs_ && !probe->is_hardware && sw) {
+                return sw;
             }
             auto mf = std::make_unique<WinMfVideoEncoder>(
                 *kind, format, prefer_hw_codecs_, sw != nullptr);
@@ -1711,13 +2022,26 @@ public:
                        (alt && absl::EqualsIgnoreCase(f.name, alt));
             });
         };
-        if (mf_h264_.available() && !has_codec("H264")) {
-            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
-                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
-            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
-                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42001f"}}));
-            formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
-                "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "640c1f"}}));
+        auto has_h264_profile = [&formats](const char* plid) {
+            return std::any_of(formats.begin(), formats.end(), [&](const auto& f) {
+                if (!absl::EqualsIgnoreCase(f.name, "H264")) return false;
+                auto it = f.parameters.find("profile-level-id");
+                return it != f.parameters.end() && absl::EqualsIgnoreCase(it->second, plid);
+            });
+        };
+        if (mf_h264_.available()) {
+            if (!has_h264_profile("42e01f")) {
+                formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                    "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42e01f"}}));
+            }
+            if (!has_codec("H264")) {
+                formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                    "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "42001f"}}));
+            }
+            if (!has_h264_profile("640c1f")) {
+                formats.insert(formats.begin(), ::webrtc::SdpVideoFormat(
+                    "H264", {{"level-asymmetry-allowed", "1"}, {"packetization-mode", "1"}, {"profile-level-id", "640c1f"}}));
+            }
         }
         if (mf_h265_.available() && !has_codec("H265", "HEVC")) {
             formats.push_back(::webrtc::SdpVideoFormat::H265());

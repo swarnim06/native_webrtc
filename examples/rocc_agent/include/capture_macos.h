@@ -40,6 +40,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Requests macOS Microphone TCC permission when using --mic hardware capture.
+bool EnsureMacMicrophonePermission();
+
 } // namespace webrtc_demo
 
 #endif // __APPLE__

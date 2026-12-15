@@ -82,8 +82,8 @@
 
         .grid {
             display: grid;
-            grid-template-columns: 440px 1fr;
-            gap: 16px;
+            grid-template-columns: 390px 1fr;
+            gap: 14px;
             align-items: start;
         }
         @media (max-width: 1080px) {
@@ -93,11 +93,52 @@
             background: var(--surface);
             border: 1px solid var(--border);
             border-radius: 12px;
-            padding: 16px;
+            padding: 14px;
             display: flex;
             flex-direction: column;
-            gap: 12px;
+            gap: 10px;
         }
+        details.panel-details {
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: rgba(9, 14, 26, 0.45);
+            padding: 8px 10px;
+        }
+        details.panel-details > summary {
+            cursor: pointer;
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: var(--muted);
+            user-select: none;
+        }
+        details.panel-details[open] > summary {
+            color: var(--accent);
+            margin-bottom: 10px;
+        }
+        details.panel-details .details-body {
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+        }
+        .tabs {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+        }
+        .tab-btn {
+            padding: 6px 11px;
+            font-size: 0.78rem;
+            background: var(--surface-2);
+            color: var(--muted);
+            border: 1px solid var(--border);
+        }
+        .tab-btn.active {
+            background: rgba(56, 189, 248, 0.16);
+            color: var(--accent);
+            border-color: var(--accent);
+        }
+        .tab-pane { display: none; }
+        .tab-pane.active { display: block; }
         .card h2 {
             margin: 0;
             font-size: 0.96rem;
@@ -203,6 +244,22 @@
         video#remoteVideo.pixelated {
             image-rendering: pixelated;
         }
+        video#localVideo {
+            position: absolute;
+            right: 12px;
+            bottom: 12px;
+            width: 24%;
+            max-width: 260px;
+            min-width: 140px;
+            aspect-ratio: 16 / 9;
+            object-fit: cover;
+            border-radius: 8px;
+            border: 2px solid rgba(56, 189, 248, 0.75);
+            background: #020409;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+            display: none;
+            z-index: 2;
+        }
         .stats-bar {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
@@ -266,130 +323,90 @@
     </div>
 
     <div class="grid">
-        <!-- LEFT COLUMN: Room & Token Sharing + Native Client Command Generator -->
-        <div style="display: flex; flex-direction: column; gap: 16px;">
+        <!-- LEFT COLUMN: Streamlined Room & Native Stream Setup -->
+        <div style="display: flex; flex-direction: column; gap: 14px;">
             <div class="card">
                 <h2>
-                    1. Room &amp; Token Setup
+                    1. Room &amp; Browser
                     <span class="badge-info" id="envBadge">Checking .env...</span>
                 </h2>
                 <div class="row">
-                    <button id="btnGenRocc" onclick="generateRoccRoom()">Create ROCC Room (.env)</button>
+                    <button id="btnGenRocc" onclick="generateRoccRoom()">Create ROCC Room</button>
                     <button class="secondary" id="btnGenLocal" onclick="generateLocalRoom()">Create Local Room</button>
                 </div>
-
-                <div>
-                    <label for="browserToken">Browser JWT Token (ROCC or Local)</label>
-                    <textarea id="browserToken" rows="3" placeholder="Paste browser JWT token here — auto-fills Room ID & Signaling URL"></textarea>
-                    <div id="browserClaimsBadge" class="sub" style="margin-top:4px;"></div>
-                </div>
-
                 <div class="row">
-                    <div>
-                        <label for="roomId">Room ID (UUID / uniqueName)</label>
-                        <input type="text" id="roomId" placeholder="Auto-filled from token or paste roomId">
-                    </div>
-                </div>
-
-                <div>
-                    <label for="signalingUrl">Signaling WebSocket URL</label>
-                    <input type="text" id="signalingUrl" placeholder="wss://.../philips/rocc/mediaService/signaling">
-                </div>
-
-                <div>
-                    <label for="nginxOrigin">NGINX Origin Header (optional — uses local /proxy)</label>
-                    <input type="text" id="nginxOrigin" placeholder="e.g. https://ipl.rnd-radcc-pci.hsp.philips.com (blank = direct)">
-                </div>
-
-                <div class="row">
-                    <label class="checkbox-line">
-                        <input type="checkbox" id="chkForceRelay"> Force TURN Relay
-                    </label>
-                    <label class="checkbox-line">
-                        <input type="checkbox" id="chkSendCam"> Also Share Browser Cam
-                    </label>
-                    <label class="checkbox-line">
-                        <input type="checkbox" id="chkSendMic" onchange="onMicToggleChanged()"> Also Share Browser Mic
-                    </label>
-                </div>
-
-                <div class="row">
-                    <div>
-                        <label for="micSelect">Browser Microphone</label>
-                        <select id="micSelect" onchange="onMicSelectionChanged()">
-                            <option value="">System Default Microphone</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="speakerSelect">Browser Speaker (Output)</label>
-                        <select id="speakerSelect" onchange="onSpeakerSelectionChanged()">
-                            <option value="">System Default Speaker</option>
-                        </select>
-                    </div>
-                    <div class="shrink">
-                        <label>&nbsp;</label>
-                        <button class="secondary" onclick="refreshAudioDevices(true)">Detect Mics &amp; Speakers</button>
-                    </div>
-                </div>
-
-                <div class="row">
-                    <button id="btnConnect" onclick="connectRoom()">Connect Browser to Room</button>
+                    <button id="btnConnect" onclick="connectRoom()">Connect Browser</button>
                     <button class="danger shrink" id="btnDisconnect" onclick="disconnectRoom()" disabled>Disconnect</button>
+                    <button class="secondary shrink" onclick="copyShareUrl()">Share Link</button>
+                </div>
+                <div class="row">
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkSendCam" onchange="onCamToggleChanged()"> Share Browser Cam
+                    </label>
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkSendMic" onchange="onMicToggleChanged()"> Share Browser Mic
+                    </label>
+                    <label class="checkbox-line">
+                        <input type="checkbox" id="chkForceRelay"> Force Relay
+                    </label>
+                    <button class="secondary shrink" onclick="refreshAudioDevices(true)" style="padding: 5px 9px; font-size: 0.76rem;">Detect Audio</button>
+                </div>
+                <div>
+                    <label for="speakerSelect">Browser Output Speaker</label>
+                    <select id="speakerSelect" onchange="onSpeakerSelectionChanged()">
+                        <option value="">System Default Speaker</option>
+                    </select>
                 </div>
 
-                <div class="row">
-                    <button class="secondary" onclick="copyShareUrl()">Copy Browser Share Link</button>
-                    <button class="secondary" onclick="copyBundleJson()">Copy Token Bundle JSON</button>
-                    <button class="secondary" onclick="importBundleJson()">Paste Bundle JSON</button>
-                </div>
+                <details class="panel-details">
+                    <summary>Advanced: Tokens, Room ID, URL &amp; Browser Devices</summary>
+                    <div class="details-body">
+                        <div>
+                            <label for="browserToken">Browser JWT Token</label>
+                            <textarea id="browserToken" rows="2" placeholder="Auto-filled when creating room or paste JWT"></textarea>
+                            <div id="browserClaimsBadge" class="sub" style="margin-top:4px;"></div>
+                        </div>
+                        <div>
+                            <label for="roomId">Room ID</label>
+                            <input type="text" id="roomId" placeholder="Auto-filled from token or paste roomId">
+                        </div>
+                        <div>
+                            <label for="signalingUrl">Signaling WebSocket URL</label>
+                            <input type="text" id="signalingUrl" placeholder="wss://.../philips/rocc/mediaService/signaling">
+                        </div>
+                        <div>
+                            <label for="nginxOrigin">NGINX Origin Header (optional proxy)</label>
+                            <input type="text" id="nginxOrigin" placeholder="e.g. https://ipl.rnd-radcc-pci.hsp.philips.com">
+                        </div>
+                        <div>
+                            <label for="micSelect">Browser Microphone</label>
+                            <select id="micSelect" onchange="onMicSelectionChanged()">
+                                <option value="">System Default Microphone</option>
+                            </select>
+                        </div>
+                        <div class="row">
+                            <button class="secondary" onclick="copyBundleJson()">Copy Bundle JSON</button>
+                            <button class="secondary" onclick="importBundleJson()">Paste Bundle JSON</button>
+                        </div>
+                    </div>
+                </details>
             </div>
 
             <div class="card">
                 <h2>
-                    2. Native Agent Token & Launch Command
+                    2. Native Agent
                     <span class="row shrink" style="gap:6px;">
                         <span class="badge-info" id="sdkBadge" style="color:#4ade80;">rocc-webrtc-sdk</span>
-                        <span class="badge-info" id="osTag">Windows / macOS</span>
                     </span>
                 </h2>
 
-                <div>
-                    <label for="nativeToken">Native Agent JWT Token (optional helper for CLI)</label>
-                    <textarea id="nativeToken" rows="2" placeholder="Paste Native App JWT token (or click 'Create Local Room' above)"></textarea>
-                </div>
-
                 <div class="row">
                     <div>
-                        <label for="cmdPlatform">Platform</label>
-                        <select id="cmdPlatform" onchange="updateNativeCommand()">
-                            <option value="win">Windows (NativeWebRtcClient.exe)</option>
-                            <option value="mac">macOS (./build/NativeWebRtcClient)</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="cmdSource">Capture Source</label>
+                        <label for="cmdSource">Video Source</label>
                         <select id="cmdSource" onchange="updateNativeCommand()">
-                            <option value="synthetic">Synthetic 4K/1080p Pattern (--synthetic)</option>
-                            <option value="device0">Camera / Capture Device (--device 0)</option>
-                            <option value="screen">macOS Screen Capture (--screen)</option>
-                        </select>
-                    </div>
-                </div>
-
-                <div class="row">
-                    <div>
-                        <label for="cmdRes">Resolution</label>
-                        <select id="cmdRes" onchange="updateNativeCommand()">
-                            <option value="1920x1080">1920x1080 (1080p)</option>
-                            <option value="2560x1440">2560x1440 (1440p)</option>
-                            <option value="3840x2160">3840x2160 (4K UHD)</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="cmdFps">FPS</label>
-                        <select id="cmdFps" onchange="updateNativeCommand()">
-                            <option value="30" selected>30 fps</option>
-                            <option value="60">60 fps</option>
+                            <option value="device0">Camera (Device 0)</option>
+                            <option value="screen">Screen Capture</option>
+                            <option value="synthetic">Test Pattern</option>
                         </select>
                     </div>
                     <div>
@@ -406,89 +423,122 @@
 
                 <div class="row">
                     <div>
-                        <label for="cmdAudioMode">Native Audio Mode</label>
+                        <label for="cmdRes">Resolution</label>
+                        <select id="cmdRes" onchange="updateNativeCommand()">
+                            <option value="1920x1080">1080p</option>
+                            <option value="2560x1440">1440p</option>
+                            <option value="3840x2160">4K UHD</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="cmdFps">FPS</label>
+                        <select id="cmdFps" onchange="updateNativeCommand()">
+                            <option value="30" selected>30 fps</option>
+                            <option value="60">60 fps</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="cmdAudioMode">Native Audio</label>
                         <select id="cmdAudioMode" onchange="onNativeAudioModeChanged()">
-                            <option value="off">Off (Video Only)</option>
+                            <option value="mic" selected>Mic (--mic)</option>
                             <option value="tone">Test Tone (--audio)</option>
-                            <option value="mic">OS Microphone (--mic)</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="cmdNativeMic">Native Microphone</label>
-                        <select id="cmdNativeMic" onchange="updateNativeCommand()">
-                            <option value="default">Default Microphone</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="cmdNativeSpeaker">Native Speaker</label>
-                        <select id="cmdNativeSpeaker" onchange="updateNativeCommand()">
-                            <option value="">Default Speaker</option>
+                            <option value="off">Off</option>
                         </select>
                     </div>
                 </div>
 
-                <div class="row">
-                    <label class="checkbox-line">
-                        <input type="checkbox" id="chkHeadless" checked onchange="updateNativeCommand()"> Headless (--headless)
-                    </label>
-                    <label class="checkbox-line">
-                        <input type="checkbox" id="chkInsecureTls" onchange="updateNativeCommand()"> Insecure TLS (--insecure-tls)
-                    </label>
-                    <button class="secondary shrink" onclick="loadNativeAudioDevices()">Refresh Native Mics/Speakers</button>
-                </div>
-
-                <div class="code-box" id="nativeCmdBox"></div>
                 <div class="row">
                     <button id="btnLaunchNative" onclick="launchNativeApp()">Launch Native App</button>
                     <button class="danger shrink" id="btnStopNative" onclick="stopNativeApp()" disabled>Stop</button>
-                    <button class="secondary shrink" onclick="copyNativeCommand()">Copy Cmd</button>
+                    <label class="checkbox-line shrink">
+                        <input type="checkbox" id="chkShowWindow" onchange="onWindowModeToggle(false)"> Show Native Window
+                    </label>
                 </div>
 
-                <div style="border-top: 1px solid var(--border); padding-top: 10px; margin-top: 4px; display: flex; flex-direction: column; gap: 8px;">
-                    <label style="margin: 0;">Live SDK Media Controls (Milestone 2)</label>
-                    <div class="row">
-                        <button class="secondary" id="btnToggleNativeVideo" onclick="toggleNativeVideo()" disabled>Mute Video</button>
-                        <button class="secondary" id="btnToggleNativeAudio" onclick="toggleNativeAudio()" disabled>Mute Audio</button>
-                    </div>
-                    <div class="row">
-                        <select id="liveSourceSelect">
-                            <option value="synthetic">Synthetic Pattern</option>
-                            <option value="device">Camera (--device 0)</option>
-                            <option value="screen">macOS Screen</option>
-                        </select>
-                        <button class="secondary shrink" id="btnApplySource" onclick="applyLiveSource()" disabled>Switch Source (SetTrack)</button>
-                    </div>
-                    <div class="row">
-                        <select id="liveNativeMicSelect">
-                            <option value="default">Mic: Default</option>
-                        </select>
-                        <button class="secondary shrink" id="btnApplyNativeMic" onclick="applyLiveNativeMic()" disabled>Switch Native Mic</button>
-                    </div>
-                    <div class="row">
-                        <select id="liveNativeSpeakerSelect">
-                            <option value="default">Speaker: Default</option>
-                        </select>
-                        <button class="secondary shrink" id="btnApplyNativeSpeaker" onclick="applyLiveNativeSpeaker()" disabled>Switch Native Speaker</button>
-                    </div>
-                    <div class="row">
-                        <select id="liveBitrateSelect">
-                            <option value="0">Bitrate: Auto Ladder</option>
-                            <option value="2000000">Bitrate: 2 Mbps</option>
-                            <option value="5000000">Bitrate: 5 Mbps</option>
-                            <option value="10000000">Bitrate: 10 Mbps</option>
-                            <option value="20000000">Bitrate: 20 Mbps</option>
-                        </select>
-                        <button class="secondary shrink" id="btnApplyBitrate" onclick="applyLiveBitrate()" disabled>Set Bitrate (Encoding)</button>
-                    </div>
+                <div class="row">
+                    <button class="secondary" id="btnToggleNativeVideo" onclick="toggleNativeVideo()" disabled>Mute Video</button>
+                    <button class="secondary" id="btnToggleNativeAudio" onclick="toggleNativeAudio()" disabled>Mute Audio</button>
+                    <button class="secondary shrink" id="btnApplySource" onclick="applyLiveSource()" disabled>Switch Source</button>
                 </div>
+
+                <details class="panel-details">
+                    <summary>Advanced: Native Devices, Live Bitrate &amp; CLI</summary>
+                    <div class="details-body">
+                        <div class="row">
+                            <div>
+                                <label for="cmdPlatform">Platform</label>
+                                <select id="cmdPlatform" onchange="updateNativeCommand()">
+                                    <option value="win">Windows (.exe)</option>
+                                    <option value="mac">macOS</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="cmdNativeMic">Native Microphone</label>
+                                <select id="cmdNativeMic" onchange="updateNativeCommand()">
+                                    <option value="default">Default Microphone</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="cmdNativeSpeaker">Native Speaker</label>
+                                <select id="cmdNativeSpeaker" onchange="updateNativeCommand()">
+                                    <option value="">Default Speaker</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <label class="checkbox-line">
+                                <input type="checkbox" id="chkHeadless" checked onchange="onWindowModeToggle(true)"> Headless
+                            </label>
+                            <label class="checkbox-line">
+                                <input type="checkbox" id="chkInsecureTls" onchange="updateNativeCommand()"> Insecure TLS
+                            </label>
+                            <button class="secondary shrink" onclick="loadNativeAudioDevices()" style="padding: 5px 9px; font-size: 0.76rem;">Refresh Devices</button>
+                        </div>
+                        <div class="row">
+                            <select id="liveSourceSelect">
+                                <option value="synthetic">Synthetic Pattern</option>
+                                <option value="device">Camera (--device 0)</option>
+                                <option value="screen">Screen Capture</option>
+                            </select>
+                            <select id="liveNativeMicSelect">
+                                <option value="default">Mic: Default</option>
+                            </select>
+                            <button class="secondary shrink" id="btnApplyNativeMic" onclick="applyLiveNativeMic()" disabled>Apply Mic</button>
+                        </div>
+                        <div class="row">
+                            <select id="liveNativeSpeakerSelect">
+                                <option value="default">Speaker: Default</option>
+                            </select>
+                            <button class="secondary shrink" id="btnApplyNativeSpeaker" onclick="applyLiveNativeSpeaker()" disabled>Apply Speaker</button>
+                        </div>
+                        <div class="row">
+                            <select id="liveBitrateSelect">
+                                <option value="0">Bitrate: Auto Ladder</option>
+                                <option value="2000000">Bitrate: 2 Mbps</option>
+                                <option value="5000000">Bitrate: 5 Mbps</option>
+                                <option value="10000000">Bitrate: 10 Mbps</option>
+                                <option value="20000000">Bitrate: 20 Mbps</option>
+                            </select>
+                            <button class="secondary shrink" id="btnApplyBitrate" onclick="applyLiveBitrate()" disabled>Set Bitrate</button>
+                        </div>
+                        <div>
+                            <label for="nativeToken">Native Agent JWT Token</label>
+                            <textarea id="nativeToken" rows="2" placeholder="Auto-filled when creating room"></textarea>
+                        </div>
+                        <div class="code-box" id="nativeCmdBox"></div>
+                        <div class="row">
+                            <button class="secondary" onclick="copyNativeCommand()">Copy CLI Command</button>
+                        </div>
+                    </div>
+                </details>
             </div>
         </div>
 
-        <!-- RIGHT COLUMN: Remote Native Console Video + Stats + DataTrack KM Tester + Logs -->
-        <div style="display: flex; flex-direction: column; gap: 16px;">
+        <!-- RIGHT COLUMN: Remote Video + Stats + Tabbed Diagnostics / KM -->
+        <div style="display: flex; flex-direction: column; gap: 14px;">
             <div class="card">
                 <h2>
-                    <span>Remote Native Console Stream <span class="badge-info" id="trackMetaBadge">Waiting for track...</span></span>
+                    <span>Remote Stream <span class="badge-info" id="trackMetaBadge">Waiting for track...</span></span>
                     <div class="row shrink" style="gap: 6px;">
                         <button class="secondary" id="btnToggleRemoteAudio" onclick="toggleRemoteAudio()">Unmute Audio</button>
                         <button class="secondary" onclick="togglePixelated()">Sharp Pixels</button>
@@ -498,7 +548,8 @@
 
                 <div class="video-stage">
                     <video id="remoteVideo" autoplay playsinline muted tabindex="0"></video>
-                    <audio id="remoteAudio" autoplay playsinline muted controls style="width: 100%; height: 34px; display: block; background: #0b1120;"></audio>
+                    <video id="localVideo" autoplay playsinline muted></video>
+                    <audio id="remoteAudio" autoplay playsinline muted hidden></audio>
                 </div>
 
                 <div class="stats-bar">
@@ -506,45 +557,47 @@
                     <div class="stat-tile"><div class="k">FPS</div><div class="v" id="stFps">-</div></div>
                     <div class="stat-tile"><div class="k">Bitrate</div><div class="v" id="stBitrate">-</div></div>
                     <div class="stat-tile"><div class="k">Codec</div><div class="v" id="stCodec">-</div></div>
-                    <div class="stat-tile"><div class="k">Encoder (Native)</div><div class="v" id="stEncoder">-</div></div>
+                    <div class="stat-tile"><div class="k">Encoder</div><div class="v" id="stEncoder">-</div></div>
                     <div class="stat-tile"><div class="k">Audio RX</div><div class="v" id="stAudio">-</div></div>
                     <div class="stat-tile"><div class="k">RTT</div><div class="v" id="stRtt">-</div></div>
-                    <div class="stat-tile"><div class="k">Packets Lost</div><div class="v" id="stLost">-</div></div>
+                    <div class="stat-tile"><div class="k">Lost</div><div class="v" id="stLost">-</div></div>
                 </div>
             </div>
 
             <div class="card">
-                <h2>
-                    3. DataTrack & Remote KM Event Tester
-                    <label class="checkbox-line">
-                        <input type="checkbox" id="chkCaptureKm" onchange="toggleKmCapture()"> Capture Mouse/Keys on Video
-                    </label>
-                </h2>
-                <div class="row">
-                    <button class="secondary" onclick="sendKmSample('mouseMove')" id="btnKmMove" disabled>Send MouseMove</button>
-                    <button class="secondary" onclick="sendKmSample('mouseClick')" id="btnKmClick" disabled>Send LeftClick</button>
-                    <button class="secondary" onclick="sendKmSample('keyPress')" id="btnKmKey" disabled>Send Key 'A'</button>
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <div class="tabs">
+                        <button class="tab-btn active" onclick="switchDiagTab('native', this)">Native Logs</button>
+                        <button class="tab-btn" onclick="switchDiagTab('browser', this)">Signaling &amp; Browser Logs</button>
+                        <button class="tab-btn" onclick="switchDiagTab('km', this)">DataTrack / KM</button>
+                    </div>
+                    <button class="secondary shrink" onclick="clearActiveDiagLog()" style="padding: 5px 10px; font-size: 0.76rem;">Clear Logs</button>
                 </div>
-                <div class="row">
-                    <input type="text" id="customDcInput" placeholder='Custom JSON on km_control DataTrack, e.g. {"type":"PING"}' disabled>
-                    <button class="shrink" id="btnSendCustomDc" onclick="sendCustomDc()" disabled>Send JSON</button>
+
+                <div class="tab-pane active" id="tabPaneNative">
+                    <div class="log-box" id="nativeLogBox"></div>
                 </div>
-            </div>
 
-            <div class="card">
-                <h2>
-                    Signaling & WebRTC Diagnostics Log
-                    <button class="secondary" onclick="document.getElementById('logBox').innerHTML=''">Clear</button>
-                </h2>
-                <div class="log-box" id="logBox"></div>
-            </div>
+                <div class="tab-pane" id="tabPaneBrowser">
+                    <div class="log-box" id="logBox"></div>
+                </div>
 
-            <div class="card">
-                <h2>
-                    Native Agent Console Output
-                    <button class="secondary" onclick="document.getElementById('nativeLogBox').innerHTML=''">Clear</button>
-                </h2>
-                <div class="log-box" id="nativeLogBox"></div>
+                <div class="tab-pane" id="tabPaneKm">
+                    <div style="display: flex; flex-direction: column; gap: 10px;">
+                        <label class="checkbox-line">
+                            <input type="checkbox" id="chkCaptureKm" onchange="toggleKmCapture()"> Capture Mouse/Keys on Video
+                        </label>
+                        <div class="row">
+                            <button class="secondary" onclick="sendKmSample('mouseMove')" id="btnKmMove" disabled>Send MouseMove</button>
+                            <button class="secondary" onclick="sendKmSample('mouseClick')" id="btnKmClick" disabled>Send LeftClick</button>
+                            <button class="secondary" onclick="sendKmSample('keyPress')" id="btnKmKey" disabled>Send Key 'A'</button>
+                        </div>
+                        <div class="row">
+                            <input type="text" id="customDcInput" placeholder='Custom JSON on km_control DataTrack, e.g. {"type":"PING"}' disabled>
+                            <button class="shrink" id="btnSendCustomDc" onclick="sendCustomDc()" disabled>Send JSON</button>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -669,8 +722,11 @@ async function toggleNativeAudio() {
 }
 
 async function applyLiveSource() {
-    const src = document.getElementById('liveSourceSelect').value;
-    await sendNativeControl(`source:${src}`);
+    const src = document.getElementById('cmdSource').value;
+    const mapped = src === 'device0' ? 'device' : src;
+    const sel = document.getElementById('liveSourceSelect');
+    if (sel) sel.value = mapped;
+    await sendNativeControl(`source:${mapped}`);
 }
 
 async function applyLiveBitrate() {
@@ -807,6 +863,38 @@ async function captureSelectedMicTrack() {
     return stream.getAudioTracks()[0] || null;
 }
 
+function syncLocalPreview() {
+    const localVideoEl = document.getElementById('localVideo');
+    if (!localVideoEl) return;
+    const vTracks = localStream ? localStream.getVideoTracks().filter(t => t.readyState === 'live') : [];
+    if (vTracks.length > 0) {
+        localVideoEl.srcObject = new MediaStream(vTracks);
+        localVideoEl.style.display = 'block';
+        localVideoEl.play().catch(() => {});
+    } else {
+        localVideoEl.srcObject = null;
+        localVideoEl.style.display = 'none';
+    }
+}
+
+async function replaceLocalSenderTrack(kind, newTrack) {
+    for (const peer of peers.values()) {
+        let tr = peer.pc.getTransceivers().find(
+            t => t.receiver?.track?.kind === kind || t.sender?.track?.kind === kind
+        );
+        if (tr) {
+            await tr.sender.replaceTrack(newTrack);
+            if (newTrack && tr.direction !== 'sendrecv' && tr.direction !== 'sendonly') {
+                tr.direction = 'sendrecv';
+            } else if (!newTrack && tr.direction === 'sendrecv') {
+                tr.direction = 'recvonly';
+            }
+        } else if (newTrack) {
+            peer.pc.addTrack(newTrack, localStream);
+        }
+    }
+}
+
 async function updateLiveMicTrack(enabled) {
     if (!localStream) localStream = new MediaStream();
     localStream.getAudioTracks().forEach(t => {
@@ -824,20 +912,32 @@ async function updateLiveMicTrack(enabled) {
         }
     }
 
-    for (const peer of peers.values()) {
-        let tr = peer.pc.getTransceivers().find(t => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio');
-        if (tr) {
-            await tr.sender.replaceTrack(newTrack);
-            if (newTrack && tr.direction !== 'sendrecv' && tr.direction !== 'sendonly') {
-                tr.direction = 'sendrecv';
-            } else if (!newTrack && tr.direction === 'sendrecv') {
-                tr.direction = 'recvonly';
-            }
-        } else if (newTrack) {
-            peer.pc.addTrack(newTrack, localStream);
+    await replaceLocalSenderTrack('audio', newTrack);
+    if (newTrack) log(`Browser microphone active: ${newTrack.label || 'default'}`, 'ok');
+}
+
+async function updateLiveCamTrack(enabled) {
+    if (!localStream) localStream = new MediaStream();
+    localStream.getVideoTracks().forEach(t => {
+        localStream.removeTrack(t);
+        t.stop();
+    });
+
+    let newTrack = null;
+    if (enabled) {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            newTrack = stream.getVideoTracks()[0] || null;
+            if (newTrack) localStream.addTrack(newTrack);
+        } catch (err) {
+            log(`Could not open browser camera (${err.message}).`, 'warn');
+            document.getElementById('chkSendCam').checked = false;
         }
     }
-    if (newTrack) log(`Browser microphone active: ${newTrack.label || 'default'}`, 'ok');
+
+    syncLocalPreview();
+    await replaceLocalSenderTrack('video', newTrack);
+    if (newTrack) log(`Browser camera active: ${newTrack.label || 'default'}`, 'ok');
 }
 
 async function onMicSelectionChanged() {
@@ -851,6 +951,24 @@ async function onMicToggleChanged() {
     if (peers.size > 0 || (localStream && localStream.getAudioTracks().length > 0)) {
         await updateLiveMicTrack(checked);
     }
+}
+
+async function onCamToggleChanged() {
+    const checked = document.getElementById('chkSendCam').checked;
+    if (peers.size > 0 || checked || (localStream && localStream.getVideoTracks().length > 0)) {
+        await updateLiveCamTrack(checked);
+    }
+}
+
+function onWindowModeToggle(fromHeadlessCheckbox) {
+    const chkHeadless = document.getElementById('chkHeadless');
+    const chkShowWindow = document.getElementById('chkShowWindow');
+    if (fromHeadlessCheckbox) {
+        chkShowWindow.checked = !chkHeadless.checked;
+    } else {
+        chkHeadless.checked = !chkShowWindow.checked;
+    }
+    updateNativeCommand();
 }
 
 async function toggleRemoteAudio() {
@@ -1023,6 +1141,7 @@ async function generateRoccRoom() {
     btn.disabled = true;
     btn.textContent = 'Creating ROCC Room...';
     try {
+        btn.textContent = 'Create ROCC Room';
         const originVal = document.getElementById('nginxOrigin').value.trim() || defaultRoccOrigin;
         const res = await fetch('/api/rocc/rooms', {
             method: 'POST',
@@ -1043,7 +1162,7 @@ async function generateRoccRoom() {
         log(`ROCC token generation failed: ${err.message}`, 'error');
     } finally {
         btn.disabled = false;
-        btn.textContent = 'Create ROCC Room (.env)';
+        btn.textContent = 'Create ROCC Room';
     }
 }
 
@@ -1066,6 +1185,7 @@ async function generateLocalRoom() {
 }
 
 async function launchNativeApp() {
+    unlockRemoteAudioFromGesture();
     const token = document.getElementById('nativeToken').value.trim();
     const roomId = document.getElementById('roomId').value.trim();
     if (!token || !roomId) {
@@ -1224,7 +1344,37 @@ function setKmButtonsEnabled(enabled) {
     });
 }
 
+function switchDiagTab(which, btnEl) {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+    if (btnEl) btnEl.classList.add('active');
+    const idMap = { native: 'tabPaneNative', browser: 'tabPaneBrowser', km: 'tabPaneKm' };
+    const target = document.getElementById(idMap[which] || 'tabPaneNative');
+    if (target) target.classList.add('active');
+}
+
+function clearActiveDiagLog() {
+    const nativeActive = document.getElementById('tabPaneNative')?.classList.contains('active');
+    const id = nativeActive ? 'nativeLogBox' : 'logBox';
+    const box = document.getElementById(id);
+    if (box) box.innerHTML = '';
+}
+
+function unlockRemoteAudioFromGesture() {
+    const a = document.getElementById('remoteAudio');
+    if (!a) return;
+    a.muted = false;
+    a.removeAttribute('muted');
+    a.volume = 1.0;
+    applySelectedSpeaker().catch(() => {});
+    if (a.srcObject) {
+        a.play().catch(() => {});
+    }
+    syncRemoteAudioButton();
+}
+
 async function connectRoom() {
+    unlockRemoteAudioFromGesture();
     browserToken = document.getElementById('browserToken').value.trim();
     roomId = document.getElementById('roomId').value.trim();
     const signalingUrl = document.getElementById('signalingUrl').value.trim();
@@ -1236,17 +1386,24 @@ async function connectRoom() {
 
     const wantCam = document.getElementById('chkSendCam').checked;
     const wantMic = document.getElementById('chkSendMic').checked;
-    if ((wantCam || wantMic) && !localStream) {
+    const hasCam = !!(localStream && localStream.getVideoTracks().length > 0);
+    const hasMic = !!(localStream && localStream.getAudioTracks().length > 0);
+    if ((wantCam && !hasCam) || (wantMic && !hasMic)) {
         try {
+            const needCam = wantCam && !hasCam;
+            const needMic = wantMic && !hasMic;
             const micId = document.getElementById('micSelect').value;
-            const audioOpt = wantMic ? (micId ? { deviceId: { exact: micId } } : true) : false;
-            localStream = await navigator.mediaDevices.getUserMedia({ video: wantCam, audio: audioOpt });
+            const audioOpt = needMic ? (micId ? { deviceId: { exact: micId } } : true) : false;
+            const captured = await navigator.mediaDevices.getUserMedia({ video: needCam, audio: audioOpt });
+            if (!localStream) localStream = new MediaStream();
+            captured.getTracks().forEach(t => localStream.addTrack(t));
             await refreshAudioDevices(false);
             log(`Captured local browser media (cam=${wantCam}, mic=${wantMic}).`, 'info');
         } catch (err) {
-            log(`Could not access local browser media (${err.message}); continuing receive-only.`, 'warn');
+            log(`Could not access local browser media (${err.message}); continuing with available tracks.`, 'warn');
         }
     }
+    syncLocalPreview();
 
     manualDisconnect = false;
     document.getElementById('btnConnect').disabled = true;
@@ -1359,6 +1516,11 @@ function disconnectRoom() {
         ws = null;
     }
     closeAllPeers();
+    if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+    }
+    syncLocalPreview();
     setStatus('ws', false, 'Signaling: Disconnected');
     setStatus('auth', false, 'Auth: Idle');
     document.getElementById('btnConnect').disabled = false;

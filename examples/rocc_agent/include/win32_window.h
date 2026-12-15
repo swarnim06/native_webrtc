@@ -32,9 +32,8 @@ public:
     void Show(int cmd_show);
     int RunMessageLoop();
 
-    // Attach VideoRenderers to automatically update UI panels
-    void AttachLocalRenderer(rtc::scoped_refptr<VideoRenderer> local_renderer);
-    void AttachRemoteRenderer(rtc::scoped_refptr<VideoRenderer> remote_renderer);
+    void AttachLocalRenderer(std::shared_ptr<VideoRenderer> local_renderer);
+    void AttachRemoteRenderer(std::shared_ptr<VideoRenderer> remote_renderer);
 
 private:
     static LRESULT CALLBACK WndProcSetup(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -49,6 +48,7 @@ private:
         int width{0};
         int height{0};
         BITMAPINFO bmi{};
+        std::weak_ptr<VideoRenderer> renderer;
     };
 
     HINSTANCE hinstance_{nullptr};

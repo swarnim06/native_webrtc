@@ -1,5 +1,5 @@
 # ==============================================================================
-# Downloads pinned prebuilt libwebrtc (Shiguredo m155.8059.1.0) for Windows x64.
+# Downloads pinned prebuilt libwebrtc (Shiguredo m157.8103.4.0) for Windows x64.
 # ==============================================================================
 param(
     [switch]$Force
@@ -14,7 +14,7 @@ $targetDir = Join-Path $thirdPartyDir "webrtc"
 $webrtcLib = Join-Path $targetDir "lib\webrtc.lib"
 $versionsFile = Join-Path $targetDir "VERSIONS"
 
-$expectedBuildVersion = "155.8059.1.0"
+$expectedBuildVersion = "157.8103.4.0"
 $releaseTag = "m$expectedBuildVersion"
 $archiveName = "webrtc.windows_x86_64.zip"
 

@@ -85,8 +85,10 @@ std::shared_ptr<ScreencastTrackSource> WebRtcClient::CreateVideoCapturePipeline(
     } else if (mode == "screen") {
 #ifdef __APPLE__
         backend = std::make_unique<MacScreenCaptureBackend>(index);
+#elif defined(_WIN32)
+        backend = std::make_unique<WinScreenCaptureBackend>(index);
 #else
-        std::cerr << "[WebRTC] Screen capture (--screen) is currently implemented for macOS only."
+        std::cerr << "[WebRTC] Screen capture (--screen) is currently implemented for macOS and Windows only."
                   << std::endl;
 #endif
     } else {
@@ -119,12 +121,14 @@ std::shared_ptr<ScreencastTrackSource> WebRtcClient::CreateVideoCapturePipeline(
 }
 
 bool WebRtcClient::Initialize(SignalingClient* signaling,
-                              std::shared_ptr<VideoRenderer> remote_renderer) {
+                              std::shared_ptr<VideoRenderer> remote_renderer,
+                              std::shared_ptr<VideoRenderer> local_renderer) {
     if (initialized_) {
         return true;
     }
     signaling_ = signaling;
     remote_renderer_ = std::move(remote_renderer);
+    local_renderer_ = std::move(local_renderer);
 
     rocc::webrtc::WebRtcClientConfig sdk_cfg;
     sdk_cfg.enable_audio = true;
@@ -164,6 +168,9 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
     local_video_track_ = vtrack_res.value();
     (void)local_video_track_->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
     (void)local_video_track_->SetEnabled(true);
+    if (local_renderer_) {
+        local_video_track_->AddSink(local_renderer_);
+    }
 
     if (!config_.speaker_device.empty()) {
         const auto spk_err = sdk_client_->SetAudioOutputDevice(config_.speaker_device);
@@ -174,25 +181,43 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
     }
 
     if (config_.enable_audio_track || config_.use_hardware_mic) {
+        const bool requested_tone = config_.enable_audio_track && !config_.use_hardware_mic;
+        bool use_hw_mic = config_.use_hardware_mic;
+        bool mic_unavailable = false;
+#ifdef __APPLE__
+        if (use_hw_mic && !EnsureMacMicrophonePermission()) {
+            std::cerr << "[Audio] macOS Microphone permission denied (TCC) for this process/terminal.\n"
+                      << "[Audio] Native mic send is muted (NOT playing 440Hz tone). "
+                      << "To send real mic audio: grant Microphone in System Settings -> Privacy & Security -> Microphone "
+                      << "or run NativeWebRtcClient from Terminal.app, or launch with --audio for synthetic test tone."
+                      << std::endl;
+            use_hw_mic = false;
+            mic_unavailable = true;
+        }
+#endif
         rocc::webrtc::AudioSourceConfig acfg;
-        acfg.input_mode = config_.use_hardware_mic
+        acfg.input_mode = use_hw_mic
             ? rocc::webrtc::AudioInputMode::PlatformDevice
             : rocc::webrtc::AudioInputMode::ExternalPcm;
         auto asrc_res = sdk_client_->CreateAudioSource(acfg);
         if (asrc_res.ok()) {
             audio_source_ = asrc_res.value();
-            if (config_.use_hardware_mic && !config_.mic_device.empty()) {
+            if (use_hw_mic && !config_.mic_device.empty()) {
                 const auto mic_err = sdk_client_->SetAudioInputDevice(config_.mic_device);
                 if (!mic_err.ok()) {
                     std::cerr << "[Audio] Mic selection failed (" << config_.mic_device
-                              << "): " << mic_err.message << std::endl;
+                              << "): " << mic_err.message << ". Native mic send muted."
+                              << std::endl;
+                    use_hw_mic = false;
+                    mic_unavailable = true;
+                    (void)sdk_client_->SetUseExternalAudioInput(true);
                 }
             }
             auto atrack_res = sdk_client_->CreateAudioTrack("rocc-audio-" + GenerateUuidV4(), audio_source_);
             if (atrack_res.ok()) {
                 local_audio_track_ = atrack_res.value();
-                (void)local_audio_track_->SetEnabled(true);
-                if (!config_.use_hardware_mic) {
+                (void)local_audio_track_->SetEnabled(!mic_unavailable);
+                if (requested_tone && !mic_unavailable) {
                     stop_audio_ = false;
                     audio_thread_ = std::thread(&WebRtcClient::AudioToneLoop, this);
                 }
@@ -233,9 +258,12 @@ void WebRtcClient::Shutdown() {
         stats_thread_.join();
     }
 
-    stop_audio_ = true;
-    if (audio_thread_.joinable()) {
-        audio_thread_.join();
+    {
+        std::lock_guard<std::mutex> audio_lock(audio_control_mutex_);
+        stop_audio_ = true;
+        if (audio_thread_.joinable()) {
+            audio_thread_.join();
+        }
     }
 
     CloseAllSessions();
@@ -245,6 +273,9 @@ void WebRtcClient::Shutdown() {
         if (video_source_) {
             video_source_->StopBackend();
             video_source_.reset();
+        }
+        if (local_video_track_ && local_renderer_) {
+            local_video_track_->RemoveSink(local_renderer_);
         }
         local_video_track_.reset();
         local_audio_track_.reset();
@@ -300,16 +331,20 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
     if (!initialized_ || !sdk_client_ || remote.id.empty()) {
         return nullptr;
     }
-    if (remote.id == config_.my_user_id) {
-        return nullptr;
-    }
 
+    std::string my_uid;
+    std::string my_uname;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
+        if (remote.id == config_.my_user_id) {
+            return nullptr;
+        }
         auto it = sessions_.find(remote.id);
         if (it != sessions_.end()) {
             return it->second;
         }
+        my_uid = config_.my_user_id;
+        my_uname = config_.my_unique_name;
     }
 
     PeerSession::Callbacks cb;
@@ -339,6 +374,9 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
                   << " rttMs=" << stats.current_rtt_ms
                   << " bweKbps=" << static_cast<long>(stats.available_outgoing_bitrate_bps / 1000.0)
                   << " lost=" << stats.packets_lost
+                  << " txAudioBytes=" << stats.audio_bytes_sent
+                  << " rxAudioBytes=" << stats.audio_bytes_received
+                  << " rxAudioPkts=" << stats.audio_packets_received
                   << " limit=" << (stats.quality_limitation_reason.empty() ? "none" : stats.quality_limitation_reason)
                   << " impl=" << (stats.encoder_implementation.empty() ? "?" : stats.encoder_implementation)
                   << " hw=" << (stats.is_hardware_encoder ? 1 : 0)
@@ -355,8 +393,8 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
     }
 
     auto session = std::make_shared<PeerSession>(
-        config_.my_user_id,
-        config_.my_unique_name,
+        std::move(my_uid),
+        std::move(my_uname),
         remote,
         config_.stream,
         std::move(cb));
@@ -415,13 +453,21 @@ void WebRtcClient::OnRoccAuthenticated(const rocc::AuthResponsePayload& auth) {
         if (s) s->Close();
     }
 
-    std::cout << "[WebRTC] Authenticated as userId=" << config_.my_user_id
+    std::string uid_snapshot;
+    std::vector<rocc::ParticipantInfo> pending_participants;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        uid_snapshot = config_.my_user_id;
+        pending_participants = auth.participants;
+    }
+
+    std::cout << "[WebRTC] Authenticated as userId=" << uid_snapshot
               << ", sessionId=" << auth.session_id
-              << ", room participants=" << auth.participants.size()
+              << ", room participants=" << pending_participants.size()
               << ", iceServers=" << auth.ice_servers.size() << std::endl;
 
-    for (const auto& remote : auth.participants) {
-        if (remote.id != config_.my_user_id) {
+    for (const auto& remote : pending_participants) {
+        if (remote.id != uid_snapshot) {
             GetOrCreateSession(remote, /*initiate_offer=*/true);
         }
     }
@@ -438,7 +484,7 @@ void WebRtcClient::OnRoccSdp(const rocc::SdpMessagePayload& sdp) {
 
 void WebRtcClient::OnRoccIce(const rocc::IceMessagePayload& ice) {
     if (!initialized_) return;
-    auto session = GetOrCreateSession(ice.sender, /*initiate_offer=*/true);
+    auto session = GetOrCreateSession(ice.sender, /*initiate_offer=*/false);
     if (session) {
         session->HandleRemoteIceCandidate(ice.ice_candidate);
     }
@@ -471,7 +517,10 @@ void WebRtcClient::OnRemoteSdp(const std::string& type, const std::string& sdp) 
     payload.type = type;
     payload.sdp = sdp;
     payload.sender = {"legacy-peer", "LegacyPeer"};
-    payload.receiver_id = config_.my_user_id;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        payload.receiver_id = config_.my_user_id;
+    }
     OnRoccSdp(payload);
 }
 
@@ -480,7 +529,10 @@ void WebRtcClient::OnRemoteIceCandidate(const std::string& mid,
                                         const std::string& candidate) {
     rocc::IceMessagePayload payload;
     payload.sender = {"legacy-peer", "LegacyPeer"};
-    payload.receiver_id = config_.my_user_id;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        payload.receiver_id = config_.my_user_id;
+    }
     payload.ice_candidate.sdp_mid = mid;
     payload.ice_candidate.sdp_mline_index = mline_index;
     payload.ice_candidate.candidate = candidate;
@@ -549,6 +601,7 @@ bool WebRtcClient::SetAudioEnabled(bool enabled) {
 
 bool WebRtcClient::SetAudioInputDevice(const std::string& device_id_or_index) {
     if (!initialized_ || !sdk_client_) return false;
+    std::lock_guard<std::mutex> audio_lock(audio_control_mutex_);
     stop_audio_ = true;
     if (audio_thread_.joinable()) {
         audio_thread_.join();
@@ -569,8 +622,23 @@ bool WebRtcClient::SetAudioOutputDevice(const std::string& device_id_or_index) {
 
 bool WebRtcClient::UseAudioToneInput() {
     if (!initialized_ || !sdk_client_) return false;
+    std::lock_guard<std::mutex> audio_lock(audio_control_mutex_);
+    {
+        std::lock_guard<std::mutex> media_lock(media_mutex_);
+        if (!audio_source_) {
+            std::cerr << "[MediaControl] Cannot switch to tone input: audio track was not enabled at startup (--audio)."
+                      << std::endl;
+            return false;
+        }
+    }
     const auto err = sdk_client_->SetUseExternalAudioInput(true);
     if (!err.ok()) return false;
+    {
+        std::lock_guard<std::mutex> media_lock(media_mutex_);
+        if (local_audio_track_) {
+            (void)local_audio_track_->SetEnabled(true);
+        }
+    }
     if (!audio_thread_.joinable()) {
         stop_audio_ = false;
         audio_thread_ = std::thread(&WebRtcClient::AudioToneLoop, this);
@@ -596,6 +664,9 @@ bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
     auto new_track = track_res.value();
     (void)new_track->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
     (void)new_track->SetEnabled(true);
+    if (local_renderer_) {
+        new_track->AddSink(local_renderer_);
+    }
 
     std::vector<std::shared_ptr<PeerSession>> snapshot;
     {
@@ -607,12 +678,15 @@ bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
     }
 
     std::shared_ptr<ScreencastTrackSource> old_src;
+    std::shared_ptr<rocc::webrtc::VideoTrack> old_track;
     {
         std::lock_guard<std::mutex> lock(media_mutex_);
         old_src = std::move(video_source_);
+        old_track = std::move(local_video_track_);
         video_source_ = std::move(new_src);
         local_video_track_ = std::move(new_track);
     }
+    if (old_track && local_renderer_) old_track->RemoveSink(local_renderer_);
     if (old_src) old_src->StopBackend();
 
     std::cout << "[MediaControl] Live switched video source -> " << mode

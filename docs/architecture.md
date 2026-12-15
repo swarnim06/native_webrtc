@@ -9,7 +9,7 @@
 
 ## 2. Module Layout
 - **`include/rocc/webrtc/`**: Public headers (`WebRtcClient`, `PeerConnection`, `PeerConnectionObserver`, config/types/error/version).
-- **`src/core/`**: `WebRtcClient`, `SdkContext`, type string conversions, versioning.
+- **`src/core/`**: `WebRtcClient` (with internal lifecycle `Impl`), type string conversions, versioning.
 - **`src/peer/`**: `PeerConnection` PImpl lifecycle and observer state management.
 - **`src/signaling/`**: `SessionDescription`, `IceCandidate`, and `RTCConfiguration` validation and conversion.
 - **`src/adapters/libwebrtc/`**: `NativeObserverBridge`, `PeerConnectionFactory` + `Thread` ownership, async SDP/ICE observer bridges.

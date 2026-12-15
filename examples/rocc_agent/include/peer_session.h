@@ -40,6 +40,7 @@ public:
 
     std::vector<rocc::IceCandidateInfo> OnRemoteDescriptionApplied();
     void ResetIgnoreOffer() { ignore_offer_ = false; }
+    void ClearRemoteAnswerPending() { is_setting_remote_answer_pending_ = false; }
     bool OnIceCandidateReceived(const rocc::IceCandidateInfo& candidate);
 
     size_t PendingIceCount() const { return pending_ice_candidates_.size(); }
@@ -66,6 +67,10 @@ struct PeerSessionStats {
     double current_rtt_ms{-1.0};
     double available_outgoing_bitrate_bps{0.0};
     std::uint64_t packets_lost{0};
+    std::uint64_t audio_bytes_sent{0};
+    std::uint64_t audio_packets_sent{0};
+    std::uint64_t audio_bytes_received{0};
+    std::uint64_t audio_packets_received{0};
 };
 
 // Manages one rocc::webrtc::PeerConnection per remote ROCC participant.
@@ -79,6 +84,8 @@ public:
     using StatsReportFn = std::function<void(const PeerSessionStats& stats)>;
     using RemoteVideoTrackFn = std::function<void(const std::string& participant_id,
                                                   std::shared_ptr<rocc::webrtc::VideoTrack> track)>;
+    using RemoteAudioTrackFn = std::function<void(const std::string& participant_id,
+                                                  std::shared_ptr<rocc::webrtc::AudioTrack> track)>;
 
     struct Callbacks {
         SendSdpFn on_send_sdp;
@@ -86,6 +93,7 @@ public:
         KmEventFn on_km_event;
         StatsReportFn on_stats;
         RemoteVideoTrackFn on_remote_video_track;
+        RemoteAudioTrackFn on_remote_audio_track;
     };
 
     PeerSession(std::string my_user_id,
@@ -148,6 +156,7 @@ private:
     std::shared_ptr<rocc::webrtc::RtpSender> video_sender_;
     std::shared_ptr<rocc::webrtc::RtpSender> audio_sender_;
     std::vector<std::shared_ptr<rocc::webrtc::VideoTrack>> remote_video_tracks_;
+    std::vector<std::shared_ptr<rocc::webrtc::AudioTrack>> remote_audio_tracks_;
 };
 
 } // namespace webrtc_demo

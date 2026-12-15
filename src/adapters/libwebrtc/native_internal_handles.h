@@ -3,6 +3,7 @@
 #include "adapters/libwebrtc/native_bridge.h"
 
 #include "api/audio/audio_device.h"
+#include "api/audio/audio_processing.h"
 #include "api/data_channel_interface.h"
 #include "api/media_stream_interface.h"
 #include "api/peer_connection_interface.h"
@@ -45,21 +46,23 @@ struct FactoryResourceRegistry {
         {
             std::lock_guard<std::recursive_mutex> lock(mutex);
             releasers.erase(handle);
-            if (release_fn) {
-                release_fn(handle);
-            }
+        }
+        if (release_fn) {
+            release_fn(handle);
         }
         delete handle;
     }
 
     void ReleaseAllBeforeThreadShutdown() {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
-        alive = false;
-        while (!releasers.empty()) {
-            auto it = releasers.begin();
-            void* key = it->first;
-            void (*fn)(void*) = it->second;
-            releasers.erase(it);
+        std::unordered_map<void*, void (*)(void*)> pending;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            alive = false;
+            pending.swap(releasers);
+        }
+        // Invoke releasers outside mutex to avoid ABBA deadlock when releasers
+        // perform BlockingCall onto signaling_thread while signaling_thread registers handles.
+        for (const auto& [key, fn] : pending) {
             if (fn) {
                 fn(key);
             }
@@ -77,8 +80,12 @@ struct RoccNativeFactory {
     std::unique_ptr<::webrtc::Thread> network_thread;
     std::unique_ptr<::webrtc::Thread> worker_thread;
     std::unique_ptr<::webrtc::Thread> signaling_thread;
+    ::webrtc::Thread* worker_thread_raw{nullptr};
     ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> adm;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+#ifdef __APPLE__
+    void* objc_factory{nullptr};
+#endif
     NativeLogFn log_fn{nullptr};
     void* log_ctx{nullptr};
 };
@@ -86,6 +93,7 @@ struct RoccNativeFactory {
 struct RoccNativePc {
     std::shared_ptr<FactoryResourceRegistry> registry;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+    void* objc_factory{nullptr};
     std::shared_ptr<NativeObserverBridge> bridge;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionInterface> pc;
     std::atomic<bool> closed{false};
@@ -95,33 +103,41 @@ struct RoccNativePc {
 
 struct RoccNativeSender {
     std::shared_ptr<FactoryResourceRegistry> registry;
+    std::mutex mutex;
     ::webrtc::scoped_refptr<::webrtc::RtpSenderInterface> sender;
+    void* objc_factory{nullptr};
 };
 
 struct RoccNativeReceiver {
     std::shared_ptr<FactoryResourceRegistry> registry;
+    std::mutex mutex;
     ::webrtc::scoped_refptr<::webrtc::RtpReceiverInterface> receiver;
 };
 
 struct RoccNativeTransceiver {
     std::shared_ptr<FactoryResourceRegistry> registry;
+    std::mutex mutex;
     ::webrtc::scoped_refptr<::webrtc::RtpTransceiverInterface> transceiver;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+    void* objc_factory{nullptr};
 };
 
 ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CreateSdkAudioDeviceModule();
+::webrtc::scoped_refptr<::webrtc::AudioProcessing> CreateSdkAudioProcessing();
 RoccNativeTrack* WrapNativeMediaTrack(
     ::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> track,
     const std::shared_ptr<FactoryResourceRegistry>& registry);
 RoccNativeSender* WrapNativeSenderHandle(
     ::webrtc::scoped_refptr<::webrtc::RtpSenderInterface> sender,
-    const std::shared_ptr<FactoryResourceRegistry>& registry);
+    const std::shared_ptr<FactoryResourceRegistry>& registry,
+    void* objc_factory = nullptr);
 RoccNativeReceiver* WrapNativeReceiverHandle(
     ::webrtc::scoped_refptr<::webrtc::RtpReceiverInterface> receiver,
     const std::shared_ptr<FactoryResourceRegistry>& registry);
 RoccNativeTransceiver* WrapNativeTransceiverHandle(
     ::webrtc::scoped_refptr<::webrtc::RtpTransceiverInterface> tx,
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory,
-    const std::shared_ptr<FactoryResourceRegistry>& registry);
+    const std::shared_ptr<FactoryResourceRegistry>& registry,
+    void* objc_factory = nullptr);
 
 }  // namespace rocc::webrtc::internal

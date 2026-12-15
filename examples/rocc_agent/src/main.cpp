@@ -8,10 +8,16 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if ENABLE_WIN32_UI
+#include "win32_window.h"
+#endif
+#elif defined(__APPLE__) && ENABLE_MAC_UI
+#include "mac_window.h"
 #endif
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -247,7 +253,13 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
     }
 
     if (opts.user_name.empty()) {
+#ifdef __APPLE__
+        opts.user_name = "MacNativeClient";
+#elif defined(_WIN32)
         opts.user_name = "WindowsNativeClient";
+#else
+        opts.user_name = "LinuxNativeClient";
+#endif
     }
     opts.rtc_config.my_unique_name = opts.user_name;
 
@@ -265,17 +277,6 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
 
     return true;
 }
-
-#if defined(_WIN32) && ENABLE_WIN32_UI
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE || msg == WM_DESTROY) {
-        g_shutdown_requested = true;
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-#endif
 
 } // namespace
 
@@ -303,10 +304,25 @@ int main(int argc, char* argv[]) {
         auto json_escape = [](const std::string& s) {
             std::string out;
             out.reserve(s.size() + 8);
-            for (char c : s) {
-                if (c == '\\' || c == '"') out.push_back('\\');
-                if (c == '\n' || c == '\r') out.push_back(' ');
-                else out.push_back(c);
+            for (unsigned char c : s) {
+                switch (c) {
+                    case '\\': out += "\\\\"; break;
+                    case '"': out += "\\\""; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                            out += buf;
+                        } else {
+                            out.push_back(static_cast<char>(c));
+                        }
+                        break;
+                }
             }
             return out;
         };
@@ -374,14 +390,16 @@ int main(int argc, char* argv[]) {
     }
 
     std::shared_ptr<webrtc_demo::VideoRenderer> renderer;
-#if defined(_WIN32) && ENABLE_WIN32_UI
+    std::shared_ptr<webrtc_demo::VideoRenderer> local_renderer;
+#if (defined(_WIN32) && ENABLE_WIN32_UI) || (defined(__APPLE__) && ENABLE_MAC_UI)
     if (!opts.headless) {
         renderer = std::make_shared<webrtc_demo::VideoRenderer>();
+        local_renderer = std::make_shared<webrtc_demo::VideoRenderer>();
     }
 #endif
 
     auto rtc_client = std::make_shared<webrtc_demo::WebRtcClient>(opts.rtc_config);
-    if (!rtc_client->Initialize(&signaling, renderer)) {
+    if (!rtc_client->Initialize(&signaling, renderer, local_renderer)) {
         std::cerr << "[Main] Failed to initialize WebRtcClient" << std::endl;
         return 1;
     }
@@ -455,42 +473,34 @@ int main(int argc, char* argv[]) {
 
 #if defined(_WIN32) && ENABLE_WIN32_UI
     if (!opts.headless && renderer) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = WndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"RoccNativeWebRtcWnd";
-        RegisterClassW(&wc);
-
-        HWND hwnd = CreateWindowExW(
-            0, wc.lpszClassName, L"ROCC Native WebRTC Agent",
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 960, 540,
-            nullptr, nullptr, wc.hInstance, nullptr);
-
-        std::vector<uint8_t> rgba_buf;
-        MSG msg{};
-        while (!g_shutdown_requested) {
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        webrtc_demo::Win32Window window(GetModuleHandleW(nullptr), 1280, 540);
+        if (window.Create(L"ROCC Native WebRTC Agent")) {
+            window.AttachLocalRenderer(local_renderer);
+            window.AttachRemoteRenderer(renderer);
+            window.Show(SW_SHOW);
+            MSG msg{};
+            while (!g_shutdown_requested) {
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) {
+                        g_shutdown_requested = true;
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
-            int w = 0;
-            int h = 0;
-            if (hwnd && renderer->GetLatestFrame(rgba_buf, w, h) && w > 0 && h > 0) {
-                HDC hdc = GetDC(hwnd);
-                BITMAPINFO bmi{};
-                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth = w;
-                bmi.bmiHeader.biHeight = -h;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-                StretchDIBits(hdc, 0, 0, rc.right, rc.bottom, 0, 0, w, h,
-                              rgba_buf.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
-                ReleaseDC(hwnd, hdc);
+        }
+    } else
+#elif defined(__APPLE__) && ENABLE_MAC_UI
+    if (!opts.headless && renderer) {
+        webrtc_demo::MacVideoWindow window(1280, 560);
+        if (window.Create("ROCC Native WebRTC Agent (Local & Remote)")) {
+            window.AttachLocalRenderer(local_renderer);
+            window.AttachRemoteRenderer(renderer);
+            while (!g_shutdown_requested && window.PollEventsAndRender()) {
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            g_shutdown_requested = true;
         }
     } else
 #endif

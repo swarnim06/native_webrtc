@@ -1,14 +1,265 @@
 #include "rocc/webrtc/webrtc_client.h"
-#include "core/sdk_context.h"
+#include "adapters/libwebrtc/native_bridge.h"
+#include "common/logger.h"
+#include "media/media_internal.h"
 
+#include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 namespace rocc::webrtc {
 
+Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
+    internal::RoccNativeFactory* factory,
+    const PeerConnectionConfig& config,
+    std::shared_ptr<PeerConnectionObserver> observer);
+
+namespace {
+
+void ForwardNativeLog(void* ctx, int level, const char* msg) {
+    auto* logger = static_cast<internal::SdkLogger*>(ctx);
+    if (logger && msg) {
+        logger->Log(static_cast<LogLevel>(level), msg);
+    }
+}
+
+}  // namespace
+
 class WebRtcClient::Impl {
 public:
-    explicit Impl(const WebRtcClientConfig& config) : context(config) {}
-    internal::SdkContext context;
+    explicit Impl(WebRtcClientConfig cfg)
+        : config(std::move(cfg)),
+          logger(std::make_shared<internal::SdkLogger>(config.log)) {}
+
+    ~Impl() { Shutdown(); }
+
+    Error Initialize() {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        if (native_factory) {
+            return Error::Make(ErrorCode::AlreadyInitialized, "WebRtcClient already initialized");
+        }
+        shutting_down.store(false, std::memory_order_release);
+
+        char err_buf[512] = {0};
+        native_factory = internal::NativeFactory_Create(
+            config.enable_audio,
+            config.enable_video,
+            config.prefer_hardware_codecs,
+            &ForwardNativeLog,
+            logger.get(),
+            err_buf,
+            sizeof(err_buf));
+
+        if (!native_factory) {
+            return Error::Make(ErrorCode::InternalError, err_buf);
+        }
+        return Error::Ok();
+    }
+
+    void Shutdown() {
+        // Hold lifecycle_mutex across peer draining so CreatePeerConnection cannot
+        // register a new PeerConnection after peers_ is drained.
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        shutting_down.store(true, std::memory_order_release);
+
+        std::vector<std::shared_ptr<PeerConnection>> active_peers;
+        {
+            std::lock_guard<std::mutex> peers_lock(peers_mutex);
+            for (const auto& wp : peers) {
+                if (auto sp = wp.lock()) {
+                    active_peers.push_back(std::move(sp));
+                }
+            }
+            peers.clear();
+        }
+
+        for (const auto& pc : active_peers) {
+            if (pc) pc->Close();
+        }
+        active_peers.clear();
+
+        if (native_factory) {
+            internal::NativeFactory_Destroy(native_factory);
+            native_factory = nullptr;
+        }
+    }
+
+    Result<std::shared_ptr<PeerConnection>> CreatePeerConnection(
+        const PeerConnectionConfig& pc_config,
+        std::shared_ptr<PeerConnectionObserver> observer) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::shared_ptr<PeerConnection>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before CreatePeerConnection");
+        }
+
+        auto pc_res = CreatePeerConnectionInstance(native_factory, pc_config, std::move(observer));
+        if (!pc_res.ok()) {
+            return pc_res;
+        }
+
+        auto pc = pc_res.value();
+        {
+            std::lock_guard<std::mutex> peers_lock(peers_mutex);
+            peers.erase(
+                std::remove_if(peers.begin(), peers.end(), [](const std::weak_ptr<PeerConnection>& w) {
+                    auto s = w.lock();
+                    return !s || s->IsClosed();
+                }),
+                peers.end());
+            peers.push_back(pc);
+        }
+        return Result<std::shared_ptr<PeerConnection>>::Ok(std::move(pc));
+    }
+
+    Result<std::shared_ptr<VideoSource>> CreateVideoSource(const VideoSourceConfig& src_cfg) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::shared_ptr<VideoSource>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before CreateVideoSource");
+        }
+        return internal::CreateVideoSourceInstance(src_cfg);
+    }
+
+    Result<std::shared_ptr<VideoTrack>> CreateVideoTrack(
+        const std::string& track_id,
+        const std::shared_ptr<VideoSource>& source) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::shared_ptr<VideoTrack>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before CreateVideoTrack");
+        }
+        return internal::CreateVideoTrackInstance(native_factory, track_id, source);
+    }
+
+    Result<std::shared_ptr<AudioSource>> CreateAudioSource(const AudioSourceConfig& src_cfg) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::shared_ptr<AudioSource>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before CreateAudioSource");
+        }
+        return internal::CreateAudioSourceInstance(native_factory, src_cfg);
+    }
+
+    Result<std::shared_ptr<AudioTrack>> CreateAudioTrack(
+        const std::string& track_id,
+        const std::shared_ptr<AudioSource>& source) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::shared_ptr<AudioTrack>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before CreateAudioTrack");
+        }
+        return internal::CreateAudioTrackInstance(native_factory, track_id, source);
+    }
+
+    Result<std::vector<AudioDeviceInfo>> GetAudioDevices(AudioDeviceKind kind) const {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::vector<AudioDeviceInfo>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before querying audio devices");
+        }
+
+        std::vector<AudioDeviceInfo> out;
+        auto cb = [](void* ctx, const internal::NativeAudioDeviceItem* item) {
+            if (!ctx || !item) return;
+            auto* list = static_cast<std::vector<AudioDeviceInfo>*>(ctx);
+            AudioDeviceInfo info;
+            info.kind = (item->kind == 1) ? AudioDeviceKind::Speaker : AudioDeviceKind::Microphone;
+            info.index = item->index;
+            info.id = item->id ? item->id : "";
+            info.name = item->name ? item->name : "";
+            info.is_default = item->is_default;
+            list->push_back(std::move(info));
+        };
+
+        char err_buf[512] = {0};
+        const int code = internal::NativeFactory_ListAudioDevices(
+            native_factory,
+            kind == AudioDeviceKind::Speaker ? 1 : 0,
+            cb,
+            &out,
+            err_buf,
+            sizeof(err_buf));
+        if (code != 0) {
+            return Result<std::vector<AudioDeviceInfo>>::Err(
+                static_cast<ErrorCode>(code),
+                err_buf[0] != '\0' ? err_buf : "Failed to list audio devices");
+        }
+        return Result<std::vector<AudioDeviceInfo>>::Ok(std::move(out));
+    }
+
+    Error SetAudioInputDevice(const std::string& device_id_or_index) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Error::Make(ErrorCode::NotInitialized,
+                               "WebRtcClient must be initialized before selecting an audio input device");
+        }
+        char err_buf[512] = {0};
+        const int code = internal::NativeFactory_SetAudioInputDevice(
+            native_factory, device_id_or_index.c_str(), err_buf, sizeof(err_buf));
+        return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+    }
+
+    Error SetAudioOutputDevice(const std::string& device_id_or_index) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Error::Make(ErrorCode::NotInitialized,
+                               "WebRtcClient must be initialized before selecting an audio output device");
+        }
+        char err_buf[512] = {0};
+        const int code = internal::NativeFactory_SetAudioOutputDevice(
+            native_factory, device_id_or_index.c_str(), err_buf, sizeof(err_buf));
+        return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+    }
+
+    Error SetUseExternalAudioInput(bool external_only) {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Error::Make(ErrorCode::NotInitialized,
+                               "WebRtcClient must be initialized before changing audio input mode");
+        }
+        char err_buf[512] = {0};
+        const int code = internal::NativeFactory_SetExternalAudioInput(
+            native_factory, external_only, err_buf, sizeof(err_buf));
+        return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+    }
+
+    bool IsInitialized() const noexcept {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        return native_factory != nullptr && !shutting_down.load(std::memory_order_acquire);
+    }
+
+    size_t ActivePeerConnectionCount() const noexcept {
+        std::lock_guard<std::mutex> lock(peers_mutex);
+        size_t count = 0;
+        for (const auto& wp : peers) {
+            if (auto sp = wp.lock()) {
+                if (!sp->IsClosed()) ++count;
+            }
+        }
+        return count;
+    }
+
+    ::webrtc::PeerConnectionFactoryInterface* NativeFactoryHandle() const noexcept {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        return internal::NativeFactory_Raw(native_factory);
+    }
+
+    WebRtcClientConfig config;
+    std::shared_ptr<internal::SdkLogger> logger;
+    mutable std::mutex lifecycle_mutex;
+    std::atomic<bool> shutting_down{false};
+    internal::RoccNativeFactory* native_factory{nullptr};
+    mutable std::mutex peers_mutex;
+    std::vector<std::weak_ptr<PeerConnection>> peers;
 };
 
 std::unique_ptr<WebRtcClient> WebRtcClient::Create(const WebRtcClientConfig& config) {
@@ -21,71 +272,71 @@ WebRtcClient::WebRtcClient(const WebRtcClientConfig& config)
 WebRtcClient::~WebRtcClient() = default;
 
 Error WebRtcClient::Initialize() {
-    return impl_->context.Initialize();
+    return impl_->Initialize();
 }
 
 void WebRtcClient::Shutdown() {
-    impl_->context.Shutdown();
+    impl_->Shutdown();
 }
 
 Result<std::shared_ptr<PeerConnection>> WebRtcClient::CreatePeerConnection(
     const PeerConnectionConfig& config,
     std::shared_ptr<PeerConnectionObserver> observer) {
-    return impl_->context.CreatePeerConnection(config, std::move(observer));
+    return impl_->CreatePeerConnection(config, std::move(observer));
 }
 
 Result<std::shared_ptr<VideoSource>> WebRtcClient::CreateVideoSource(
     const VideoSourceConfig& config) {
-    return impl_->context.CreateVideoSource(config);
+    return impl_->CreateVideoSource(config);
 }
 
 Result<std::shared_ptr<VideoTrack>> WebRtcClient::CreateVideoTrack(
     const std::string& track_id,
     const std::shared_ptr<VideoSource>& source) {
-    return impl_->context.CreateVideoTrack(track_id, source);
+    return impl_->CreateVideoTrack(track_id, source);
 }
 
 Result<std::shared_ptr<AudioSource>> WebRtcClient::CreateAudioSource(
     const AudioSourceConfig& config) {
-    return impl_->context.CreateAudioSource(config);
+    return impl_->CreateAudioSource(config);
 }
 
 Result<std::shared_ptr<AudioTrack>> WebRtcClient::CreateAudioTrack(
     const std::string& track_id,
     const std::shared_ptr<AudioSource>& source) {
-    return impl_->context.CreateAudioTrack(track_id, source);
+    return impl_->CreateAudioTrack(track_id, source);
 }
 
 Result<std::vector<AudioDeviceInfo>> WebRtcClient::GetAudioInputDevices() const {
-    return impl_->context.GetAudioDevices(AudioDeviceKind::Microphone);
+    return impl_->GetAudioDevices(AudioDeviceKind::Microphone);
 }
 
 Result<std::vector<AudioDeviceInfo>> WebRtcClient::GetAudioOutputDevices() const {
-    return impl_->context.GetAudioDevices(AudioDeviceKind::Speaker);
+    return impl_->GetAudioDevices(AudioDeviceKind::Speaker);
 }
 
 Error WebRtcClient::SetAudioInputDevice(const std::string& device_id_or_index) {
-    return impl_->context.SetAudioInputDevice(device_id_or_index);
+    return impl_->SetAudioInputDevice(device_id_or_index);
 }
 
 Error WebRtcClient::SetAudioOutputDevice(const std::string& device_id_or_index) {
-    return impl_->context.SetAudioOutputDevice(device_id_or_index);
+    return impl_->SetAudioOutputDevice(device_id_or_index);
 }
 
 Error WebRtcClient::SetUseExternalAudioInput(bool external_only) {
-    return impl_->context.SetUseExternalAudioInput(external_only);
+    return impl_->SetUseExternalAudioInput(external_only);
 }
 
 bool WebRtcClient::IsInitialized() const noexcept {
-    return impl_->context.IsInitialized();
+    return impl_->IsInitialized();
 }
 
 size_t WebRtcClient::ActivePeerConnectionCount() const noexcept {
-    return impl_->context.ActivePeerConnectionCount();
+    return impl_->ActivePeerConnectionCount();
 }
 
 ::webrtc::PeerConnectionFactoryInterface* WebRtcClient::NativeFactoryHandle() const noexcept {
-    return impl_->context.NativeFactoryHandle();
+    return impl_->NativeFactoryHandle();
 }
 
 }  // namespace rocc::webrtc

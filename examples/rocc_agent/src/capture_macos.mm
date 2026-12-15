@@ -12,10 +12,18 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 namespace webrtc_demo {
 namespace {
+
+struct MacSinkState {
+    std::mutex mutex;
+    ICaptureFrameSink* sink{nullptr};
+    bool stopped{false};
+    rocc::webrtc::VideoFrame scratch_frame;
+};
 
 int64_t NowSteadyMicros() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -23,8 +31,9 @@ int64_t NowSteadyMicros() {
     return us > 0 ? us : 1;
 }
 
-void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer, ICaptureFrameSink* sink) {
-    if (!pixel_buffer || !sink) return;
+void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
+                                const std::shared_ptr<MacSinkState>& state) {
+    if (!pixel_buffer || !state) return;
 
     const int width = static_cast<int>(CVPixelBufferGetWidth(pixel_buffer));
     const int height = static_cast<int>(CVPixelBufferGetHeight(pixel_buffer));
@@ -36,83 +45,115 @@ void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer, ICaptureFrameSink
 
     const OSType fmt = CVPixelBufferGetPixelFormatType(pixel_buffer);
     const int64_t ts_us = NowSteadyMicros();
-    rocc::webrtc::VideoFrame out_frame;
+    ICaptureFrameSink* target_sink = nullptr;
     bool converted = false;
 
-    if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-        const uint8_t* y_ptr = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
-        const int y_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0));
-        const uint8_t* uv_ptr = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
-        const int uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1));
-        if (y_ptr && uv_ptr) {
-            out_frame = rocc::webrtc::VideoFrame::CreateI420(width, height, ts_us);
-            uint8_t* dst_y = out_frame.MutablePlaneY();
-            uint8_t* dst_u = out_frame.MutablePlaneU();
-            uint8_t* dst_v = out_frame.MutablePlaneV();
-            for (int r = 0; r < height; ++r) {
-                std::memcpy(dst_y + r * out_frame.stride_y, y_ptr + r * y_stride, static_cast<size_t>(width));
-            }
-            const int uv_h = (height + 1) / 2;
-            const int uv_w = (width + 1) / 2;
-            for (int r = 0; r < uv_h; ++r) {
-                const uint8_t* src_uv = uv_ptr + r * uv_stride;
-                uint8_t* row_u = dst_u + r * out_frame.stride_u;
-                uint8_t* row_v = dst_v + r * out_frame.stride_v;
-                for (int c = 0; c < uv_w; ++c) {
-                    row_u[c] = src_uv[c * 2 + 0];
-                    row_v[c] = src_uv[c * 2 + 1];
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->stopped && state->sink) {
+            target_sink = state->sink;
+            if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                const uint8_t* y_ptr =
+                    static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
+                const int y_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0));
+                const uint8_t* uv_ptr =
+                    static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
+                const int uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1));
+                if (y_ptr && uv_ptr) {
+                    state->scratch_frame.PrepareNV12(width, height, ts_us);
+                    uint8_t* dst_y = state->scratch_frame.MutablePlaneY();
+                    uint8_t* dst_uv = state->scratch_frame.MutablePlaneU();
+                    if (y_stride == width) {
+                        std::memcpy(dst_y, y_ptr, static_cast<size_t>(width) * static_cast<size_t>(height));
+                    } else {
+                        for (int r = 0; r < height; ++r) {
+                            std::memcpy(dst_y + r * state->scratch_frame.stride_y,
+                                        y_ptr + r * y_stride,
+                                        static_cast<size_t>(width));
+                        }
+                    }
+                    const int uv_h = (height + 1) / 2;
+                    const int uv_row_bytes = ((width + 1) / 2) * 2;
+                    if (uv_stride == uv_row_bytes && state->scratch_frame.stride_u == uv_row_bytes) {
+                        std::memcpy(dst_uv, uv_ptr, static_cast<size_t>(uv_row_bytes) * static_cast<size_t>(uv_h));
+                    } else {
+                        for (int r = 0; r < uv_h; ++r) {
+                            std::memcpy(dst_uv + r * state->scratch_frame.stride_u,
+                                        uv_ptr + r * uv_stride,
+                                        static_cast<size_t>(uv_row_bytes));
+                        }
+                    }
+                    converted = state->scratch_frame.IsValid();
+                }
+            } else if (fmt == kCVPixelFormatType_32BGRA) {
+                const uint8_t* bgra_ptr =
+                    static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixel_buffer));
+                const int bgra_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(pixel_buffer));
+                if (bgra_ptr) {
+                    state->scratch_frame.PreparePacked(
+                        rocc::webrtc::PixelFormat::BGRA, width, height, ts_us);
+                    uint8_t* dst = state->scratch_frame.MutablePlaneY();
+                    const size_t row_bytes = static_cast<size_t>(width) * 4;
+                    if (bgra_stride == static_cast<int>(row_bytes)) {
+                        std::memcpy(dst, bgra_ptr, row_bytes * static_cast<size_t>(height));
+                    } else {
+                        for (int r = 0; r < height; ++r) {
+                            std::memcpy(dst + r * state->scratch_frame.stride_y,
+                                        bgra_ptr + r * bgra_stride,
+                                        row_bytes);
+                        }
+                    }
+                    converted = state->scratch_frame.IsValid();
                 }
             }
-            converted = true;
-        }
-    } else if (fmt == kCVPixelFormatType_32BGRA) {
-        const uint8_t* bgra_ptr = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixel_buffer));
-        const int bgra_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(pixel_buffer));
-        if (bgra_ptr) {
-            out_frame = rocc::webrtc::VideoFrame::CreatePacked(
-                rocc::webrtc::PixelFormat::BGRA, width, height, ts_us);
-            uint8_t* dst = out_frame.MutablePlaneY();
-            const size_t row_bytes = static_cast<size_t>(width) * 4;
-            for (int r = 0; r < height; ++r) {
-                std::memcpy(dst + r * out_frame.stride_y, bgra_ptr + r * bgra_stride, row_bytes);
-            }
-            converted = true;
         }
     }
 
     CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
 
-    if (converted && out_frame.IsValid()) {
-        sink->OnCapturedFrame(out_frame);
+    if (converted && target_sink) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->stopped && state->sink) {
+            state->sink->OnCapturedFrame(state->scratch_frame);
+        }
     }
 }
 
-bool EnsureCameraPermission() {
-    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+bool EnsureAvMediaPermission(AVMediaType media_type, const char* label, const char* settings_pane) {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:media_type];
     if (status == AVAuthorizationStatusAuthorized) {
         return true;
     }
     if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
-        std::cerr << "[Capture] macOS Camera permission denied/restricted. Enable Camera access for your terminal app in System Settings -> Privacy & Security -> Camera."
-                  << std::endl;
+        std::cerr << "[Capture] macOS " << label << " permission denied/restricted. Enable "
+                  << label << " access for your terminal/app in System Settings -> Privacy & Security -> "
+                  << settings_pane << "." << std::endl;
         return false;
     }
 
     __block BOOL granted = NO;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL ok) {
+    [AVCaptureDevice requestAccessForMediaType:media_type completionHandler:^(BOOL ok) {
         granted = ok;
         dispatch_semaphore_signal(sem);
     }];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
     if (!granted) {
-        std::cerr << "[Capture] macOS Camera permission not granted." << std::endl;
+        std::cerr << "[Capture] macOS " << label << " permission not granted." << std::endl;
     }
     return granted == YES;
 }
 
+bool EnsureCameraPermission() {
+    return EnsureAvMediaPermission(AVMediaTypeVideo, "Camera", "Camera");
+}
+
 } // namespace
+
+bool EnsureMacMicrophonePermission() {
+    return EnsureAvMediaPermission(AVMediaTypeAudio, "Microphone", "Microphone");
+}
 } // namespace webrtc_demo
 
 // -----------------------------------------------------------------------------
@@ -120,39 +161,45 @@ bool EnsureCameraPermission() {
 // -----------------------------------------------------------------------------
 
 @interface RoccMacCameraDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
-@property(nonatomic, assign) std::mutex* sinkMutex;
-@property(nonatomic, assign) webrtc_demo::ICaptureFrameSink* sink;
+- (void)setSinkState:(std::shared_ptr<webrtc_demo::MacSinkState>)state;
 @end
 
-@implementation RoccMacCameraDelegate
+@implementation RoccMacCameraDelegate {
+    std::shared_ptr<webrtc_demo::MacSinkState> _sinkState;
+}
+- (void)setSinkState:(std::shared_ptr<webrtc_demo::MacSinkState>)state {
+    _sinkState = std::move(state);
+}
 - (void)captureOutput:(AVCaptureOutput*)output
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
            fromConnection:(AVCaptureConnection*)connection {
     (void)output;
     (void)connection;
-    if (!_sinkMutex) return;
+    std::shared_ptr<webrtc_demo::MacSinkState> state = _sinkState;
+    if (!state) return;
     CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuffer) return;
-
-    std::lock_guard<std::mutex> lock(*_sinkMutex);
-    if (_sink) {
-        webrtc_demo::DeliverCvPixelBufferToSink(imageBuffer, _sink);
-    }
+    webrtc_demo::DeliverCvPixelBufferToSink(imageBuffer, state);
 }
 @end
 
 API_AVAILABLE(macos(12.3))
 @interface RoccMacScreenDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
-@property(nonatomic, assign) std::mutex* sinkMutex;
-@property(nonatomic, assign) webrtc_demo::ICaptureFrameSink* sink;
+- (void)setSinkState:(std::shared_ptr<webrtc_demo::MacSinkState>)state;
 @end
 
-@implementation RoccMacScreenDelegate
+@implementation RoccMacScreenDelegate {
+    std::shared_ptr<webrtc_demo::MacSinkState> _sinkState;
+}
+- (void)setSinkState:(std::shared_ptr<webrtc_demo::MacSinkState>)state {
+    _sinkState = std::move(state);
+}
 - (void)stream:(SCStream*)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (type != SCStreamOutputTypeScreen || !_sinkMutex) return;
+    std::shared_ptr<webrtc_demo::MacSinkState> state = _sinkState;
+    if (type != SCStreamOutputTypeScreen || !state) return;
     if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
 
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
@@ -172,11 +219,7 @@ API_AVAILABLE(macos(12.3))
 
     CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuffer) return;
-
-    std::lock_guard<std::mutex> lock(*_sinkMutex);
-    if (_sink) {
-        webrtc_demo::DeliverCvPixelBufferToSink(imageBuffer, _sink);
-    }
+    webrtc_demo::DeliverCvPixelBufferToSink(imageBuffer, state);
 }
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
@@ -196,8 +239,7 @@ namespace webrtc_demo {
 
 struct MacCameraCaptureBackend::Impl {
     size_t device_index{0};
-    std::mutex sink_mutex;
-    webrtc_demo::ICaptureFrameSink* sink{nullptr};
+    std::shared_ptr<MacSinkState> sink_state;
     AVCaptureSession* session{nil};
     RoccMacCameraDelegate* delegate{nil};
     dispatch_queue_t queue{nil};
@@ -285,9 +327,11 @@ bool MacCameraCaptureBackend::Start(int width,
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
         };
 
+        auto sink_state = std::make_shared<MacSinkState>();
+        sink_state->sink = sink;
+
         RoccMacCameraDelegate* delegate = [[RoccMacCameraDelegate alloc] init];
-        delegate.sinkMutex = &impl_->sink_mutex;
-        delegate.sink = sink;
+        [delegate setSinkState:sink_state];
 
         dispatch_queue_t queue = dispatch_queue_create("com.rocc.webrtc.mac_camera", DISPATCH_QUEUE_SERIAL);
         [output setSampleBufferDelegate:delegate queue:queue];
@@ -313,10 +357,7 @@ bool MacCameraCaptureBackend::Start(int width,
             [device unlockForConfiguration];
         }
 
-        {
-            std::lock_guard<std::mutex> lock(impl_->sink_mutex);
-            impl_->sink = sink;
-        }
+        impl_->sink_state = std::move(sink_state);
         impl_->session = session;
         impl_->delegate = delegate;
         impl_->queue = queue;
@@ -331,12 +372,14 @@ bool MacCameraCaptureBackend::Start(int width,
 void MacCameraCaptureBackend::Stop() {
     AVCaptureSession* session = impl_->session;
     RoccMacCameraDelegate* delegate = impl_->delegate;
-    {
-        std::lock_guard<std::mutex> lock(impl_->sink_mutex);
-        impl_->sink = nullptr;
-        if (delegate) {
-            delegate.sink = nullptr;
-        }
+    auto state = std::move(impl_->sink_state);
+    if (state) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->stopped = true;
+        state->sink = nullptr;
+    }
+    if (delegate) {
+        [delegate setSinkState:nullptr];
     }
     if (session) {
         if (session.running) {
@@ -354,8 +397,7 @@ void MacCameraCaptureBackend::Stop() {
 
 struct MacScreenCaptureBackend::Impl {
     size_t display_index{0};
-    std::mutex sink_mutex;
-    webrtc_demo::ICaptureFrameSink* sink{nullptr};
+    std::shared_ptr<MacSinkState> sink_state;
     id stream{nil};
     id delegate{nil};
     dispatch_queue_t queue{nil};
@@ -428,9 +470,11 @@ bool MacScreenCaptureBackend::Start(int width,
             config.showsCursor = YES;
             config.queueDepth = 4;
 
+            auto sink_state = std::make_shared<MacSinkState>();
+            sink_state->sink = sink;
+
             RoccMacScreenDelegate* delegate = [[RoccMacScreenDelegate alloc] init];
-            delegate.sinkMutex = &impl_->sink_mutex;
-            delegate.sink = sink;
+            [delegate setSinkState:sink_state];
 
             dispatch_queue_t queue = dispatch_queue_create("com.rocc.webrtc.mac_screen", DISPATCH_QUEUE_SERIAL);
             SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
@@ -442,11 +486,6 @@ bool MacScreenCaptureBackend::Start(int width,
                 return false;
             }
 
-            {
-                std::lock_guard<std::mutex> lock(impl_->sink_mutex);
-                impl_->sink = sink;
-            }
-
             __block NSError* startErr = nil;
             dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
             [stream startCaptureWithCompletionHandler:^(NSError* err) {
@@ -456,14 +495,18 @@ bool MacScreenCaptureBackend::Start(int width,
             dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
 
             if (startErr) {
-                std::lock_guard<std::mutex> lock(impl_->sink_mutex);
-                impl_->sink = nullptr;
-                delegate.sink = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(sink_state->mutex);
+                    sink_state->stopped = true;
+                    sink_state->sink = nullptr;
+                }
+                [delegate setSinkState:nullptr];
                 std::cerr << "[Capture] SCStream startCapture failed: "
                           << [[startErr localizedDescription] UTF8String] << std::endl;
                 return false;
             }
 
+            impl_->sink_state = std::move(sink_state);
             impl_->stream = stream;
             impl_->delegate = delegate;
             impl_->queue = queue;
@@ -480,14 +523,16 @@ bool MacScreenCaptureBackend::Start(int width,
 void MacScreenCaptureBackend::Stop() {
     id streamObj = impl_->stream;
     id delegateObj = impl_->delegate;
-    {
-        std::lock_guard<std::mutex> lock(impl_->sink_mutex);
-        impl_->sink = nullptr;
-        if (delegateObj) {
-            if (@available(macOS 12.3, *)) {
-                RoccMacScreenDelegate* del = static_cast<RoccMacScreenDelegate*>(delegateObj);
-                del.sink = nullptr;
-            }
+    auto state = std::move(impl_->sink_state);
+    if (state) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->stopped = true;
+        state->sink = nullptr;
+    }
+    if (delegateObj) {
+        if (@available(macOS 12.3, *)) {
+            RoccMacScreenDelegate* del = static_cast<RoccMacScreenDelegate*>(delegateObj);
+            [del setSinkState:nullptr];
         }
     }
     if (streamObj) {

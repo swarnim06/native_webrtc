@@ -382,9 +382,12 @@ TEST(SdkIntegrationTest, LoopbackOfferAnswerIceExchangeAndIceRestart) {
         << obs1->DebugSummary("pc1") << "\n"
         << obs2->DebugSummary("pc2");
 
-    // 4. Verify DataChannel traffic
+    // 4. Verify DataChannel bidirectional & binary traffic + buffered amount
+    EXPECT_GE(pc1->GetDataChannelBufferedAmount("interop"), 0);
     ASSERT_TRUE(pc1->SendData("interop", "ping").ok());
     ASSERT_TRUE(obs2->WaitMessage("interop:ping", std::chrono::seconds(5)));
+    ASSERT_TRUE(pc2->SendData("interop", "pong", /*binary=*/true).ok());
+    ASSERT_TRUE(obs1->WaitMessage("interop:pong", std::chrono::seconds(5)));
 
     // 5. Verify ICE restart changes ice-ufrag
     ASSERT_TRUE(pc1->RestartIce().ok());

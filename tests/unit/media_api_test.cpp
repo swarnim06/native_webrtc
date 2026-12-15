@@ -115,6 +115,31 @@ TEST(VideoFrameTest, CreateI420AndPackedValidatePlanesAndStrides) {
     bad.height = 16;
     bad.data.resize(10);
     EXPECT_FALSE(bad.IsValid());
+
+    auto nv12 = VideoFrame::CreateNV12(32, 24, 555);
+    ASSERT_TRUE(nv12.IsValid());
+    EXPECT_EQ(nv12.format, PixelFormat::NV12);
+    EXPECT_EQ(nv12.stride_y, 32);
+    EXPECT_EQ(nv12.stride_u, 32);
+    std::memset(nv12.MutablePlaneY(), 16, 32 * 24);
+    std::memset(nv12.MutablePlaneU(), 128, 32 * 12);
+    std::vector<uint8_t> bgra_out(32 * 24 * 4, 0);
+    EXPECT_TRUE(nv12.CopyToBGRA(bgra_out.data(), 32 * 4));
+    EXPECT_EQ(bgra_out[3], 0xFF);
+
+    auto rgba = VideoFrame::CreatePacked(PixelFormat::RGBA, 8, 8, 1);
+    ASSERT_TRUE(rgba.IsValid());
+    uint8_t* px = rgba.MutablePlaneY();
+    px[0] = 0x11;  // R
+    px[1] = 0x22;  // G
+    px[2] = 0x33;  // B
+    px[3] = 0xFF;  // A
+    std::vector<uint8_t> rgba_to_bgra(8 * 8 * 4, 0);
+    EXPECT_TRUE(rgba.CopyToBGRA(rgba_to_bgra.data(), 8 * 4));
+    EXPECT_EQ(rgba_to_bgra[0], 0x33);
+    EXPECT_EQ(rgba_to_bgra[1], 0x22);
+    EXPECT_EQ(rgba_to_bgra[2], 0x11);
+    EXPECT_EQ(rgba_to_bgra[3], 0xFF);
 }
 
 TEST(MediaApiTest, OperationsBeforeInitializeFailCleanly) {

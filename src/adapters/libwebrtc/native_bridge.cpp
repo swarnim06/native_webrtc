@@ -306,12 +306,23 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     f->log_fn = log_fn;
     f->log_ctx = log_ctx;
 
+    f->adm = enable_audio ? CreateSdkAudioDeviceModule() : nullptr;
+
+#ifdef __APPLE__
+    if (!CreateMacPeerConnectionFactory(f, enable_video, prefer_hw_codecs)) {
+        f->log_fn = nullptr;
+        WriteErr(err_buf, err_cap, "CreateMacPeerConnectionFactory failed");
+        NativeFactory_Destroy(f);
+        return nullptr;
+    }
+#else
     ::webrtc::InitializeSSL();
 
     f->network_thread = ::webrtc::Thread::CreateWithSocketServer();
     if (!f->network_thread || !f->network_thread->SetName("rocc_webrtc_net", nullptr) ||
         !f->network_thread->Start()) {
         f->network_thread.reset();
+        f->log_fn = nullptr;
         WriteErr(err_buf, err_cap, "Failed to start WebRTC network thread");
         NativeFactory_Destroy(f);
         return nullptr;
@@ -321,6 +332,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     if (!f->signaling_thread || !f->signaling_thread->SetName("rocc_webrtc_sig", nullptr) ||
         !f->signaling_thread->Start()) {
         f->signaling_thread.reset();
+        f->log_fn = nullptr;
         WriteErr(err_buf, err_cap, "Failed to start WebRTC signaling thread");
         NativeFactory_Destroy(f);
         return nullptr;
@@ -329,15 +341,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     std::unique_ptr<::webrtc::VideoEncoderFactory> video_enc;
     std::unique_ptr<::webrtc::VideoDecoderFactory> video_dec;
     if (enable_video) {
-#ifdef __APPLE__
-        if (prefer_hw_codecs) {
-            video_enc = CreateMacVideoEncoderFactory(true);
-            video_dec = CreateMacVideoDecoderFactory();
-        } else {
-            video_enc = ::webrtc::CreateBuiltinVideoEncoderFactory();
-            video_dec = ::webrtc::CreateBuiltinVideoDecoderFactory();
-        }
-#elif defined(_WIN32)
+#if defined(_WIN32)
         video_enc = CreateWinVideoEncoderFactory(prefer_hw_codecs);
         video_dec = CreateWinVideoDecoderFactory();
 #else
@@ -356,6 +360,8 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                  std::unique_ptr<::webrtc::VideoEncoderFactory> v_enc,
                                  std::unique_ptr<::webrtc::VideoDecoderFactory> v_dec)
         -> ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> {
+        ::webrtc::scoped_refptr<::webrtc::AudioProcessing> apm =
+            adm ? CreateSdkAudioProcessing() : nullptr;
         if constexpr (requires(ThreadPtr t) {
                           ::webrtc::CreatePeerConnectionFactory(
                               t,
@@ -366,7 +372,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                               std::move(v_enc),
                               std::move(v_dec),
                               nullptr,
-                              nullptr);
+                              apm);
                       }) {
             return ::webrtc::CreatePeerConnectionFactory(
                 net_thread,
@@ -377,7 +383,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                 std::move(v_enc),
                 std::move(v_dec),
                 nullptr,
-                nullptr);
+                std::move(apm));
         } else {
             f->worker_thread = ::webrtc::Thread::Create();
             if (!f->worker_thread || !f->worker_thread->SetName("rocc_webrtc_wrk", nullptr) ||
@@ -385,6 +391,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                 f->worker_thread.reset();
                 return nullptr;
             }
+            f->worker_thread_raw = f->worker_thread.get();
             return ::webrtc::CreatePeerConnectionFactory(
                 net_thread,
                 f->worker_thread.get(),
@@ -395,13 +402,10 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                 std::move(v_enc),
                 std::move(v_dec),
                 nullptr,
-                nullptr);
+                std::move(apm));
         }
     };
 
-    // WebRtcVoiceEngine dereferences AudioEncoderFactory during PeerConnectionFactory creation,
-    // and AudioSource::PushPcm16 feeds WebRTC RTP encoding via our custom AudioDeviceModule.
-    f->adm = enable_audio ? CreateSdkAudioDeviceModule() : nullptr;
     f->factory = create_pc_factory(
         f->network_thread.get(),
         f->signaling_thread.get(),
@@ -412,6 +416,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
         std::move(video_dec));
 
     if (!f->factory) {
+        f->log_fn = nullptr;
         WriteErr(err_buf, err_cap, "webrtc::CreatePeerConnectionFactory returned null");
         NativeFactory_Destroy(f);
         return nullptr;
@@ -422,6 +427,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     if (f->network_thread) f->network_thread->BlockingCall([] {});
     if (f->worker_thread) f->worker_thread->BlockingCall([] {});
     if (f->signaling_thread) f->signaling_thread->BlockingCall([] {});
+#endif
 
     if (f->log_fn) {
         f->log_fn(f->log_ctx, static_cast<int>(LogLevel::Info), "PeerConnectionFactory initialized");
@@ -435,6 +441,10 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         f->registry->ReleaseAllBeforeThreadShutdown();
     }
     f->factory = nullptr;
+#ifdef __APPLE__
+    DestroyMacPeerConnectionFactory(f);
+    f->worker_thread_raw = nullptr;
+#else
     if (f->adm) {
         if (f->worker_thread) {
             f->worker_thread->BlockingCall([&] { (void)f->adm->Terminate(); });
@@ -443,6 +453,7 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         }
         f->adm = nullptr;
     }
+    f->worker_thread_raw = nullptr;
     if (f->signaling_thread) {
         f->signaling_thread->BlockingCall([] {});
         f->signaling_thread->Stop();
@@ -458,6 +469,7 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         f->network_thread->Stop();
         f->network_thread.reset();
     }
+#endif
     if (f->log_fn) {
         f->log_fn(f->log_ctx, static_cast<int>(LogLevel::Debug), "FactoryManager shut down");
     }
@@ -502,7 +514,13 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
         return nullptr;
     }
 
-    auto bridge = std::make_shared<NativeObserverBridge>(*callbacks, factory->factory, factory->registry);
+#ifdef __APPLE__
+    auto bridge = std::make_shared<NativeObserverBridge>(
+        *callbacks, factory->factory, factory->registry, factory->objc_factory);
+#else
+    auto bridge = std::make_shared<NativeObserverBridge>(
+        *callbacks, factory->factory, factory->registry, nullptr);
+#endif
     auto rtc_cfg = BuildNativeRtcConfig(sdk_cfg);
     ConvertRtcConfigToChromium(rtc_cfg);
 
@@ -518,8 +536,19 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
     auto* native_pc = new RoccNativePc();
     native_pc->registry = factory->registry;
     native_pc->factory = factory->factory;
+#ifdef __APPLE__
+    native_pc->objc_factory = factory->objc_factory;
+#endif
     native_pc->bridge = std::move(bridge);
     native_pc->pc = pc_or_err.MoveValue();
+    native_pc->bridge->SetDataChannelRegistrar(
+        [native_pc](const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>& dc) {
+            if (!dc || native_pc->closed.load(std::memory_order_acquire)) return;
+            std::lock_guard<std::mutex> lock(native_pc->dc_mutex);
+            if (!native_pc->closed.load(std::memory_order_relaxed)) {
+                native_pc->dcs[dc->label()] = dc;
+            }
+        });
     if (native_pc->registry) {
         native_pc->registry->Register(native_pc, [](void* p) {
             NativePc_Close(static_cast<RoccNativePc*>(p));
@@ -532,12 +561,16 @@ void NativePc_Close(RoccNativePc* pc) {
     if (!pc) return;
     if (pc->closed.exchange(true, std::memory_order_acq_rel)) return;
 
-    pc->bridge->MarkClosed();
+    if (pc->bridge) {
+        pc->bridge->MarkClosed();
+    }
     {
         std::lock_guard<std::mutex> lock(pc->dc_mutex);
         pc->dcs.clear();
     }
-    pc->bridge->DetachAllDataChannels();
+    if (pc->bridge) {
+        pc->bridge->DetachAllDataChannels();
+    }
     if (pc->pc) {
         pc->pc->Close();
         pc->pc = nullptr;
@@ -682,18 +715,11 @@ int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
     return 0;
 }
 
-int NativePc_CreateDataChannel(RoccNativePc* pc,
-                               const char* label,
-                               bool ordered,
-                               char* err_buf,
-                               size_t err_cap) {
-    return NativePc_CreateDataChannelWithConfig(pc, label, ordered, false, -1, err_buf, err_cap);
-}
-
 int NativePc_SendData(RoccNativePc* pc,
                       const char* label,
                       const char* data,
                       size_t len,
+                      bool binary,
                       char* err_buf,
                       size_t err_cap) {
     if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
@@ -714,12 +740,25 @@ int NativePc_SendData(RoccNativePc* pc,
         WriteErr(err_buf, err_cap, std::string("DataChannel not found: ") + label);
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
-    std::string payload(data ? data : "", len);
-    if (!dc->Send(::webrtc::DataBuffer(payload))) {
+    ::webrtc::CopyOnWriteBuffer buf(data ? reinterpret_cast<const uint8_t*>(data) : nullptr, len);
+    if (!dc->Send(::webrtc::DataBuffer(std::move(buf), binary))) {
         WriteErr(err_buf, err_cap, "DataChannel Send failed");
         return static_cast<int>(ErrorCode::OperationFailed);
     }
     return 0;
+}
+
+int64_t NativePc_DataChannelBufferedAmount(RoccNativePc* pc, const char* label) {
+    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc || !label) {
+        return -1;
+    }
+    ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
+    {
+        std::lock_guard<std::mutex> lock(pc->dc_mutex);
+        auto it = pc->dcs.find(label);
+        if (it != pc->dcs.end()) dc = it->second;
+    }
+    return dc ? static_cast<int64_t>(dc->buffered_amount()) : -1;
 }
 
 ::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc) {

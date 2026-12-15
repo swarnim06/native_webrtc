@@ -22,13 +22,18 @@ public:
     void OnFrame(const rocc::webrtc::VideoFrame& frame) override;
 
     void SetFrameCallback(FrameCallback callback);
-    bool GetLatestFrame(std::vector<uint8_t>& out_buffer, int& out_width, int& out_height);
+    bool GetLatestFrame(std::vector<uint8_t>& out_buffer,
+                        int& out_width,
+                        int& out_height,
+                        uint64_t* out_sequence = nullptr);
+    uint64_t FrameSequence() const;
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::vector<uint8_t> rgb_buffer_;
     int width_{0};
     int height_{0};
+    uint64_t frame_sequence_{0};
     FrameCallback frame_callback_;
 };
 

@@ -121,9 +121,16 @@ set(SOURCES
 if(WIN32 AND ENABLE_UI)
     list(APPEND SOURCES src/win32_window.cpp)
     list(APPEND HEADERS include/win32_window.h)
-    add_compile_definitions(ENABLE_WIN32_UI=1)
+    add_compile_definitions(ENABLE_WIN32_UI=1 ENABLE_MAC_UI=0)
+elseif(APPLE AND ENABLE_UI)
+    list(APPEND SOURCES src/mac_window.mm)
+    list(APPEND HEADERS include/mac_window.h)
+    set_source_files_properties(src/mac_window.mm PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc"
+    )
+    add_compile_definitions(ENABLE_WIN32_UI=0 ENABLE_MAC_UI=1)
 else()
-    add_compile_definitions(ENABLE_WIN32_UI=0)
+    add_compile_definitions(ENABLE_WIN32_UI=0 ENABLE_MAC_UI=0)
 endif()
 
 add_executable(NativeWebRtcClient ${SOURCES} ${HEADERS})
@@ -151,6 +158,8 @@ target_link_libraries(NativeWebRtcClient PRIVATE
 
 if(WIN32)
     target_link_libraries(NativeWebRtcClient PRIVATE
+        d3d11.lib
+        dxgi.lib
         mf.lib
         mfplat.lib
         mfreadwrite.lib
@@ -182,6 +191,7 @@ elseif(APPLE)
     find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
     find_library(SCREENCAPTUREKIT_FRAMEWORK ScreenCaptureKit REQUIRED)
     find_library(SECURITY_FRAMEWORK Security REQUIRED)
+    find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
 
     target_link_libraries(NativeWebRtcClient PRIVATE
         ${FOUNDATION_FRAMEWORK}
@@ -191,6 +201,7 @@ elseif(APPLE)
         ${COREGRAPHICS_FRAMEWORK}
         ${SCREENCAPTUREKIT_FRAMEWORK}
         ${SECURITY_FRAMEWORK}
+        ${APPKIT_FRAMEWORK}
         pthread
     )
 endif()

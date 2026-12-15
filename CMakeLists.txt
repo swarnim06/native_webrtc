@@ -24,7 +24,6 @@ include(Packaging)
 
 set(ROCC_WEBRTC_PUBLIC_CORE_SOURCES
     src/common/logger.cpp
-    src/core/sdk_context.cpp
     src/core/webrtc_client.cpp
     src/core/webrtc_types.cpp
     src/core/webrtc_version.cpp
@@ -103,6 +102,10 @@ if(ROCC_BUILD_STATIC)
     rocc_configure_sdk_target(rocc_webrtc_static FALSE)
     if(WIN32)
         set(_rocc_static_output_name rocc_webrtc_static)
+        # Prebuilt webrtc.lib on Windows uses static /MT CRT.
+        set_target_properties(rocc_webrtc_static PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        )
     else()
         set(_rocc_static_output_name rocc_webrtc)
     endif()
@@ -123,6 +126,9 @@ if(ROCC_BUILD_SHARED)
         target_compile_definitions(rocc_webrtc_native
             PUBLIC ROCC_NATIVE_SHARED
             PRIVATE ROCC_NATIVE_EXPORTS
+        )
+        set_target_properties(rocc_webrtc_native PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
         )
         rocc_apply_compiler_options(rocc_webrtc_native)
         rocc_apply_platform_options(rocc_webrtc_native)
@@ -145,6 +151,25 @@ if(TARGET rocc_webrtc_static)
 elseif(TARGET rocc_webrtc_shared)
     add_library(rocc::webrtc ALIAS rocc_webrtc_shared)
 endif()
+
+function(rocc_copy_windows_runtime_dlls target_name)
+    if(WIN32)
+        if(TARGET rocc::webrtc_shared)
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:rocc::webrtc_shared>
+                    $<TARGET_FILE_DIR:${target_name}>
+            )
+        endif()
+        if(TARGET rocc_webrtc_native)
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:rocc_webrtc_native>
+                    $<TARGET_FILE_DIR:${target_name}>
+            )
+        endif()
+    endif()
+endfunction()
 
 rocc_configure_install()
 

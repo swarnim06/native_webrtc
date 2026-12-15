@@ -7,7 +7,7 @@ const char* GetVersionString() noexcept {
 }
 
 const char* GetLibWebRtcVersionString() noexcept {
-    return "M155.8059.1.0";
+    return "M157.8103.4.0";
 }
 
 }  // namespace rocc::webrtc

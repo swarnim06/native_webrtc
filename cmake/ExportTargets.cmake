@@ -46,6 +46,7 @@ function(rocc_configure_install)
         install(FILES
             "${CMAKE_CURRENT_BINARY_DIR}/rocc-webrtc-sdkConfig.cmake"
             "${CMAKE_CURRENT_BINARY_DIR}/rocc-webrtc-sdkConfigVersion.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WebRtcDependency.cmake"
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/rocc-webrtc-sdk"
         )
     endif()

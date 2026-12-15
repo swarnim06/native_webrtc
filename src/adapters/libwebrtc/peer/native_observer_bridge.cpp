@@ -117,19 +117,34 @@ private:
 NativeObserverBridge::NativeObserverBridge(
     NativePcCallbacks callbacks,
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory,
-    std::shared_ptr<FactoryResourceRegistry> registry)
-    : callbacks_(callbacks), factory_(std::move(factory)), registry_(std::move(registry)) {}
+    std::shared_ptr<FactoryResourceRegistry> registry,
+    void* objc_factory)
+    : callbacks_(callbacks),
+      factory_(std::move(factory)),
+      registry_(std::move(registry)),
+      objc_factory_(objc_factory) {}
 
 NativeObserverBridge::~NativeObserverBridge() {
     DetachAllDataChannels();
+    if (callbacks_.release_user_data && callbacks_.user_data) {
+        callbacks_.release_user_data(callbacks_.user_data);
+        callbacks_.user_data = nullptr;
+    }
 }
 
 void NativeObserverBridge::MarkClosed() {
     closed_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(dc_mutex_);
+    dc_registrar_ = nullptr;
 }
 
 void NativeObserverBridge::ReleaseFactory() {
     factory_ = nullptr;
+}
+
+void NativeObserverBridge::SetDataChannelRegistrar(DataChannelRegisterFn fn) {
+    std::lock_guard<std::mutex> lock(dc_mutex_);
+    dc_registrar_ = std::move(fn);
 }
 
 void NativeObserverBridge::AttachDataChannel(
@@ -142,6 +157,12 @@ void NativeObserverBridge::AttachDataChannel(
         channel->UnregisterObserver();
         return;
     }
+    data_channels_.erase(
+        std::remove_if(data_channels_.begin(), data_channels_.end(), [](const DcEntry& e) {
+            return !e.channel ||
+                   e.channel->state() == ::webrtc::DataChannelInterface::DataState::kClosed;
+        }),
+        data_channels_.end());
     data_channels_.push_back(DcEntry{channel, std::move(dc_obs)});
 }
 
@@ -168,6 +189,16 @@ void NativeObserverBridge::OnSignalingChange(
 void NativeObserverBridge::OnDataChannel(
     ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> channel) {
     AttachDataChannel(channel);
+    DataChannelRegisterFn registrar;
+    {
+        std::lock_guard<std::mutex> lock(dc_mutex_);
+        if (!IsClosed()) {
+            registrar = dc_registrar_;
+        }
+    }
+    if (registrar && channel) {
+        registrar(channel);
+    }
 }
 
 void NativeObserverBridge::OnRenegotiationNeeded() {
@@ -214,7 +245,8 @@ void NativeObserverBridge::OnTrack(
     int kind = static_cast<int>(MediaKind::Video);
     RoccNativeTrack* wrapped_track = nullptr;
     RoccNativeReceiver* wrapped_receiver = nullptr;
-    RoccNativeTransceiver* wrapped_tx = WrapNativeTransceiverHandle(transceiver, factory_, registry_);
+    RoccNativeTransceiver* wrapped_tx =
+        WrapNativeTransceiverHandle(transceiver, factory_, registry_, objc_factory_);
 
     if (auto m = transceiver->mid()) mid = *m;
     if (auto receiver = transceiver->receiver()) {
