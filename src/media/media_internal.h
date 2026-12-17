@@ -62,35 +62,48 @@ inline NativeEncodingSpec ToNativeEncodingSpec(const RtpEncodingConfig& cfg) noe
 template <typename SinkT>
 class WeakSinkList {
 public:
-    void Add(std::shared_ptr<SinkT> sink) {
-        if (!sink) return;
+    size_t Add(std::shared_ptr<SinkT> sink) {
+        if (!sink) return Count();
         std::lock_guard<std::mutex> lock(mutex_);
         PruneExpiredLocked();
         for (const auto& existing : sinks_) {
             if (existing.lock().get() == sink.get()) {
-                return;
+                return sinks_.size();
             }
         }
         sinks_.push_back(std::move(sink));
+        return sinks_.size();
     }
 
-    void Remove(const std::shared_ptr<SinkT>& sink) {
-        if (!sink) return;
+    size_t Remove(const std::shared_ptr<SinkT>& sink) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = sinks_.begin();
         while (it != sinks_.end()) {
             auto locked = it->lock();
-            if (!locked || locked.get() == sink.get()) {
+            if (!locked || (sink && locked.get() == sink.get())) {
                 it = sinks_.erase(it);
             } else {
                 ++it;
             }
         }
+        return sinks_.size();
     }
 
     void Clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         sinks_.clear();
+    }
+
+    bool Empty() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        PruneExpiredLocked();
+        return sinks_.empty();
+    }
+
+    size_t Count() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        PruneExpiredLocked();
+        return sinks_.size();
     }
 
     template <typename Fn>

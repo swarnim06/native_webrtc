@@ -17,16 +17,26 @@ public:
     explicit Impl(internal::RoccNativeTrack* native_track) : native_track_(native_track) {}
 
     ~Impl() {
+        DetachNativeSink();
         if (native_track_) {
-            internal::NativeTrack_SetAudioSink(native_track_, nullptr, nullptr);
             internal::NativeTrack_Destroy(native_track_);
             native_track_ = nullptr;
         }
     }
 
     void AttachNativeSink() {
-        if (native_track_) {
+        std::lock_guard<std::mutex> lock(attach_mutex_);
+        if (native_track_ && !native_sink_attached_) {
             internal::NativeTrack_SetAudioSink(native_track_, &OnNativeAudioData, this);
+            native_sink_attached_ = true;
+        }
+    }
+
+    void DetachNativeSink() {
+        std::lock_guard<std::mutex> lock(attach_mutex_);
+        if (native_track_ && native_sink_attached_) {
+            internal::NativeTrack_SetAudioSink(native_track_, nullptr, nullptr);
+            native_sink_attached_ = false;
         }
     }
 
@@ -41,6 +51,8 @@ public:
     }
 
     internal::RoccNativeTrack* native_track_{nullptr};
+    std::mutex attach_mutex_;
+    bool native_sink_attached_{false};
     internal::WeakSinkList<AudioSink> sinks_;
 };
 
@@ -58,11 +70,7 @@ void OnNativeAudioData(void* ctx,
 
 }  // namespace
 
-AudioTrack::AudioTrack(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
-    if (impl_) {
-        impl_->AttachNativeSink();
-    }
-}
+AudioTrack::AudioTrack(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 AudioTrack::~AudioTrack() = default;
 
@@ -98,15 +106,23 @@ TrackState AudioTrack::GetState() const noexcept {
 }
 
 void AudioTrack::AddSink(std::shared_ptr<AudioSink> sink) {
-    if (impl_) impl_->sinks_.Add(std::move(sink));
+    if (!impl_ || !sink) return;
+    if (impl_->sinks_.Add(std::move(sink)) > 0) {
+        impl_->AttachNativeSink();
+    }
 }
 
 void AudioTrack::RemoveSink(const std::shared_ptr<AudioSink>& sink) {
-    if (impl_) impl_->sinks_.Remove(sink);
+    if (!impl_) return;
+    if (impl_->sinks_.Remove(sink) == 0) {
+        impl_->DetachNativeSink();
+    }
 }
 
 void AudioTrack::ClearSinks() {
-    if (impl_) impl_->sinks_.Clear();
+    if (!impl_) return;
+    impl_->sinks_.Clear();
+    impl_->DetachNativeSink();
 }
 
 ::webrtc::MediaStreamTrackInterface* AudioTrack::NativeTrackHandle() const noexcept {

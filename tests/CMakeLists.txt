@@ -128,3 +128,34 @@ if(TARGET rocc::webrtc_shared)
     endif()
     add_test(NAME rocc_shared_smoke_test COMMAND rocc_shared_smoke_test)
 endif()
+
+option(ROCC_BUILD_BENCHMARKS "Build native WebRTC media pipeline microbenchmarks" ON)
+if(ROCC_BUILD_BENCHMARKS AND DEFINED _rocc_unit_sdk_target)
+    if(TARGET rocc::webrtc_static)
+        set(_rocc_bench_sdk_target rocc::webrtc_static)
+        set(_rocc_bench_dynamic_crt FALSE)
+    else()
+        set(_rocc_bench_sdk_target ${_rocc_unit_sdk_target})
+        set(_rocc_bench_dynamic_crt ${_rocc_unit_use_dynamic_crt})
+    endif()
+    add_executable(rocc_media_benchmark
+        perf/media_pipeline_benchmark.cpp
+    )
+    target_link_libraries(rocc_media_benchmark PRIVATE
+        ${_rocc_bench_sdk_target}
+    )
+    rocc_apply_compiler_options(rocc_media_benchmark)
+    rocc_apply_sanitizers(rocc_media_benchmark)
+    if(WIN32)
+        if(_rocc_bench_dynamic_crt)
+            set_target_properties(rocc_media_benchmark PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+            )
+            rocc_copy_windows_runtime_dlls(rocc_media_benchmark)
+        else()
+            set_target_properties(rocc_media_benchmark PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+            )
+        endif()
+    endif()
+endif()

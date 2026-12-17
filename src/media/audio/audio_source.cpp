@@ -40,6 +40,22 @@ Error AudioSource::PushPcm16(const int16_t* samples,
     return internal::CodeToError(code, err_buf);
 }
 
+Error AudioSource::SetVolume(double volume) {
+    if (!impl_ || !impl_->native_source_) {
+        return Error::Make(ErrorCode::InvalidState, "AudioSource is not initialized");
+    }
+    char err_buf[512] = {0};
+    const int code =
+        internal::NativeAudioSource_SetVolume(impl_->native_source_, volume, err_buf, sizeof(err_buf));
+    return internal::CodeToError(code, err_buf);
+}
+
+double AudioSource::Volume() const noexcept {
+    return (impl_ && impl_->native_source_)
+               ? internal::NativeAudioSource_Volume(impl_->native_source_)
+               : 1.0;
+}
+
 AudioSourceConfig AudioSource::Config() const noexcept {
     return impl_ ? impl_->config_ : AudioSourceConfig{};
 }

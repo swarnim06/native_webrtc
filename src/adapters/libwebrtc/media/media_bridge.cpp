@@ -155,10 +155,328 @@ void ApplyEncodingSpec(const NativeEncodingSpec& spec, ::webrtc::RtpEncodingPara
     return init;
 }
 
+constexpr size_t kMaxPooledVideoSlots = 12;
+constexpr size_t kMaxPooledVideoBytes = 64u * 1024u * 1024u;
+
+void CopyPlaneRows(const uint8_t* src,
+                   int src_stride,
+                   uint8_t* dst,
+                   int dst_stride,
+                   int row_bytes,
+                   int rows) {
+    if (!src || !dst || row_bytes <= 0 || rows <= 0) return;
+    if (src_stride == row_bytes && dst_stride == row_bytes) {
+        std::memcpy(dst, src, static_cast<size_t>(row_bytes) * static_cast<size_t>(rows));
+        return;
+    }
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(dst + static_cast<size_t>(r) * static_cast<size_t>(dst_stride),
+                    src + static_cast<size_t>(r) * static_cast<size_t>(src_stride),
+                    static_cast<size_t>(row_bytes));
+    }
+}
+
+struct SdkPooledSlot {
+    std::vector<uint8_t> bytes;
+};
+
+class SdkVideoFramePool : public std::enable_shared_from_this<SdkVideoFramePool> {
+public:
+    std::unique_ptr<SdkPooledSlot> Acquire(size_t required_bytes) {
+        std::unique_ptr<SdkPooledSlot> slot;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            size_t best_idx = slots_.size();
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (slots_[i]->bytes.capacity() >= required_bytes) {
+                    best_idx = i;
+                    break;
+                }
+            }
+            if (best_idx == slots_.size() && !slots_.empty()) {
+                best_idx = 0;
+            }
+            if (best_idx < slots_.size()) {
+                slot = std::move(slots_[best_idx]);
+                slots_.erase(slots_.begin() + static_cast<ptrdiff_t>(best_idx));
+            }
+        }
+        if (!slot) {
+            slot = std::make_unique<SdkPooledSlot>();
+        }
+        if (slot->bytes.size() < required_bytes) {
+            slot->bytes.resize(required_bytes);
+        }
+        return slot;
+    }
+
+    void Release(std::unique_ptr<SdkPooledSlot> slot) {
+        if (!slot || slot->bytes.capacity() > kMaxPooledVideoBytes) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (slots_.size() < kMaxPooledVideoSlots) {
+            slots_.push_back(std::move(slot));
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<std::unique_ptr<SdkPooledSlot>> slots_;
+};
+
+class PooledI420Buffer : public ::webrtc::I420BufferInterface {
+public:
+    static ::webrtc::scoped_refptr<PooledI420Buffer> Create(
+        std::shared_ptr<SdkVideoFramePool> pool, int width, int height) {
+        if (width <= 0 || height <= 0) return nullptr;
+        const int uv_w = (width + 1) / 2;
+        const int uv_h = (height + 1) / 2;
+        const size_t y_bytes = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const size_t uv_bytes = static_cast<size_t>(uv_w) * static_cast<size_t>(uv_h);
+        if (y_bytes > (std::numeric_limits<size_t>::max)() - uv_bytes * 2) return nullptr;
+        const size_t total = y_bytes + uv_bytes * 2;
+        auto slot = pool ? pool->Acquire(total) : std::make_unique<SdkPooledSlot>();
+        if (slot->bytes.size() < total) slot->bytes.resize(total);
+        return ::webrtc::make_ref_counted<PooledI420Buffer>(
+            std::move(pool), std::move(slot), width, height, width, uv_w, uv_w, y_bytes, y_bytes + uv_bytes);
+    }
+
+    PooledI420Buffer(std::shared_ptr<SdkVideoFramePool> pool,
+                     std::unique_ptr<SdkPooledSlot> slot,
+                     int width,
+                     int height,
+                     int sy,
+                     int su,
+                     int sv,
+                     size_t u_off,
+                     size_t v_off)
+        : pool_(std::move(pool)),
+          slot_(std::move(slot)),
+          width_(width),
+          height_(height),
+          sy_(sy),
+          su_(su),
+          sv_(sv),
+          u_off_(u_off),
+          v_off_(v_off) {}
+
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    const uint8_t* DataY() const override { return slot_->bytes.data(); }
+    const uint8_t* DataU() const override { return slot_->bytes.data() + u_off_; }
+    const uint8_t* DataV() const override { return slot_->bytes.data() + v_off_; }
+    int StrideY() const override { return sy_; }
+    int StrideU() const override { return su_; }
+    int StrideV() const override { return sv_; }
+
+    uint8_t* MutableDataY() { return slot_->bytes.data(); }
+    uint8_t* MutableDataU() { return slot_->bytes.data() + u_off_; }
+    uint8_t* MutableDataV() { return slot_->bytes.data() + v_off_; }
+
+protected:
+    ~PooledI420Buffer() override {
+        if (pool_ && slot_) {
+            pool_->Release(std::move(slot_));
+        }
+    }
+
+private:
+    std::shared_ptr<SdkVideoFramePool> pool_;
+    std::unique_ptr<SdkPooledSlot> slot_;
+    int width_;
+    int height_;
+    int sy_;
+    int su_;
+    int sv_;
+    size_t u_off_;
+    size_t v_off_;
+};
+
+class PooledNV12Buffer : public ::webrtc::NV12BufferInterface {
+public:
+    static ::webrtc::scoped_refptr<PooledNV12Buffer> Create(
+        std::shared_ptr<SdkVideoFramePool> pool, int width, int height) {
+        if (width <= 0 || height <= 0) return nullptr;
+        const int suv = ((width + 1) / 2) * 2;
+        const int uv_h = (height + 1) / 2;
+        const size_t y_bytes = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const size_t uv_bytes = static_cast<size_t>(suv) * static_cast<size_t>(uv_h);
+        if (y_bytes > (std::numeric_limits<size_t>::max)() - uv_bytes) return nullptr;
+        const size_t total = y_bytes + uv_bytes;
+        auto slot = pool ? pool->Acquire(total) : std::make_unique<SdkPooledSlot>();
+        if (slot->bytes.size() < total) slot->bytes.resize(total);
+        return ::webrtc::make_ref_counted<PooledNV12Buffer>(
+            std::move(pool), std::move(slot), width, height, width, suv, y_bytes);
+    }
+
+    PooledNV12Buffer(std::shared_ptr<SdkVideoFramePool> pool,
+                     std::unique_ptr<SdkPooledSlot> slot,
+                     int width,
+                     int height,
+                     int sy,
+                     int suv,
+                     size_t uv_off)
+        : pool_(std::move(pool)),
+          slot_(std::move(slot)),
+          width_(width),
+          height_(height),
+          sy_(sy),
+          suv_(suv),
+          uv_off_(uv_off) {}
+
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    int StrideY() const override { return sy_; }
+    int StrideUV() const override { return suv_; }
+    const uint8_t* DataY() const override { return slot_->bytes.data(); }
+    const uint8_t* DataUV() const override { return slot_->bytes.data() + uv_off_; }
+
+    uint8_t* MutableDataY() { return slot_->bytes.data(); }
+    uint8_t* MutableDataUV() { return slot_->bytes.data() + uv_off_; }
+
+    ::webrtc::scoped_refptr<::webrtc::I420BufferInterface> ToI420() override {
+        auto i420 = PooledI420Buffer::Create(pool_, width_, height_);
+        if (!i420) return nullptr;
+        libyuv::NV12ToI420(DataY(), sy_, DataUV(), suv_,
+                           i420->MutableDataY(), i420->StrideY(),
+                           i420->MutableDataU(), i420->StrideU(),
+                           i420->MutableDataV(), i420->StrideV(),
+                           width_, height_);
+        return i420;
+    }
+
+protected:
+    ~PooledNV12Buffer() override {
+        if (pool_ && slot_) {
+            pool_->Release(std::move(slot_));
+        }
+    }
+
+private:
+    std::shared_ptr<SdkVideoFramePool> pool_;
+    std::unique_ptr<SdkPooledSlot> slot_;
+    int width_;
+    int height_;
+    int sy_;
+    int suv_;
+    size_t uv_off_;
+};
+
+class RetainedExternalI420Buffer : public ::webrtc::I420BufferInterface {
+public:
+    RetainedExternalI420Buffer(int width,
+                               int height,
+                               const uint8_t* y,
+                               int sy,
+                               const uint8_t* u,
+                               int su,
+                               const uint8_t* v,
+                               int sv,
+                               void* token,
+                               void (*release_fn)(void*))
+        : width_(width),
+          height_(height),
+          y_(y),
+          sy_(sy),
+          u_(u),
+          su_(su),
+          v_(v),
+          sv_(sv),
+          token_(token),
+          release_fn_(release_fn) {}
+
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    const uint8_t* DataY() const override { return y_; }
+    const uint8_t* DataU() const override { return u_; }
+    const uint8_t* DataV() const override { return v_; }
+    int StrideY() const override { return sy_; }
+    int StrideU() const override { return su_; }
+    int StrideV() const override { return sv_; }
+
+protected:
+    ~RetainedExternalI420Buffer() override {
+        if (release_fn_ && token_) {
+            release_fn_(token_);
+        }
+    }
+
+private:
+    int width_;
+    int height_;
+    const uint8_t* y_;
+    int sy_;
+    const uint8_t* u_;
+    int su_;
+    const uint8_t* v_;
+    int sv_;
+    void* token_;
+    void (*release_fn_)(void*);
+};
+
+class RetainedExternalNV12Buffer : public ::webrtc::NV12BufferInterface {
+public:
+    RetainedExternalNV12Buffer(std::shared_ptr<SdkVideoFramePool> pool,
+                               int width,
+                               int height,
+                               const uint8_t* y,
+                               int sy,
+                               const uint8_t* uv,
+                               int suv,
+                               void* token,
+                               void (*release_fn)(void*))
+        : pool_(std::move(pool)),
+          width_(width),
+          height_(height),
+          y_(y),
+          sy_(sy),
+          uv_(uv),
+          suv_(suv),
+          token_(token),
+          release_fn_(release_fn) {}
+
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    int StrideY() const override { return sy_; }
+    int StrideUV() const override { return suv_; }
+    const uint8_t* DataY() const override { return y_; }
+    const uint8_t* DataUV() const override { return uv_; }
+
+    ::webrtc::scoped_refptr<::webrtc::I420BufferInterface> ToI420() override {
+        auto i420 = PooledI420Buffer::Create(pool_, width_, height_);
+        if (!i420) return nullptr;
+        libyuv::NV12ToI420(y_, sy_, uv_, suv_,
+                           i420->MutableDataY(), i420->StrideY(),
+                           i420->MutableDataU(), i420->StrideU(),
+                           i420->MutableDataV(), i420->StrideV(),
+                           width_, height_);
+        return i420;
+    }
+
+protected:
+    ~RetainedExternalNV12Buffer() override {
+        if (release_fn_ && token_) {
+            release_fn_(token_);
+        }
+    }
+
+private:
+    std::shared_ptr<SdkVideoFramePool> pool_;
+    int width_;
+    int height_;
+    const uint8_t* y_;
+    int sy_;
+    const uint8_t* uv_;
+    int suv_;
+    void* token_;
+    void (*release_fn_)(void*);
+};
+
 class SdkVideoTrackSource : public ::webrtc::AdaptedVideoTrackSource {
 public:
     SdkVideoTrackSource(bool is_screencast, bool needs_denoising)
-        : is_screencast_(is_screencast), needs_denoising_(needs_denoising) {}
+        : is_screencast_(is_screencast),
+          needs_denoising_(needs_denoising),
+          frame_pool_(std::make_shared<SdkVideoFramePool>()) {}
 
     bool is_screencast() const override { return is_screencast_; }
     std::optional<bool> needs_denoising() const override { return needs_denoising_; }
@@ -180,10 +498,7 @@ public:
             !data || data_size == 0) {
             return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrame dimensions or buffer");
         }
-
-        const int64_t ts_us = (timestamp_us > 0) ? timestamp_us : ::webrtc::TimeMicros();
         const auto fmt = static_cast<PixelFormat>(pixel_format);
-
         if (fmt == PixelFormat::NV12) {
             const int sy = (stride_y > 0) ? stride_y : width;
             const int even_w = ((width + 1) / 2) * 2;
@@ -198,70 +513,10 @@ public:
                 data_size < y_bytes + uv_bytes) {
                 return Error::Make(ErrorCode::InvalidArgument, "NV12 buffer smaller than planes");
             }
-            const uint8_t* y_ptr = data;
-            const uint8_t* uv_ptr = y_ptr + y_bytes;
-
-            int adapted_w = 0;
-            int adapted_h = 0;
-            int crop_w = 0;
-            int crop_h = 0;
-            int crop_x = 0;
-            int crop_y = 0;
-            if (!AdaptFrame(width,
-                            height,
-                            ts_us,
-                            &adapted_w,
-                            &adapted_h,
-                            &crop_w,
-                            &crop_h,
-                            &crop_x,
-                            &crop_y)) {
-                dropped_frames_.fetch_add(1, std::memory_order_relaxed);
-                OnFrameDropped();
-                return Error::Ok();
-            }
-            if (adapted_w <= 0 || adapted_h <= 0 || crop_w <= 0 || crop_h <= 0) {
-                return Error::Make(ErrorCode::InternalError, "Invalid adapted NV12 dimensions");
-            }
-
-            ::webrtc::scoped_refptr<::webrtc::NV12Buffer> nv12 =
-                ::webrtc::NV12Buffer::Create(adapted_w, adapted_h);
-            if (nv12) {
-                const int x_even = crop_x & ~1;
-                const int y_even = crop_y & ~1;
-                const uint8_t* src_y = y_ptr + y_even * sy + x_even;
-                const uint8_t* src_uv = uv_ptr + (y_even / 2) * su + x_even;
-                if (libyuv::NV12Scale(src_y,
-                                      sy,
-                                      src_uv,
-                                      su,
-                                      crop_w,
-                                      crop_h,
-                                      nv12->MutableDataY(),
-                                      nv12->StrideY(),
-                                      nv12->MutableDataUV(),
-                                      nv12->StrideUV(),
-                                      adapted_w,
-                                      adapted_h,
-                                      libyuv::kFilterBox) != 0) {
-                    nv12 = nullptr;
-                }
-            }
-            if (!nv12) {
-                return Error::Make(ErrorCode::InternalError, "Failed to allocate NV12Buffer");
-            }
-            ::webrtc::VideoFrame out_frame = ::webrtc::VideoFrame::Builder()
-                                                 .set_video_frame_buffer(nv12)
-                                                 .set_timestamp_us(ts_us)
-                                                 .set_rotation(ToNativeRotation(rotation_deg))
-                                                 .build();
-            delivered_frames_.fetch_add(1, std::memory_order_relaxed);
-            OnFrame(out_frame);
-            return Error::Ok();
+            return PushView(width, height, pixel_format, rotation_deg, timestamp_us,
+                            data, data + y_bytes, nullptr, sy, su, 0, data_size,
+                            nullptr, nullptr, nullptr);
         }
-
-        ::webrtc::scoped_refptr<::webrtc::I420Buffer> i420;
-
         if (fmt == PixelFormat::I420) {
             const int sy = (stride_y > 0) ? stride_y : width;
             const int uv_w = (width + 1) / 2;
@@ -279,11 +534,11 @@ public:
                 data_size < y_bytes + u_bytes + v_bytes) {
                 return Error::Make(ErrorCode::InvalidArgument, "I420 buffer smaller than planes");
             }
-            const uint8_t* y_ptr = data;
-            const uint8_t* u_ptr = y_ptr + y_bytes;
-            const uint8_t* v_ptr = u_ptr + u_bytes;
-            i420 = ::webrtc::I420Buffer::Copy(width, height, y_ptr, sy, u_ptr, su, v_ptr, sv);
-        } else if (fmt == PixelFormat::BGRA || fmt == PixelFormat::RGBA) {
+            return PushView(width, height, pixel_format, rotation_deg, timestamp_us,
+                            data, data + y_bytes, data + y_bytes + u_bytes, sy, su, sv, data_size,
+                            nullptr, nullptr, nullptr);
+        }
+        if (fmt == PixelFormat::BGRA || fmt == PixelFormat::RGBA) {
             if (width > kMaxInt / 4) {
                 return Error::Make(ErrorCode::InvalidArgument, "Packed frame width overflow");
             }
@@ -295,42 +550,93 @@ public:
             if (data_size < needed) {
                 return Error::Make(ErrorCode::InvalidArgument, "Packed frame buffer too small");
             }
-            i420 = ::webrtc::I420Buffer::Create(width, height);
-            if (!i420) {
-                return Error::Make(ErrorCode::InternalError, "Failed to allocate I420Buffer");
+            return PushView(width, height, pixel_format, rotation_deg, timestamp_us,
+                            data, nullptr, nullptr, src_stride, 0, 0, data_size,
+                            nullptr, nullptr, nullptr);
+        }
+        return Error::Make(ErrorCode::InvalidArgument, "Unsupported PixelFormat");
+    }
+
+    Error PushView(int width,
+                   int height,
+                   int pixel_format,
+                   int rotation_deg,
+                   int64_t timestamp_us,
+                   const uint8_t* plane_y,
+                   const uint8_t* plane_u,
+                   const uint8_t* plane_v,
+                   int stride_y,
+                   int stride_u,
+                   int stride_v,
+                   size_t total_bytes_hint,
+                   void* retain_token,
+                   void* (*retain_fn)(void*),
+                   void (*release_fn)(void*)) {
+        constexpr int kMaxInt = (std::numeric_limits<int>::max)();
+        if (width <= 0 || height <= 0 || width > kMaxInt - 1 || height > kMaxInt - 1 || !plane_y) {
+            return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrame dimensions or buffer");
+        }
+        const auto fmt = static_cast<PixelFormat>(pixel_format);
+        int sy = stride_y;
+        int su = stride_u;
+        int sv = stride_v;
+
+        if (fmt == PixelFormat::NV12) {
+            sy = (sy > 0) ? sy : width;
+            const int even_w = ((width + 1) / 2) * 2;
+            const int uv_h = (height + 1) / 2;
+            su = (su > 0) ? su : even_w;
+            if (!plane_u || sy < width || su < even_w) {
+                return Error::Make(ErrorCode::InvalidArgument, "Invalid NV12 plane or stride");
             }
-            const int rc = (fmt == PixelFormat::BGRA)
-                               ? libyuv::ARGBToI420(data,
-                                                    src_stride,
-                                                    i420->MutableDataY(),
-                                                    i420->StrideY(),
-                                                    i420->MutableDataU(),
-                                                    i420->StrideU(),
-                                                    i420->MutableDataV(),
-                                                    i420->StrideV(),
-                                                    width,
-                                                    height)
-                               : libyuv::ABGRToI420(data,
-                                                    src_stride,
-                                                    i420->MutableDataY(),
-                                                    i420->StrideY(),
-                                                    i420->MutableDataU(),
-                                                    i420->StrideU(),
-                                                    i420->MutableDataV(),
-                                                    i420->StrideV(),
-                                                    width,
-                                                    height);
-            if (rc != 0) {
-                return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+            if (total_bytes_hint > 0) {
+                const size_t y_bytes = static_cast<size_t>(sy) * static_cast<size_t>(height);
+                const size_t uv_bytes = static_cast<size_t>(su) * static_cast<size_t>(uv_h);
+                if (y_bytes > (std::numeric_limits<size_t>::max)() - uv_bytes ||
+                    total_bytes_hint < y_bytes + uv_bytes) {
+                    return Error::Make(ErrorCode::InvalidArgument, "NV12 buffer smaller than planes");
+                }
+            }
+        } else if (fmt == PixelFormat::I420) {
+            sy = (sy > 0) ? sy : width;
+            const int uv_w = (width + 1) / 2;
+            const int uv_h = (height + 1) / 2;
+            su = (su > 0) ? su : uv_w;
+            sv = (sv > 0) ? sv : uv_w;
+            if (!plane_u || !plane_v || sy < width || su < uv_w || sv < uv_w) {
+                return Error::Make(ErrorCode::InvalidArgument, "Invalid I420 plane or stride");
+            }
+            if (total_bytes_hint > 0) {
+                const size_t y_bytes = static_cast<size_t>(sy) * static_cast<size_t>(height);
+                const size_t u_bytes = static_cast<size_t>(su) * static_cast<size_t>(uv_h);
+                const size_t v_bytes = static_cast<size_t>(sv) * static_cast<size_t>(uv_h);
+                if (y_bytes > (std::numeric_limits<size_t>::max)() - u_bytes ||
+                    (y_bytes + u_bytes) > (std::numeric_limits<size_t>::max)() - v_bytes ||
+                    total_bytes_hint < y_bytes + u_bytes + v_bytes) {
+                    return Error::Make(ErrorCode::InvalidArgument, "I420 buffer smaller than planes");
+                }
+            }
+        } else if (fmt == PixelFormat::BGRA || fmt == PixelFormat::RGBA) {
+            if (width > kMaxInt / 4) {
+                return Error::Make(ErrorCode::InvalidArgument, "Packed frame width overflow");
+            }
+            sy = (sy > 0) ? sy : width * 4;
+            if (sy < width * 4) {
+                return Error::Make(ErrorCode::InvalidArgument, "Invalid packed frame stride");
+            }
+            if (total_bytes_hint > 0) {
+                const size_t needed = static_cast<size_t>(sy) * static_cast<size_t>(height);
+                if (total_bytes_hint < needed) {
+                    return Error::Make(ErrorCode::InvalidArgument, "Packed frame buffer too small");
+                }
             }
         } else {
             return Error::Make(ErrorCode::InvalidArgument, "Unsupported PixelFormat");
         }
 
-        if (!i420) {
-            return Error::Make(ErrorCode::InternalError, "Failed to allocate I420Buffer");
-        }
+        const int64_t ts_us = (timestamp_us > 0) ? timestamp_us : ::webrtc::TimeMicros();
 
+        // Defer adaptation before pixel conversion, scaling, or allocation.
         int adapted_w = 0;
         int adapted_h = 0;
         int crop_w = 0;
@@ -351,39 +657,144 @@ public:
             return Error::Ok();
         }
         if (adapted_w <= 0 || adapted_h <= 0 || crop_w <= 0 || crop_h <= 0) {
-            return Error::Make(ErrorCode::InternalError, "Invalid adapted I420 dimensions");
+            return Error::Make(ErrorCode::InternalError, "Invalid adapted frame dimensions");
         }
 
-        ::webrtc::scoped_refptr<::webrtc::I420BufferInterface> out_buf = i420;
-        if (adapted_w != width || adapted_h != height || crop_w != width || crop_h != height ||
-            crop_x != 0 || crop_y != 0) {
-            auto scaled = ::webrtc::I420Buffer::Create(adapted_w, adapted_h);
-            if (!scaled) {
-                return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
+        const int x_even = std::max(0, crop_x & ~1);
+        const int y_even = std::max(0, crop_y & ~1);
+        const int safe_crop_w = std::min(crop_w, width - x_even);
+        const int safe_crop_h = std::min(crop_h, height - y_even);
+        if (safe_crop_w <= 0 || safe_crop_h <= 0) {
+            return Error::Make(ErrorCode::InternalError, "Invalid adapted crop region");
+        }
+        const bool no_crop_or_scale =
+            (adapted_w == width && adapted_h == height &&
+             safe_crop_w == width && safe_crop_h == height &&
+             x_even == 0 && y_even == 0);
+        const bool crop_only = (adapted_w == safe_crop_w && adapted_h == safe_crop_h);
+
+        ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> out_buf;
+
+        if (fmt == PixelFormat::NV12) {
+            if (no_crop_or_scale && retain_fn && retain_token) {
+                if (void* retained = retain_fn(retain_token)) {
+                    out_buf = ::webrtc::make_ref_counted<RetainedExternalNV12Buffer>(
+                        frame_pool_, width, height, plane_y, sy, plane_u, su, retained, release_fn);
+                }
             }
-            const int x_even = crop_x & ~1;
-            const int y_even = crop_y & ~1;
-            const uint8_t* sy = i420->DataY() + y_even * i420->StrideY() + x_even;
-            const uint8_t* su = i420->DataU() + (y_even / 2) * i420->StrideU() + (x_even / 2);
-            const uint8_t* sv = i420->DataV() + (y_even / 2) * i420->StrideV() + (x_even / 2);
-            libyuv::I420Scale(sy,
-                              i420->StrideY(),
-                              su,
-                              i420->StrideU(),
-                              sv,
-                              i420->StrideV(),
-                              crop_w,
-                              crop_h,
-                              scaled->MutableDataY(),
-                              scaled->StrideY(),
-                              scaled->MutableDataU(),
-                              scaled->StrideU(),
-                              scaled->MutableDataV(),
-                              scaled->StrideV(),
-                              adapted_w,
-                              adapted_h,
-                              libyuv::kFilterBox);
-            out_buf = scaled;
+            if (!out_buf) {
+                auto nv12 = PooledNV12Buffer::Create(frame_pool_, adapted_w, adapted_h);
+                if (!nv12) {
+                    return Error::Make(ErrorCode::InternalError, "Failed to allocate NV12Buffer");
+                }
+                const uint8_t* src_y = plane_y + static_cast<size_t>(y_even) * static_cast<size_t>(sy) + x_even;
+                const uint8_t* src_uv =
+                    plane_u + static_cast<size_t>(y_even / 2) * static_cast<size_t>(su) + x_even;
+                if (crop_only) {
+                    CopyPlaneRows(src_y, sy, nv12->MutableDataY(), nv12->StrideY(), adapted_w, adapted_h);
+                    CopyPlaneRows(src_uv, su, nv12->MutableDataUV(), nv12->StrideUV(),
+                                  ((adapted_w + 1) / 2) * 2, (adapted_h + 1) / 2);
+                } else {
+                    if (libyuv::NV12Scale(src_y, sy, src_uv, su, safe_crop_w, safe_crop_h,
+                                          nv12->MutableDataY(), nv12->StrideY(),
+                                          nv12->MutableDataUV(), nv12->StrideUV(),
+                                          adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
+                        return Error::Make(ErrorCode::OperationFailed, "Failed to scale NV12 frame");
+                    }
+                }
+                out_buf = std::move(nv12);
+            }
+        } else if (fmt == PixelFormat::I420) {
+            if (no_crop_or_scale && retain_fn && retain_token) {
+                if (void* retained = retain_fn(retain_token)) {
+                    out_buf = ::webrtc::make_ref_counted<RetainedExternalI420Buffer>(
+                        width, height, plane_y, sy, plane_u, su, plane_v, sv, retained, release_fn);
+                }
+            }
+            if (!out_buf) {
+                auto i420 = PooledI420Buffer::Create(frame_pool_, adapted_w, adapted_h);
+                if (!i420) {
+                    return Error::Make(ErrorCode::InternalError, "Failed to allocate I420Buffer");
+                }
+                const uint8_t* src_y = plane_y + static_cast<size_t>(y_even) * static_cast<size_t>(sy) + x_even;
+                const uint8_t* src_u =
+                    plane_u + static_cast<size_t>(y_even / 2) * static_cast<size_t>(su) + (x_even / 2);
+                const uint8_t* src_v =
+                    plane_v + static_cast<size_t>(y_even / 2) * static_cast<size_t>(sv) + (x_even / 2);
+                if (crop_only) {
+                    const int uv_w = (adapted_w + 1) / 2;
+                    const int uv_h = (adapted_h + 1) / 2;
+                    CopyPlaneRows(src_y, sy, i420->MutableDataY(), i420->StrideY(), adapted_w, adapted_h);
+                    CopyPlaneRows(src_u, su, i420->MutableDataU(), i420->StrideU(), uv_w, uv_h);
+                    CopyPlaneRows(src_v, sv, i420->MutableDataV(), i420->StrideV(), uv_w, uv_h);
+                } else {
+                    if (libyuv::I420Scale(src_y, sy, src_u, su, src_v, sv, safe_crop_w, safe_crop_h,
+                                          i420->MutableDataY(), i420->StrideY(),
+                                          i420->MutableDataU(), i420->StrideU(),
+                                          i420->MutableDataV(), i420->StrideV(),
+                                          adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
+                        return Error::Make(ErrorCode::OperationFailed, "Failed to scale I420 frame");
+                    }
+                }
+                out_buf = std::move(i420);
+            }
+        } else {
+            // BGRA / RGBA: convert cropped ROI directly into pooled I420 (and only scale if needed).
+            const uint8_t* src_roi =
+                plane_y + static_cast<size_t>(y_even) * static_cast<size_t>(sy) +
+                static_cast<size_t>(x_even) * 4u;
+            if (crop_only) {
+                auto i420 = PooledI420Buffer::Create(frame_pool_, adapted_w, adapted_h);
+                if (!i420) {
+                    return Error::Make(ErrorCode::InternalError, "Failed to allocate I420Buffer");
+                }
+                const int rc = (fmt == PixelFormat::BGRA)
+                                   ? libyuv::ARGBToI420(src_roi, sy,
+                                                        i420->MutableDataY(), i420->StrideY(),
+                                                        i420->MutableDataU(), i420->StrideU(),
+                                                        i420->MutableDataV(), i420->StrideV(),
+                                                        adapted_w, adapted_h)
+                                   : libyuv::ABGRToI420(src_roi, sy,
+                                                        i420->MutableDataY(), i420->StrideY(),
+                                                        i420->MutableDataU(), i420->StrideU(),
+                                                        i420->MutableDataV(), i420->StrideV(),
+                                                        adapted_w, adapted_h);
+                if (rc != 0) {
+                    return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                }
+                out_buf = std::move(i420);
+            } else {
+                auto roi_i420 = PooledI420Buffer::Create(frame_pool_, safe_crop_w, safe_crop_h);
+                auto scaled = PooledI420Buffer::Create(frame_pool_, adapted_w, adapted_h);
+                if (!roi_i420 || !scaled) {
+                    return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
+                }
+                const int rc = (fmt == PixelFormat::BGRA)
+                                   ? libyuv::ARGBToI420(src_roi, sy,
+                                                        roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                                        roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                                        roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                                        safe_crop_w, safe_crop_h)
+                                   : libyuv::ABGRToI420(src_roi, sy,
+                                                        roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                                        roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                                        roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                                        safe_crop_w, safe_crop_h);
+                if (rc != 0) {
+                    return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                }
+                if (libyuv::I420Scale(roi_i420->DataY(), roi_i420->StrideY(),
+                                      roi_i420->DataU(), roi_i420->StrideU(),
+                                      roi_i420->DataV(), roi_i420->StrideV(),
+                                      safe_crop_w, safe_crop_h,
+                                      scaled->MutableDataY(), scaled->StrideY(),
+                                      scaled->MutableDataU(), scaled->StrideU(),
+                                      scaled->MutableDataV(), scaled->StrideV(),
+                                      adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
+                    return Error::Make(ErrorCode::OperationFailed, "Failed to scale converted I420 frame");
+                }
+                out_buf = std::move(scaled);
+            }
         }
 
         ::webrtc::VideoFrame out_frame = ::webrtc::VideoFrame::Builder()
@@ -409,14 +820,74 @@ protected:
 private:
     bool is_screencast_{false};
     bool needs_denoising_{false};
+    std::shared_ptr<SdkVideoFramePool> frame_pool_;
     std::atomic<uint64_t> delivered_frames_{0};
     std::atomic<uint64_t> dropped_frames_{0};
+};
+
+// Bounded O(1) circular ring buffer for int16_t PCM audio (no O(N) vector::erase shifts).
+class Pcm16RingBuffer {
+public:
+    explicit Pcm16RingBuffer(size_t max_samples = 96000)
+        : buf_(max_samples, 0), max_samples_(max_samples) {}
+
+    void Clear() {
+        head_ = 0;
+        count_ = 0;
+    }
+
+    bool Empty() const noexcept { return count_ == 0; }
+    size_t Size() const noexcept { return count_; }
+
+    void Push(const int16_t* data, size_t n) {
+        if (!data || n == 0 || max_samples_ == 0) return;
+        if (n >= max_samples_) {
+            const size_t skip = n - max_samples_;
+            std::memcpy(buf_.data(), data + skip, max_samples_ * sizeof(int16_t));
+            head_ = 0;
+            count_ = max_samples_;
+            return;
+        }
+        if (count_ + n > max_samples_) {
+            const size_t drop = count_ + n - max_samples_;
+            head_ = (head_ + drop) % max_samples_;
+            count_ -= drop;
+        }
+        const size_t tail = (head_ + count_) % max_samples_;
+        const size_t first = (std::min)(n, max_samples_ - tail);
+        std::memcpy(buf_.data() + tail, data, first * sizeof(int16_t));
+        if (first < n) {
+            std::memcpy(buf_.data(), data + first, (n - first) * sizeof(int16_t));
+        }
+        count_ += n;
+    }
+
+    bool PopExact(int16_t* dst, size_t n) {
+        if (!dst || n == 0 || count_ < n) return false;
+        const size_t first = (std::min)(n, max_samples_ - head_);
+        std::memcpy(dst, buf_.data() + head_, first * sizeof(int16_t));
+        if (first < n) {
+            std::memcpy(dst + first, buf_.data(), (n - first) * sizeof(int16_t));
+        }
+        head_ = (head_ + n) % max_samples_;
+        count_ -= n;
+        return true;
+    }
+
+private:
+    std::vector<int16_t> buf_;
+    size_t max_samples_{0};
+    size_t head_{0};
+    size_t count_{0};
 };
 
 class SdkAudioDeviceModule
     : public ::webrtc::webrtc_impl::AudioDeviceModuleDefault<::webrtc::AudioDeviceModule> {
 public:
-    SdkAudioDeviceModule() : transport_proxy_(this) {}
+    SdkAudioDeviceModule() : transport_proxy_(this) {
+        rt_mix_scratch_.reserve(8192);
+        rt_mixed_out_.reserve(8192);
+    }
 
     ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CopyPlatformAdm() const {
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
@@ -495,6 +966,7 @@ public:
             (void)old_adm->RegisterAudioCallback(nullptr);
             (void)old_adm->Terminate();
         }
+        platform_recording_active_.store(false, std::memory_order_release);
         return 0;
     }
 
@@ -827,42 +1299,53 @@ public:
 
     int32_t StartRecording() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-        recording_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> acc_lock(accum_mutex_);
         StartPlatformRecordingIfEnabledLocked();
+        recording_.store(true, std::memory_order_release);
         return 0;
     }
 
     int32_t StopRecording() override {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-        if (platform_adm_) (void)platform_adm_->StopRecording();
         recording_.store(false, std::memory_order_release);
+        if (platform_adm_) (void)platform_adm_->StopRecording();
+        platform_recording_active_.store(false, std::memory_order_release);
         return 0;
     }
 
     bool Recording() const override { return recording_.load(std::memory_order_acquire); }
 
     void ConfigureInputMode(int input_mode) {
-        if (input_mode == static_cast<int>(AudioInputMode::ExternalPcm)) {
-            SetExternalAudioInput(true);
-            return;
-        }
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-        external_pcm_only_.store(false, std::memory_order_release);
-        platform_mic_enabled_.store(true, std::memory_order_release);
+        // Registering an ExternalPcm source must NOT globally suppress the hardware microphone.
         if (input_mode == static_cast<int>(AudioInputMode::PlatformDevice) &&
-            recording_.load(std::memory_order_acquire)) {
-            StartPlatformRecordingIfEnabledLocked();
+            !external_pcm_only_.load(std::memory_order_acquire)) {
+            platform_mic_enabled_.store(true, std::memory_order_release);
+            if (recording_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> acc_lock(accum_mutex_);
+                StartPlatformRecordingIfEnabledLocked();
+            }
         }
     }
 
     void SetExternalAudioInput(bool external_only) {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-        external_pcm_only_.store(external_only, std::memory_order_release);
-        platform_mic_enabled_.store(!external_only, std::memory_order_release);
-        if (external_only && platform_adm_ && platform_adm_->Recording()) {
-            (void)platform_adm_->StopRecording();
-        } else if (!external_only && recording_.load(std::memory_order_acquire)) {
-            StartPlatformRecordingIfEnabledLocked();
+        if (external_only) {
+            if (platform_adm_ && platform_adm_->Recording()) {
+                (void)platform_adm_->StopRecording();
+            }
+            platform_recording_active_.store(false, std::memory_order_release);
+            external_pcm_only_.store(true, std::memory_order_release);
+            platform_mic_enabled_.store(false, std::memory_order_release);
+            std::lock_guard<std::mutex> mix_lock(mix_mutex_);
+            mix_ring_.Clear();
+        } else {
+            std::lock_guard<std::mutex> acc_lock(accum_mutex_);
+            external_pcm_only_.store(false, std::memory_order_release);
+            platform_mic_enabled_.store(true, std::memory_order_release);
+            if (recording_.load(std::memory_order_acquire)) {
+                StartPlatformRecordingIfEnabledLocked();
+            }
         }
     }
 
@@ -915,6 +1398,7 @@ public:
         const bool adm_was_recording = platform_adm_->Recording();
         if (adm_was_recording) {
             (void)platform_adm_->StopRecording();
+            platform_recording_active_.store(false, std::memory_order_release);
         }
         const int next_idx = (idx >= 0) ? idx : -1;
         const int32_t sel_rc = (next_idx >= 0)
@@ -929,11 +1413,14 @@ public:
             if (adm_was_recording && count > 0) {
                 (void)platform_adm_->InitMicrophone();
                 (void)platform_adm_->InitRecording();
-                (void)platform_adm_->StartRecording();
+                if (platform_adm_->StartRecording() == 0) {
+                    platform_recording_active_.store(true, std::memory_order_release);
+                }
             }
             return Error::Make(ErrorCode::OperationFailed,
                                "Failed to select audio input device: " + spec);
         }
+        std::lock_guard<std::mutex> acc_lock(accum_mutex_);
         external_pcm_only_.store(false, std::memory_order_release);
         platform_mic_enabled_.store(true, std::memory_order_release);
         selected_recording_index_ = next_idx;
@@ -941,9 +1428,11 @@ public:
             (void)platform_adm_->InitMicrophone();
             (void)platform_adm_->InitRecording();
             if (platform_adm_->StartRecording() != 0) {
+                platform_recording_active_.store(false, std::memory_order_release);
                 return Error::Make(ErrorCode::OperationFailed,
                                    "Failed to restart recording on selected microphone");
             }
+            platform_recording_active_.store(true, std::memory_order_release);
         }
         return Error::Ok();
     }
@@ -1026,14 +1515,6 @@ public:
             }
         } push_guard(active_pcm_pushes_, push_wait_mutex_, push_wait_cv_);
 
-        // Switch cleanly off OS mic recording once external PCM starts feeding samples.
-        if (!external_pcm_only_.exchange(true, std::memory_order_acq_rel)) {
-            std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
-            platform_mic_enabled_.store(false, std::memory_order_release);
-            if (platform_adm_ && platform_adm_->Recording()) {
-                (void)platform_adm_->StopRecording();
-            }
-        }
         if (!initialized_.load(std::memory_order_acquire) ||
             !recording_.load(std::memory_order_acquire)) {
             return false;
@@ -1041,12 +1522,52 @@ public:
         ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
         if (!transport) return false;
 
+        // Hold accum_mutex_ before invoking RecordedDataIsAvailable only when
+        // HW mic capture is NOT active (guaranteed no concurrent CoreAudio callback).
+        std::lock_guard<std::mutex> acc_lock(accum_mutex_);
+        if (!external_pcm_only_.load(std::memory_order_acquire) &&
+            platform_recording_active_.load(std::memory_order_acquire)) {
+            const int dst_rate = hw_sample_rate_.load(std::memory_order_acquire);
+            const size_t dst_channels = hw_channels_.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> mix_lock(mix_mutex_);
+            if (dst_rate > 0 && dst_channels > 0 &&
+                (dst_rate != sample_rate_hz || dst_channels != channels)) {
+                const size_t out_frames = std::max<size_t>(
+                    1,
+                    static_cast<size_t>((static_cast<uint64_t>(frames_per_channel) *
+                                         static_cast<uint64_t>(dst_rate)) /
+                                        static_cast<uint64_t>(sample_rate_hz)));
+                if (mix_resample_scratch_.size() < out_frames * dst_channels) {
+                    mix_resample_scratch_.resize(out_frames * dst_channels);
+                }
+                const double ratio =
+                    static_cast<double>(frames_per_channel) / static_cast<double>(out_frames);
+                for (size_t i = 0; i < out_frames; ++i) {
+                    const size_t src_idx = (std::min)(
+                        frames_per_channel - 1,
+                        static_cast<size_t>(static_cast<double>(i) * ratio));
+                    for (size_t ch = 0; ch < dst_channels; ++ch) {
+                        int16_t s = 0;
+                        if (ch < channels) {
+                            s = samples[src_idx * channels + ch];
+                        } else if (channels == 1) {
+                            s = samples[src_idx];
+                        }
+                        mix_resample_scratch_[i * dst_channels + ch] = s;
+                    }
+                }
+                mix_ring_.Push(mix_resample_scratch_.data(), out_frames * dst_channels);
+            } else {
+                mix_ring_.Push(samples, frames_per_channel * channels);
+            }
+            return true;
+        }
+
         const size_t chunk_10ms = static_cast<size_t>(sample_rate_hz / 100);
         if (chunk_10ms == 0) return false;
 
-        std::lock_guard<std::mutex> acc_lock(accum_mutex_);
-        // Fast path: aligned 10ms multiples with empty accumulator avoid staging buffer copies.
-        if (pcm_accum_.empty() && (frames_per_channel % chunk_10ms) == 0) {
+        // Fast path: aligned 10ms multiples with empty ring avoid staging buffer copies.
+        if (accum_ring_.Empty() && (frames_per_channel % chunk_10ms) == 0) {
             for (size_t offset = 0; offset < frames_per_channel; offset += chunk_10ms) {
                 uint32_t new_mic_level = 0;
                 transport->RecordedDataIsAvailable(
@@ -1064,17 +1585,19 @@ public:
             return true;
         }
         if (accum_rate_ != sample_rate_hz || accum_channels_ != channels) {
-            pcm_accum_.clear();
+            accum_ring_.Clear();
             accum_rate_ = sample_rate_hz;
             accum_channels_ = channels;
         }
-        pcm_accum_.insert(pcm_accum_.end(), samples, samples + frames_per_channel * channels);
         const size_t slice_samples = chunk_10ms * channels;
-        size_t offset = 0;
-        while (offset + slice_samples <= pcm_accum_.size()) {
+        if (accum_scratch_.size() < slice_samples) {
+            accum_scratch_.resize(slice_samples);
+        }
+        accum_ring_.Push(samples, frames_per_channel * channels);
+        while (accum_ring_.PopExact(accum_scratch_.data(), slice_samples)) {
             uint32_t new_mic_level = 0;
             transport->RecordedDataIsAvailable(
-                pcm_accum_.data() + offset,
+                accum_scratch_.data(),
                 chunk_10ms,
                 sizeof(int16_t) * channels,
                 channels,
@@ -1084,10 +1607,6 @@ public:
                 0,
                 false,
                 new_mic_level);
-            offset += slice_samples;
-        }
-        if (offset > 0) {
-            pcm_accum_.erase(pcm_accum_.begin(), pcm_accum_.begin() + static_cast<ptrdiff_t>(offset));
         }
         return true;
     }
@@ -1231,6 +1750,9 @@ private:
         }
         EnsurePlatformAdmLocked();
         if (!platform_adm_ || platform_adm_->RecordingDevices() <= 0 || platform_adm_->Recording()) {
+            if (platform_adm_ && platform_adm_->Recording()) {
+                platform_recording_active_.store(true, std::memory_order_release);
+            }
             return;
         }
         if (!platform_adm_->RecordingIsInitialized()) {
@@ -1238,7 +1760,10 @@ private:
         }
         const int32_t rc = platform_adm_->StartRecording();
         if (rc != 0) {
+            platform_recording_active_.store(false, std::memory_order_release);
             std::fprintf(stderr, "[SdkADM] platform_adm_->StartRecording() failed rc=%d\n", rc);
+        } else {
+            platform_recording_active_.store(true, std::memory_order_release);
         }
     }
 
@@ -1308,10 +1833,42 @@ private:
             !recording_.load(std::memory_order_acquire)) {
             return 0;
         }
+        platform_recording_active_.store(true, std::memory_order_release);
+        hw_sample_rate_.store(static_cast<int>(samplesPerSec), std::memory_order_relaxed);
+        hw_channels_.store(nChannels, std::memory_order_relaxed);
+
         ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
         if (!transport) return 0;
+
+        const void* deliver_samples = audioSamples;
+        const size_t total_samples = nSamples * nChannels;
+        // Real-time safe mixing: try_to_lock avoids blocking CoreAudio/WASAPI thread.
+        if (audioSamples && nBytesPerSample == sizeof(int16_t) * nChannels &&
+            total_samples > 0 && total_samples <= rt_mix_scratch_.capacity()) {
+            bool popped_mix = false;
+            {
+                std::unique_lock<std::mutex> mix_lock(mix_mutex_, std::try_to_lock);
+                if (mix_lock.owns_lock() && mix_ring_.Size() >= total_samples) {
+                    rt_mix_scratch_.resize(total_samples);
+                    popped_mix = mix_ring_.PopExact(rt_mix_scratch_.data(), total_samples);
+                }
+            }
+            if (popped_mix) {
+                const auto* hw_pcm = static_cast<const int16_t*>(audioSamples);
+                rt_mixed_out_.resize(total_samples);
+                for (size_t i = 0; i < total_samples; ++i) {
+                    const int32_t mixed =
+                        static_cast<int32_t>(hw_pcm[i]) + static_cast<int32_t>(rt_mix_scratch_[i]);
+                    rt_mixed_out_[i] = static_cast<int16_t>(
+                        (std::max)(static_cast<int32_t>(-32768),
+                                   (std::min)(static_cast<int32_t>(32767), mixed)));
+                }
+                deliver_samples = rt_mixed_out_.data();
+            }
+        }
+
         return transport->RecordedDataIsAvailable(
-            audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec,
+            deliver_samples, nSamples, nBytesPerSample, nChannels, samplesPerSec,
             totalDelayMS, clockDrift, currentMicLevel, keyPressed, newMicLevel,
             estimatedCaptureTimeNS);
     }
@@ -1359,13 +1916,22 @@ private:
     std::atomic<bool> stereo_playout_{false};
     std::atomic<bool> external_pcm_only_{false};
     std::atomic<bool> platform_mic_enabled_{true};
+    std::atomic<bool> platform_recording_active_{false};
+    std::atomic<int> hw_sample_rate_{0};
+    std::atomic<size_t> hw_channels_{0};
     int selected_recording_index_{-1};
     int selected_playout_index_{-1};
     mutable std::mutex ctrl_mutex_;
     std::mutex accum_mutex_;
     int accum_rate_{0};
     size_t accum_channels_{0};
-    std::vector<int16_t> pcm_accum_;
+    Pcm16RingBuffer accum_ring_;
+    std::vector<int16_t> accum_scratch_;
+    std::mutex mix_mutex_;
+    Pcm16RingBuffer mix_ring_;
+    std::vector<int16_t> mix_resample_scratch_;
+    std::vector<int16_t> rt_mix_scratch_;
+    std::vector<int16_t> rt_mixed_out_;
     std::atomic<::webrtc::AudioTransport*> audio_transport_{nullptr};
     std::atomic<uint32_t> active_pcm_pushes_{0};
     std::mutex push_wait_mutex_;
@@ -1406,6 +1972,15 @@ public:
         adm_ = nullptr;
     }
 
+    void SetVolume(double volume) override {
+        const double clamped = (std::max)(0.0, (std::min)(10.0, volume));
+        volume_.store(clamped, std::memory_order_release);
+    }
+
+    double Volume() const noexcept {
+        return volume_.load(std::memory_order_acquire);
+    }
+
     Error PushPcm16(const int16_t* samples,
                     int sample_rate_hz,
                     size_t channels,
@@ -1413,6 +1988,30 @@ public:
         if (!samples || sample_rate_hz <= 0 || channels == 0 || frames_per_channel == 0) {
             return Error::Make(ErrorCode::InvalidArgument, "Invalid PCM16 audio buffer arguments");
         }
+        if (frames_per_channel > (std::numeric_limits<size_t>::max)() / channels) {
+            return Error::Make(ErrorCode::InvalidArgument, "PCM16 sample count overflow");
+        }
+        const int16_t* dispatch_samples = samples;
+        const double vol = volume_.load(std::memory_order_acquire);
+        std::unique_lock<std::mutex> gain_lock(gain_mutex_, std::defer_lock);
+        if (vol != 1.0) {
+            gain_lock.lock();
+            const size_t total = frames_per_channel * channels;
+            if (gain_scratch_.size() < total) {
+                gain_scratch_.resize(total);
+            }
+            if (vol == 0.0) {
+                std::fill_n(gain_scratch_.data(), total, static_cast<int16_t>(0));
+            } else {
+                for (size_t i = 0; i < total; ++i) {
+                    const double scaled = static_cast<double>(samples[i]) * vol;
+                    gain_scratch_[i] = static_cast<int16_t>(
+                        (std::max)(-32768.0, (std::min)(32767.0, scaled)));
+                }
+            }
+            dispatch_samples = gain_scratch_.data();
+        }
+
         std::vector<::webrtc::AudioTrackSinkInterface*> snapshot;
         {
             std::lock_guard<std::mutex> lock(sink_mutex_);
@@ -1439,7 +2038,7 @@ public:
             } guard{sink_mutex_, sink_cv_, active_dispatches_, dispatch_thread_};
 
             for (auto* sink : snapshot) {
-                sink->OnData(samples, 16, sample_rate_hz, channels, frames_per_channel, std::nullopt);
+                sink->OnData(dispatch_samples, 16, sample_rate_hz, channels, frames_per_channel, std::nullopt);
             }
         }
         ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> adm;
@@ -1449,7 +2048,7 @@ public:
         }
         if (adm) {
             if (static_cast<SdkAudioDeviceModule*>(adm.get())->PushRecordedPcm16(
-                    samples, sample_rate_hz, channels, frames_per_channel)) {
+                    dispatch_samples, sample_rate_hz, channels, frames_per_channel)) {
                 delivered = true;
             }
         }
@@ -1475,6 +2074,9 @@ private:
     size_t active_dispatches_{0};
     std::thread::id dispatch_thread_;
     std::vector<::webrtc::AudioTrackSinkInterface*> sinks_;
+    std::atomic<double> volume_{1.0};
+    std::mutex gain_mutex_;
+    std::vector<int16_t> gain_scratch_;
     std::atomic<uint64_t> delivered_samples_{0};
 };
 
@@ -1811,6 +2413,51 @@ int NativeVideoSource_PushFrame(RoccNativeVideoSource* src,
     return 0;
 }
 
+int NativeVideoSource_PushView(RoccNativeVideoSource* src,
+                               int width,
+                               int height,
+                               int pixel_format,
+                               int rotation_deg,
+                               int64_t timestamp_us,
+                               const uint8_t* plane_y,
+                               const uint8_t* plane_u,
+                               const uint8_t* plane_v,
+                               int stride_y,
+                               int stride_u,
+                               int stride_v,
+                               size_t total_bytes_hint,
+                               void* retain_token,
+                               void* (*retain_fn)(void*),
+                               void (*release_fn)(void*),
+                               char* err_buf,
+                               size_t err_cap) {
+    auto s = CopyVideoSourceRef(src);
+    if (!s) {
+        WriteNativeErr(err_buf, err_cap, "VideoSource is closed or null");
+        return static_cast<int>(ErrorCode::InvalidState);
+    }
+    Error err = s->PushView(width,
+                            height,
+                            pixel_format,
+                            rotation_deg,
+                            timestamp_us,
+                            plane_y,
+                            plane_u,
+                            plane_v,
+                            stride_y,
+                            stride_u,
+                            stride_v,
+                            total_bytes_hint,
+                            retain_token,
+                            retain_fn,
+                            release_fn);
+    if (!err.ok()) {
+        WriteNativeErr(err_buf, err_cap, err.message);
+        return static_cast<int>(err.code);
+    }
+    return 0;
+}
+
 uint64_t NativeVideoSource_DeliveredFrames(RoccNativeVideoSource* src) {
     auto s = CopyVideoSourceRef(src);
     return s ? s->DeliveredFrames() : 0;
@@ -1972,6 +2619,28 @@ int NativeAudioSource_PushPcm16(RoccNativeAudioSource* src,
         return static_cast<int>(err.code);
     }
     return 0;
+}
+
+int NativeAudioSource_SetVolume(RoccNativeAudioSource* src,
+                                double volume,
+                                char* err_buf,
+                                size_t err_cap) {
+    auto s = CopyAudioSourceRef(src);
+    if (!s) {
+        WriteNativeErr(err_buf, err_cap, "AudioSource is closed or null");
+        return static_cast<int>(ErrorCode::InvalidState);
+    }
+    if (volume < 0.0 || volume > 10.0) {
+        WriteNativeErr(err_buf, err_cap, "AudioSource volume must be in [0.0, 10.0]");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    s->SetVolume(volume);
+    return 0;
+}
+
+double NativeAudioSource_Volume(RoccNativeAudioSource* src) {
+    auto s = CopyAudioSourceRef(src);
+    return s ? s->Volume() : 1.0;
 }
 
 uint64_t NativeAudioSource_DeliveredSamples(RoccNativeAudioSource* src) {
@@ -2661,6 +3330,55 @@ bool NativeVideoFrame_ConvertToBgra(int pixel_format,
         case PixelFormat::RGBA: {
             return libyuv::ABGRToARGB(
                        plane_y, stride_y, dst_bgra, dst_stride_bytes, width, height) == 0;
+        }
+    }
+    return false;
+}
+
+bool NativeVideoFrame_ConvertToI420(int pixel_format,
+                                    int width,
+                                    int height,
+                                    const uint8_t* plane_y,
+                                    int stride_y,
+                                    const uint8_t* plane_u,
+                                    int stride_u,
+                                    const uint8_t* plane_v,
+                                    int stride_v,
+                                    uint8_t* dst_y,
+                                    int dst_stride_y,
+                                    uint8_t* dst_u,
+                                    int dst_stride_u,
+                                    uint8_t* dst_v,
+                                    int dst_stride_v) {
+    if (width <= 0 || height <= 0 || !plane_y || !dst_y || !dst_u || !dst_v ||
+        dst_stride_y < width || dst_stride_u < (width + 1) / 2 || dst_stride_v < (width + 1) / 2) {
+        return false;
+    }
+    switch (static_cast<PixelFormat>(pixel_format)) {
+        case PixelFormat::I420: {
+            if (!plane_u || !plane_v) return false;
+            const int uv_w = (width + 1) / 2;
+            const int uv_h = (height + 1) / 2;
+            CopyPlaneRows(plane_y, stride_y, dst_y, dst_stride_y, width, height);
+            CopyPlaneRows(plane_u, stride_u, dst_u, dst_stride_u, uv_w, uv_h);
+            CopyPlaneRows(plane_v, stride_v, dst_v, dst_stride_v, uv_w, uv_h);
+            return true;
+        }
+        case PixelFormat::NV12: {
+            if (!plane_u) return false;
+            return libyuv::NV12ToI420(plane_y, stride_y, plane_u, stride_u,
+                                      dst_y, dst_stride_y, dst_u, dst_stride_u,
+                                      dst_v, dst_stride_v, width, height) == 0;
+        }
+        case PixelFormat::BGRA: {
+            return libyuv::ARGBToI420(plane_y, stride_y,
+                                      dst_y, dst_stride_y, dst_u, dst_stride_u,
+                                      dst_v, dst_stride_v, width, height) == 0;
+        }
+        case PixelFormat::RGBA: {
+            return libyuv::ABGRToI420(plane_y, stride_y,
+                                      dst_y, dst_stride_y, dst_u, dst_stride_u,
+                                      dst_v, dst_stride_v, width, height) == 0;
         }
     }
     return false;

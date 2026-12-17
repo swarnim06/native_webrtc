@@ -26,16 +26,26 @@ public:
     explicit Impl(internal::RoccNativeTrack* native_track) : native_track_(native_track) {}
 
     ~Impl() {
+        DetachNativeSink();
         if (native_track_) {
-            internal::NativeTrack_SetVideoSink(native_track_, nullptr, nullptr);
             internal::NativeTrack_Destroy(native_track_);
             native_track_ = nullptr;
         }
     }
 
     void AttachNativeSink() {
-        if (native_track_) {
+        std::lock_guard<std::mutex> lock(attach_mutex_);
+        if (native_track_ && !native_sink_attached_) {
             internal::NativeTrack_SetVideoSink(native_track_, &OnNativeVideoFrame, this);
+            native_sink_attached_ = true;
+        }
+    }
+
+    void DetachNativeSink() {
+        std::lock_guard<std::mutex> lock(attach_mutex_);
+        if (native_track_ && native_sink_attached_) {
+            internal::NativeTrack_SetVideoSink(native_track_, nullptr, nullptr);
+            native_sink_attached_ = false;
         }
     }
 
@@ -51,62 +61,95 @@ public:
                      const uint8_t* v,
                      int sv) {
         if (width <= 0 || height <= 0 || !y || !u || sy <= 0 || su <= 0) return;
+        if (sinks_.Empty()) return;
 
         VideoFrame frame;
         {
             std::lock_guard<std::mutex> lock(frame_mutex_);
-            const auto fmt = static_cast<PixelFormat>(pixel_format);
-            if (fmt == PixelFormat::NV12) {
-                scratch_frame_.PrepareNV12(width, height, timestamp_us);
-                if (!scratch_frame_.IsValid()) return;
-                scratch_frame_.rotation = static_cast<VideoRotation>(rotation_deg);
-                const int uv_width_bytes = ((width + 1) / 2) * 2;
-                const int uv_height = (height + 1) / 2;
-                uint8_t* dst_y = scratch_frame_.MutablePlaneY();
-                uint8_t* dst_uv = scratch_frame_.MutablePlaneU();
+            if (!recycled_buffers_.empty()) {
+                frame.data = std::move(recycled_buffers_.back());
+                recycled_buffers_.pop_back();
+            }
+        }
+
+        const auto fmt = static_cast<PixelFormat>(pixel_format);
+        if (fmt == PixelFormat::NV12) {
+            frame.PrepareNV12(width, height, timestamp_us);
+            if (!frame.IsValid()) return;
+            frame.rotation = static_cast<VideoRotation>(rotation_deg);
+            const int uv_width_bytes = ((width + 1) / 2) * 2;
+            const int uv_height = (height + 1) / 2;
+            uint8_t* dst_y = frame.MutablePlaneY();
+            uint8_t* dst_uv = frame.MutablePlaneU();
+            if (sy == width && frame.stride_y == width) {
+                std::memcpy(dst_y, y, static_cast<size_t>(width) * static_cast<size_t>(height));
+            } else {
                 for (int row = 0; row < height; ++row) {
-                    std::memcpy(dst_y + row * scratch_frame_.stride_y,
+                    std::memcpy(dst_y + row * frame.stride_y,
                                 y + row * sy,
                                 static_cast<size_t>(width));
                 }
+            }
+            if (su == uv_width_bytes && frame.stride_u == uv_width_bytes) {
+                std::memcpy(dst_uv, u, static_cast<size_t>(uv_width_bytes) * static_cast<size_t>(uv_height));
+            } else {
                 for (int row = 0; row < uv_height; ++row) {
-                    std::memcpy(dst_uv + row * scratch_frame_.stride_u,
+                    std::memcpy(dst_uv + row * frame.stride_u,
                                 u + row * su,
                                 static_cast<size_t>(uv_width_bytes));
                 }
+            }
+        } else {
+            if (!v || sv <= 0) return;
+            frame.PrepareI420(width, height, timestamp_us);
+            if (!frame.IsValid()) return;
+            frame.rotation = static_cast<VideoRotation>(rotation_deg);
+            const int uv_width = (width + 1) / 2;
+            const int uv_height = (height + 1) / 2;
+            uint8_t* dst_y = frame.MutablePlaneY();
+            uint8_t* dst_u = frame.MutablePlaneU();
+            uint8_t* dst_v = frame.MutablePlaneV();
+            if (sy == width && frame.stride_y == width) {
+                std::memcpy(dst_y, y, static_cast<size_t>(width) * static_cast<size_t>(height));
             } else {
-                if (!v || sv <= 0) return;
-                scratch_frame_.PrepareI420(width, height, timestamp_us);
-                if (!scratch_frame_.IsValid()) return;
-                scratch_frame_.rotation = static_cast<VideoRotation>(rotation_deg);
-                const int uv_width = (width + 1) / 2;
-                const int uv_height = (height + 1) / 2;
-                uint8_t* dst_y = scratch_frame_.MutablePlaneY();
-                uint8_t* dst_u = scratch_frame_.MutablePlaneU();
-                uint8_t* dst_v = scratch_frame_.MutablePlaneV();
                 for (int row = 0; row < height; ++row) {
-                    std::memcpy(dst_y + row * scratch_frame_.stride_y,
+                    std::memcpy(dst_y + row * frame.stride_y,
                                 y + row * sy,
                                 static_cast<size_t>(width));
                 }
+            }
+            if (su == uv_width && frame.stride_u == uv_width &&
+                sv == uv_width && frame.stride_v == uv_width) {
+                const size_t uv_bytes = static_cast<size_t>(uv_width) * static_cast<size_t>(uv_height);
+                std::memcpy(dst_u, u, uv_bytes);
+                std::memcpy(dst_v, v, uv_bytes);
+            } else {
                 for (int row = 0; row < uv_height; ++row) {
-                    std::memcpy(dst_u + row * scratch_frame_.stride_u,
+                    std::memcpy(dst_u + row * frame.stride_u,
                                 u + row * su,
                                 static_cast<size_t>(uv_width));
-                    std::memcpy(dst_v + row * scratch_frame_.stride_v,
+                    std::memcpy(dst_v + row * frame.stride_v,
                                 v + row * sv,
                                 static_cast<size_t>(uv_width));
                 }
             }
-            frame = scratch_frame_;
         }
 
         sinks_.Dispatch([&frame](VideoSink& sink) { sink.OnFrame(frame); });
+
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            if (recycled_buffers_.size() < 2) {
+                recycled_buffers_.push_back(std::move(frame.data));
+            }
+        }
     }
 
     internal::RoccNativeTrack* native_track_{nullptr};
+    std::mutex attach_mutex_;
+    bool native_sink_attached_{false};
     std::mutex frame_mutex_;
-    VideoFrame scratch_frame_;
+    std::vector<std::vector<uint8_t>> recycled_buffers_;
     internal::WeakSinkList<VideoSink> sinks_;
 };
 
@@ -132,11 +175,7 @@ void OnNativeVideoFrame(void* ctx,
 
 }  // namespace
 
-VideoTrack::VideoTrack(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
-    if (impl_) {
-        impl_->AttachNativeSink();
-    }
-}
+VideoTrack::VideoTrack(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 VideoTrack::~VideoTrack() = default;
 
@@ -190,15 +229,23 @@ VideoContentHint VideoTrack::GetContentHint() const noexcept {
 }
 
 void VideoTrack::AddSink(std::shared_ptr<VideoSink> sink) {
-    if (impl_) impl_->sinks_.Add(std::move(sink));
+    if (!impl_ || !sink) return;
+    if (impl_->sinks_.Add(std::move(sink)) > 0) {
+        impl_->AttachNativeSink();
+    }
 }
 
 void VideoTrack::RemoveSink(const std::shared_ptr<VideoSink>& sink) {
-    if (impl_) impl_->sinks_.Remove(sink);
+    if (!impl_) return;
+    if (impl_->sinks_.Remove(sink) == 0) {
+        impl_->DetachNativeSink();
+    }
 }
 
 void VideoTrack::ClearSinks() {
-    if (impl_) impl_->sinks_.Clear();
+    if (!impl_) return;
+    impl_->sinks_.Clear();
+    impl_->DetachNativeSink();
 }
 
 ::webrtc::MediaStreamTrackInterface* VideoTrack::NativeTrackHandle() const noexcept {

@@ -59,6 +59,9 @@ public:
                                   size_t channels,
                                   size_t frames_per_channel);
 
+    Error SetVolume(double volume);
+    [[nodiscard]] double Volume() const noexcept;
+
     [[nodiscard]] AudioSourceConfig Config() const noexcept;
     [[nodiscard]] uint64_t DeliveredSamples() const noexcept;
     [[nodiscard]] ::webrtc::AudioSourceInterface* NativeAudioSourceHandle() const noexcept;

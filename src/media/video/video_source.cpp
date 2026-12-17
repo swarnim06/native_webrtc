@@ -22,26 +22,81 @@ public:
 VideoSource::VideoSource(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 VideoSource::~VideoSource() = default;
 
+void* VideoSource::RetainBufferToken(void* token) {
+    if (!token) return nullptr;
+    const auto* sp = static_cast<const std::shared_ptr<const VideoFrameBuffer>*>(token);
+    return (*sp) ? (*sp)->PinForBridge(*sp) : nullptr;
+}
+
+void VideoSource::ReleaseBufferToken(void* handle) {
+    VideoFrameBuffer::UnpinFromBridge(handle);
+}
+
 Error VideoSource::PushFrame(const VideoFrame& frame) {
+    return PushFrame(VideoFrameView::FromFrame(frame));
+}
+
+Error VideoSource::PushFrame(const VideoFrameView& view) {
     if (!impl_ || !impl_->native_source_) {
         return Error::Make(ErrorCode::InvalidState, "VideoSource is not initialized");
     }
-    if (!frame.IsValid()) {
+    if (!view.IsValid()) {
         return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrame dimensions or buffer");
     }
     char err_buf[512] = {0};
-    const int code = internal::NativeVideoSource_PushFrame(
+    const int code = internal::NativeVideoSource_PushView(
         impl_->native_source_,
-        frame.width,
-        frame.height,
-        static_cast<int>(frame.format),
-        static_cast<int>(frame.rotation),
-        frame.timestamp_us,
-        frame.data.data(),
-        frame.data.size(),
-        frame.stride_y,
-        frame.stride_u,
-        frame.stride_v,
+        view.width,
+        view.height,
+        static_cast<int>(view.format),
+        static_cast<int>(view.rotation),
+        view.timestamp_us,
+        view.plane_y,
+        view.plane_u,
+        view.plane_v,
+        view.stride_y,
+        view.stride_u,
+        view.stride_v,
+        view.data_size,
+        nullptr,
+        nullptr,
+        nullptr,
+        err_buf,
+        sizeof(err_buf));
+    return internal::CodeToError(code, err_buf);
+}
+
+Error VideoSource::PushFrame(const std::shared_ptr<const VideoFrameBuffer>& buffer,
+                             int64_t timestamp_us,
+                             VideoRotation rotation) {
+    if (!impl_ || !impl_->native_source_) {
+        return Error::Make(ErrorCode::InvalidState, "VideoSource is not initialized");
+    }
+    if (!buffer || !buffer->IsValid()) {
+        return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrameBuffer");
+    }
+    const VideoFrameView view = buffer->View(timestamp_us, rotation);
+    if (!view.IsValid()) {
+        return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrameBuffer view");
+    }
+    char err_buf[512] = {0};
+    const int code = internal::NativeVideoSource_PushView(
+        impl_->native_source_,
+        view.width,
+        view.height,
+        static_cast<int>(view.format),
+        static_cast<int>(view.rotation),
+        view.timestamp_us,
+        view.plane_y,
+        view.plane_u,
+        view.plane_v,
+        view.stride_y,
+        view.stride_u,
+        view.stride_v,
+        view.data_size,
+        const_cast<void*>(static_cast<const void*>(&buffer)),
+        &VideoSource::RetainBufferToken,
+        &VideoSource::ReleaseBufferToken,
         err_buf,
         sizeof(err_buf));
     return internal::CodeToError(code, err_buf);

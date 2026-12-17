@@ -15,6 +15,24 @@ class ICaptureFrameSink {
 public:
     virtual ~ICaptureFrameSink() = default;
     virtual void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) = 0;
+    virtual void OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) {
+        if (auto copy = rocc::webrtc::VideoFrameBuffer::CopyFrom(view)) {
+            rocc::webrtc::VideoFrame fallback;
+            const auto v = copy->View(view.timestamp_us, view.rotation);
+            if (copy->format() == rocc::webrtc::PixelFormat::I420) {
+                fallback = rocc::webrtc::VideoFrame::CreateI420(copy->width(), copy->height(), view.timestamp_us);
+            } else if (copy->format() == rocc::webrtc::PixelFormat::NV12) {
+                fallback = rocc::webrtc::VideoFrame::CreateNV12(copy->width(), copy->height(), view.timestamp_us);
+            } else {
+                fallback = rocc::webrtc::VideoFrame::CreatePacked(copy->format(), copy->width(), copy->height(), view.timestamp_us);
+            }
+            if (fallback.data.size() == copy->DataSize() && copy->PlaneY()) {
+                std::memcpy(fallback.data.data(), copy->PlaneY(), copy->DataSize());
+                OnCapturedFrame(fallback);
+            }
+            (void)v;
+        }
+    }
 };
 
 // Abstract video capture backend (synthetic pattern, macOS AVFoundation/ScreenCaptureKit, Win32 MF).
@@ -40,6 +58,7 @@ public:
     std::uint64_t GetDroppedFrames() const;
 
     void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) override;
+    void OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) override;
 
 private:
     std::shared_ptr<rocc::webrtc::VideoSource> sdk_source_;

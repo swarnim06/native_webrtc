@@ -60,6 +60,12 @@ void ScreencastTrackSource::OnCapturedFrame(const rocc::webrtc::VideoFrame& fram
     }
 }
 
+void ScreencastTrackSource::OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) {
+    if (sdk_source_) {
+        (void)sdk_source_->PushFrame(view);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // SyntheticPatternCaptureBackend
 // -----------------------------------------------------------------------------
@@ -98,8 +104,10 @@ void SyntheticPatternCaptureBackend::RenderLoop() {
     auto next_tick = std::chrono::steady_clock::now();
     std::uint64_t frame_idx = 0;
 
+    auto frame = rocc::webrtc::VideoFrame::CreateI420(width_, height_, NowSteadyMicros());
+
     while (running_) {
-        auto frame = rocc::webrtc::VideoFrame::CreateI420(width_, height_, NowSteadyMicros());
+        frame.timestamp_us = NowSteadyMicros();
         uint8_t* y_plane = frame.MutablePlaneY();
         const int y_stride = frame.stride_y;
 

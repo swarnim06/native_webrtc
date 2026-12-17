@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -22,8 +23,19 @@ struct MacSinkState {
     std::mutex mutex;
     ICaptureFrameSink* sink{nullptr};
     bool stopped{false};
-    rocc::webrtc::VideoFrame scratch_frame;
 };
+
+OSType ResolveScreenCapturePixelFormat() {
+    if (const char* env = std::getenv("ROCC_MAC_CAPTURE_FORMAT")) {
+        if (std::strcmp(env, "bgra") == 0 || std::strcmp(env, "BGRA") == 0) {
+            return kCVPixelFormatType_32BGRA;
+        }
+        if (std::strcmp(env, "420f") == 0) {
+            return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        }
+    }
+    return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
 
 int64_t NowSteadyMicros() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -45,13 +57,10 @@ void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
 
     const OSType fmt = CVPixelBufferGetPixelFormatType(pixel_buffer);
     const int64_t ts_us = NowSteadyMicros();
-    ICaptureFrameSink* target_sink = nullptr;
-    bool converted = false;
 
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (!state->stopped && state->sink) {
-            target_sink = state->sink;
             if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                 fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
                 const uint8_t* y_ptr =
@@ -61,63 +70,36 @@ void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
                     static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
                 const int uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1));
                 if (y_ptr && uv_ptr) {
-                    state->scratch_frame.PrepareNV12(width, height, ts_us);
-                    uint8_t* dst_y = state->scratch_frame.MutablePlaneY();
-                    uint8_t* dst_uv = state->scratch_frame.MutablePlaneU();
-                    if (y_stride == width) {
-                        std::memcpy(dst_y, y_ptr, static_cast<size_t>(width) * static_cast<size_t>(height));
-                    } else {
-                        for (int r = 0; r < height; ++r) {
-                            std::memcpy(dst_y + r * state->scratch_frame.stride_y,
-                                        y_ptr + r * y_stride,
-                                        static_cast<size_t>(width));
-                        }
-                    }
-                    const int uv_h = (height + 1) / 2;
-                    const int uv_row_bytes = ((width + 1) / 2) * 2;
-                    if (uv_stride == uv_row_bytes && state->scratch_frame.stride_u == uv_row_bytes) {
-                        std::memcpy(dst_uv, uv_ptr, static_cast<size_t>(uv_row_bytes) * static_cast<size_t>(uv_h));
-                    } else {
-                        for (int r = 0; r < uv_h; ++r) {
-                            std::memcpy(dst_uv + r * state->scratch_frame.stride_u,
-                                        uv_ptr + r * uv_stride,
-                                        static_cast<size_t>(uv_row_bytes));
-                        }
-                    }
-                    converted = state->scratch_frame.IsValid();
+                    rocc::webrtc::VideoFrameView view;
+                    view.width = width;
+                    view.height = height;
+                    view.format = rocc::webrtc::PixelFormat::NV12;
+                    view.timestamp_us = ts_us;
+                    view.plane_y = y_ptr;
+                    view.plane_u = uv_ptr;
+                    view.stride_y = y_stride;
+                    view.stride_u = uv_stride;
+                    state->sink->OnCapturedFrameView(view);
                 }
             } else if (fmt == kCVPixelFormatType_32BGRA) {
                 const uint8_t* bgra_ptr =
                     static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixel_buffer));
                 const int bgra_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(pixel_buffer));
                 if (bgra_ptr) {
-                    state->scratch_frame.PreparePacked(
-                        rocc::webrtc::PixelFormat::BGRA, width, height, ts_us);
-                    uint8_t* dst = state->scratch_frame.MutablePlaneY();
-                    const size_t row_bytes = static_cast<size_t>(width) * 4;
-                    if (bgra_stride == static_cast<int>(row_bytes)) {
-                        std::memcpy(dst, bgra_ptr, row_bytes * static_cast<size_t>(height));
-                    } else {
-                        for (int r = 0; r < height; ++r) {
-                            std::memcpy(dst + r * state->scratch_frame.stride_y,
-                                        bgra_ptr + r * bgra_stride,
-                                        row_bytes);
-                        }
-                    }
-                    converted = state->scratch_frame.IsValid();
+                    rocc::webrtc::VideoFrameView view;
+                    view.width = width;
+                    view.height = height;
+                    view.format = rocc::webrtc::PixelFormat::BGRA;
+                    view.timestamp_us = ts_us;
+                    view.plane_y = bgra_ptr;
+                    view.stride_y = bgra_stride;
+                    state->sink->OnCapturedFrameView(view);
                 }
             }
         }
     }
 
     CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
-
-    if (converted && target_sink) {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (!state->stopped && state->sink) {
-            state->sink->OnCapturedFrame(state->scratch_frame);
-        }
-    }
 }
 
 bool EnsureAvMediaPermission(AVMediaType media_type, const char* label, const char* settings_pane) {
@@ -466,7 +448,7 @@ bool MacScreenCaptureBackend::Start(int width,
             config.width = static_cast<size_t>(std::max(16, width));
             config.height = static_cast<size_t>(std::max(16, height));
             config.minimumFrameInterval = CMTimeMake(1, std::max(1, fps));
-            config.pixelFormat = kCVPixelFormatType_32BGRA;
+            config.pixelFormat = ResolveScreenCapturePixelFormat();
             config.showsCursor = YES;
             config.queueDepth = 4;
 

@@ -45,6 +45,10 @@ public:
     VideoSource& operator=(VideoSource&&) = delete;
 
     [[nodiscard]] Error PushFrame(const VideoFrame& frame);
+    [[nodiscard]] Error PushFrame(const VideoFrameView& view);
+    [[nodiscard]] Error PushFrame(const std::shared_ptr<const VideoFrameBuffer>& buffer,
+                                  int64_t timestamp_us = 0,
+                                  VideoRotation rotation = VideoRotation::Rotation0);
 
     [[nodiscard]] VideoSourceConfig Config() const noexcept;
     [[nodiscard]] uint64_t DeliveredFrames() const noexcept;
@@ -53,6 +57,9 @@ public:
     [[nodiscard]] internal::RoccNativeVideoSource* NativeBridgeHandle() const noexcept;
 
 private:
+    static void* RetainBufferToken(void* token);
+    static void ReleaseBufferToken(void* handle);
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4251)

@@ -247,6 +247,24 @@ ROCC_NATIVE_API int NativeVideoSource_PushFrame(RoccNativeVideoSource* src,
                                                 int stride_v,
                                                 char* err_buf,
                                                 size_t err_cap);
+ROCC_NATIVE_API int NativeVideoSource_PushView(RoccNativeVideoSource* src,
+                                               int width,
+                                               int height,
+                                               int pixel_format,
+                                               int rotation_deg,
+                                               int64_t timestamp_us,
+                                               const uint8_t* plane_y,
+                                               const uint8_t* plane_u,
+                                               const uint8_t* plane_v,
+                                               int stride_y,
+                                               int stride_u,
+                                               int stride_v,
+                                               size_t total_bytes_hint,
+                                               void* retain_token,
+                                               void* (*retain_fn)(void*),
+                                               void (*release_fn)(void*),
+                                               char* err_buf,
+                                               size_t err_cap);
 ROCC_NATIVE_API uint64_t NativeVideoSource_DeliveredFrames(RoccNativeVideoSource* src);
 ROCC_NATIVE_API uint64_t NativeVideoSource_DroppedFrames(RoccNativeVideoSource* src);
 ROCC_NATIVE_API ::webrtc::VideoTrackSourceInterface* NativeVideoSource_Raw(
@@ -269,6 +287,11 @@ ROCC_NATIVE_API int NativeAudioSource_PushPcm16(RoccNativeAudioSource* src,
                                                 size_t frames_per_channel,
                                                 char* err_buf,
                                                 size_t err_cap);
+ROCC_NATIVE_API int NativeAudioSource_SetVolume(RoccNativeAudioSource* src,
+                                                double volume,
+                                                char* err_buf,
+                                                size_t err_cap);
+ROCC_NATIVE_API double NativeAudioSource_Volume(RoccNativeAudioSource* src);
 ROCC_NATIVE_API uint64_t NativeAudioSource_DeliveredSamples(RoccNativeAudioSource* src);
 ROCC_NATIVE_API ::webrtc::AudioSourceInterface* NativeAudioSource_Raw(
     RoccNativeAudioSource* src);
@@ -394,5 +417,20 @@ ROCC_NATIVE_API bool NativeVideoFrame_ConvertToBgra(int pixel_format,
                                                     int stride_v,
                                                     uint8_t* dst_bgra,
                                                     int dst_stride_bytes);
+ROCC_NATIVE_API bool NativeVideoFrame_ConvertToI420(int pixel_format,
+                                                    int width,
+                                                    int height,
+                                                    const uint8_t* plane_y,
+                                                    int stride_y,
+                                                    const uint8_t* plane_u,
+                                                    int stride_u,
+                                                    const uint8_t* plane_v,
+                                                    int stride_v,
+                                                    uint8_t* dst_y,
+                                                    int dst_stride_y,
+                                                    uint8_t* dst_u,
+                                                    int dst_stride_u,
+                                                    uint8_t* dst_v,
+                                                    int dst_stride_v);
 
 }  // namespace rocc::webrtc::internal

@@ -407,4 +407,91 @@ TEST(MediaApiTest, SourcesAndTracksSurviveClientShutdownSafely) {
     client.reset();
 }
 
+TEST(MediaApiTest, VideoFrameBufferAndPoolRecycleAndConvertOddDimsSafely) {
+    auto pool = std::make_shared<VideoFrameBufferPool>(4);
+    auto pooled1 = pool->Acquire(PixelFormat::NV12, 19, 13);
+    ASSERT_NE(pooled1, nullptr);
+    ASSERT_TRUE(pooled1->IsValid());
+    const uint8_t* ptr1 = pooled1->PlaneY();
+    std::memset(pooled1->MutablePlaneY(), 0x42, pooled1->DataSize());
+    pooled1.reset();  // returns backing vector to pool
+
+    auto pooled2 = pool->Acquire(PixelFormat::NV12, 19, 13);
+    ASSERT_NE(pooled2, nullptr);
+    EXPECT_EQ(pooled2->PlaneY(), ptr1);  // recycled storage
+
+    // Destroy pool while pooled2 is still alive -> safe lifetime.
+    pool.reset();
+    EXPECT_TRUE(pooled2->IsValid());
+
+    // Verify ConvertToI420 handles odd BGRA dimensions cleanly.
+    auto bgra = VideoFrameBuffer::CreatePacked(PixelFormat::BGRA, 15, 11);
+    ASSERT_NE(bgra, nullptr);
+    std::memset(bgra->MutablePlaneY(), 0x80, bgra->DataSize());
+    auto i420 = VideoFrameBuffer::ConvertToI420(bgra->View(5000));
+    ASSERT_NE(i420, nullptr);
+    EXPECT_EQ(i420->width(), 15);
+    EXPECT_EQ(i420->height(), 11);
+    EXPECT_EQ(i420->format(), PixelFormat::I420);
+}
+
+TEST(MediaApiTest, LazyNativeSinkAndSharedBufferAndAudioVolumeWork) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = true}).value();
+    auto vtrack = client->CreateVideoTrack("lazy-v", vsrc).value();
+
+    // Without sinks, PushFrame skips consumer delivery (AdaptFrame lazy drop when unattached).
+    auto shared_buf = VideoFrameBuffer::CreateNV12(160, 120);
+    ASSERT_NE(shared_buf, nullptr);
+    std::memset(shared_buf->MutablePlaneY(), 110, shared_buf->DataSize());
+    EXPECT_TRUE(vsrc->PushFrame(shared_buf, 1000).ok());
+    EXPECT_EQ(vsrc->DeliveredFrames(), 0u);
+
+    auto vsink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(vsink);
+    EXPECT_TRUE(vsrc->PushFrame(shared_buf, 2000).ok());
+    EXPECT_GE(vsink->Count(), 1);
+    EXPECT_GE(vsrc->DeliveredFrames(), 1u);
+
+    const int before_detach = vsink->Count();
+    vtrack->ClearSinks();
+    EXPECT_TRUE(vsrc->PushFrame(shared_buf, 3000).ok());
+    EXPECT_EQ(vsink->Count(), before_detach);
+
+    // Per-AudioSource volume scaling + clamping.
+    class CaptureAudioSink final : public AudioSink {
+    public:
+        void OnAudioData(const int16_t* pcm, int, size_t ch, size_t frames) override {
+            if (pcm && frames > 0 && ch > 0) {
+                last_sample.store(pcm[0], std::memory_order_relaxed);
+            }
+        }
+        std::atomic<int16_t> last_sample{-1};
+    };
+
+    auto asrc = client->CreateAudioSource({.echo_cancellation = false, .input_mode = AudioInputMode::ExternalPcm}).value();
+    auto atrack = client->CreateAudioTrack("vol-a", asrc).value();
+    auto asink = std::make_shared<CaptureAudioSink>();
+    atrack->AddSink(asink);
+
+    std::vector<int16_t> pcm(480, 1000);
+    EXPECT_DOUBLE_EQ(asrc->Volume(), 1.0);
+    EXPECT_TRUE(asrc->SetVolume(0.5).ok());
+    EXPECT_DOUBLE_EQ(asrc->Volume(), 0.5);
+    EXPECT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+    EXPECT_EQ(asink->last_sample.load(), 500);
+
+    EXPECT_TRUE(asrc->SetVolume(0.0).ok());
+    EXPECT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+    EXPECT_EQ(asink->last_sample.load(), 0);
+    EXPECT_FALSE(asrc->SetVolume(-0.1).ok());
+
+    atrack->ClearSinks();
+    client->Shutdown();
+}
+
 }  // namespace

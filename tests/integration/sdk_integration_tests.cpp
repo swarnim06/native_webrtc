@@ -864,4 +864,137 @@ TEST(SdkIntegrationTest, ConcurrentAudioPushTrackDestroyAndDeviceModeSwitch) {
     client->Shutdown();
 }
 
+TEST(SdkIntegrationTest, ThreeConsolePeerConnectionsAdaptIndependentlyWithSharedBuffer) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    struct ConsolePair {
+        std::shared_ptr<LoopbackObserver> tx_obs;
+        std::shared_ptr<LoopbackObserver> rx_obs;
+        std::shared_ptr<DecodedVideoRecorder> rx_sink;
+        std::shared_ptr<PeerConnection> tx_pc;
+        std::shared_ptr<PeerConnection> rx_pc;
+        std::shared_ptr<VideoSource> vsrc;
+        std::shared_ptr<VideoTrack> vtrack;
+        std::shared_ptr<RtpSender> vsender;
+    };
+
+    std::vector<ConsolePair> pairs(3);
+    for (int i = 0; i < 3; ++i) {
+        auto& p = pairs[i];
+        p.tx_obs = std::make_shared<LoopbackObserver>();
+        p.rx_obs = std::make_shared<LoopbackObserver>();
+        p.rx_sink = std::make_shared<DecodedVideoRecorder>();
+        p.rx_obs->AttachRemoteVideoSink(p.rx_sink);
+
+        p.tx_pc = client->CreatePeerConnection(PeerConnectionConfig{}, p.tx_obs).value();
+        p.rx_pc = client->CreatePeerConnection(PeerConnectionConfig{}, p.rx_obs).value();
+        p.tx_obs->SetRemotePeer(p.rx_pc);
+        p.rx_obs->SetRemotePeer(p.tx_pc);
+
+        p.vsrc = client->CreateVideoSource({.is_screencast = true}).value();
+        p.vtrack = client->CreateVideoTrack("console-" + std::to_string(i), p.vsrc).value();
+        p.vsender = p.tx_pc->AddTrack(p.vtrack, {"console-stream-" + std::to_string(i)}).value();
+
+        RtpEncodingConfig enc;
+        DegradationPreference deg = DegradationPreference::MaintainResolution;
+        if (i == 0) {
+            // Throttle Console PC #0 independently without degrading PC #1 and #2.
+            enc.max_bitrate_bps = 60'000;
+            enc.min_bitrate_bps = 25'000;
+            enc.max_framerate = 10.0;
+            deg = DegradationPreference::MaintainFramerate;
+        } else {
+            enc.max_bitrate_bps = 1'500'000;
+            enc.min_bitrate_bps = 200'000;
+            enc.max_framerate = 30.0;
+        }
+        ASSERT_TRUE(p.vsender->SetEncodingConfig(enc, deg).ok());
+
+        for (const auto& tx : p.tx_pc->GetTransceivers()) {
+            if (tx && tx->Kind() == MediaKind::Video) {
+                (void)tx->SetCodecPreferences({"VP8", "H264"});
+            }
+        }
+        RunOfferAnswerExchange(p.tx_pc, p.tx_obs, p.rx_pc, p.rx_obs);
+    }
+
+    for (auto& p : pairs) {
+        ASSERT_TRUE(p.tx_obs->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(p.rx_obs->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(p.rx_obs->WaitRemoteTracks(1, std::chrono::seconds(5)));
+    }
+
+    // Create ONE shared NV12 capture buffer and fan it out to all 3 Console VideoSources.
+    auto shared_buf = VideoFrameBuffer::CreateNV12(320, 180);
+    ASSERT_NE(shared_buf, nullptr);
+    for (int i = 1; i <= 60; ++i) {
+        const int64_t ts = static_cast<int64_t>(i) * 33'333;
+        std::memset(shared_buf->MutablePlaneY(), static_cast<uint8_t>((i * 13) % 240), 320 * 180);
+        for (auto& p : pairs) {
+            ASSERT_TRUE(p.vsrc->PushFrame(shared_buf, ts).ok());
+        }
+        if (pairs[0].rx_sink->Count() >= 2 &&
+            pairs[1].rx_sink->Count() >= 3 &&
+            pairs[2].rx_sink->Count() >= 3) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_GE(pairs[i].rx_sink->Count(), 1) << "Console PC " << i << " did not decode frames";
+    }
+    EXPECT_EQ(pairs[1].rx_sink->LastWidth(), 320);
+    EXPECT_EQ(pairs[2].rx_sink->LastWidth(), 320);
+
+    client->Shutdown();
+}
+
+TEST(SdkIntegrationTest, SimultaneousPlatformMicAndExternalPcmDoNotDisableEachOther) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<LoopbackObserver>();
+    auto obs2 = std::make_shared<LoopbackObserver>();
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto mic_src = client->CreateAudioSource({.input_mode = AudioInputMode::PlatformDevice}).value();
+    auto mic_track = client->CreateAudioTrack("call-mic", mic_src).value();
+    ASSERT_TRUE(pc1->AddTrack(mic_track, {"call-stream"}).ok());
+
+    // Constructing and pushing ExternalPcm source must NOT globally suppress hardware mic mode.
+    auto ext_src = client->CreateAudioSource({.echo_cancellation = false, .input_mode = AudioInputMode::ExternalPcm}).value();
+    auto ext_track = client->CreateAudioTrack("ext-tone", ext_src).value();
+    (void)ext_track;
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+
+    // Push unaligned PCM16 chunks (441 frames @ 48kHz) through ring buffer while Call PC runs.
+    std::vector<int16_t> pcm(441, 4000);
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_TRUE(ext_src->PushPcm16(pcm.data(), 48000, 1, 441).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(9));
+    }
+    EXPECT_GE(ext_src->DeliveredSamples(), 441u * 20u);
+
+    std::promise<PeerStatsSummary> stats_p;
+    auto stats_f = stats_p.get_future();
+    pc1->GetStatsSummary([&](const PeerStatsSummary& s) { stats_p.set_value(s); });
+    ASSERT_EQ(stats_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const PeerStatsSummary tx_stats = stats_f.get();
+    EXPECT_GT(tx_stats.audio_packets_sent, 0u);
+
+    client->Shutdown();
+}
+
 }  // namespace
