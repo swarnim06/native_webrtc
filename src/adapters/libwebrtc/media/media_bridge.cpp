@@ -3060,6 +3060,22 @@ int NativeSender_SetEncodingConfig(RoccNativeSender* sender,
         WriteNativeErr(err_buf, err_cap, "Invalid RtpSender or encoding spec");
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
+    if (encoding->max_bitrate_bps < 0 || encoding->min_bitrate_bps < 0 ||
+        (encoding->min_bitrate_bps > 0 && encoding->max_bitrate_bps > 0 &&
+         encoding->min_bitrate_bps > encoding->max_bitrate_bps)) {
+        WriteNativeErr(err_buf, err_cap,
+                       "Invalid bitrate range: min_bitrate_bps exceeds max_bitrate_bps");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    if (encoding->max_framerate < 0.0) {
+        WriteNativeErr(err_buf, err_cap, "Invalid max_framerate: must be non-negative");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    if (encoding->scale_resolution_down_by < 0.0 ||
+        (encoding->scale_resolution_down_by > 0.0 && encoding->scale_resolution_down_by < 1.0)) {
+        WriteNativeErr(err_buf, err_cap, "Invalid scale_resolution_down_by: must be >= 1.0");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
 #ifdef __APPLE__
     void* objc_factory = nullptr;
     {
