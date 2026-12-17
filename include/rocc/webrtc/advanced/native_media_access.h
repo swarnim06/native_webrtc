@@ -13,46 +13,45 @@
 #include "rocc/webrtc/peer/rtp_receiver.h"
 #include "rocc/webrtc/peer/rtp_sender.h"
 #include "rocc/webrtc/peer/rtp_transceiver.h"
-#include "rocc/webrtc/webrtc_export.h"
 
 namespace rocc::webrtc::advanced {
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::VideoTrackSourceInterface*
+[[nodiscard]] inline ::webrtc::VideoTrackSourceInterface*
 GetNativeVideoSource(const VideoSource& source) noexcept {
     return source.NativeVideoSourceHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::AudioSourceInterface*
+[[nodiscard]] inline ::webrtc::AudioSourceInterface*
 GetNativeAudioSource(const AudioSource& source) noexcept {
     return source.NativeAudioSourceHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::MediaStreamTrackInterface*
+[[nodiscard]] inline ::webrtc::MediaStreamTrackInterface*
 GetNativeTrack(const MediaTrack& track) noexcept {
     return track.NativeTrackHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::VideoTrackInterface*
+[[nodiscard]] inline ::webrtc::VideoTrackInterface*
 GetNativeVideoTrack(const VideoTrack& track) noexcept {
     return track.NativeVideoTrackHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::AudioTrackInterface*
+[[nodiscard]] inline ::webrtc::AudioTrackInterface*
 GetNativeAudioTrack(const AudioTrack& track) noexcept {
     return track.NativeAudioTrackHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::RtpSenderInterface*
+[[nodiscard]] inline ::webrtc::RtpSenderInterface*
 GetNativeRtpSender(const RtpSender& sender) noexcept {
     return sender.NativeHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::RtpReceiverInterface*
+[[nodiscard]] inline ::webrtc::RtpReceiverInterface*
 GetNativeRtpReceiver(const RtpReceiver& receiver) noexcept {
     return receiver.NativeHandle();
 }
 
-[[nodiscard]] ROCC_WEBRTC_API inline ::webrtc::RtpTransceiverInterface*
+[[nodiscard]] inline ::webrtc::RtpTransceiverInterface*
 GetNativeRtpTransceiver(const RtpTransceiver& transceiver) noexcept {
     return transceiver.NativeHandle();
 }
