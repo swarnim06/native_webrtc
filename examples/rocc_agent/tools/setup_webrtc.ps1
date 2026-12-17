@@ -29,7 +29,11 @@ Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
 
 Write-Host "--> Extracting into $thirdPartyDir..." -ForegroundColor Yellow
 if (Test-Path $targetDir) {
-    Remove-Item -Recurse -Force $targetDir
+    $fullTarget = (Resolve-Path $targetDir).Path
+    cmd.exe /c "rmdir /s /q `"\\?\$fullTarget`"" 2>$null
+    if (Test-Path $targetDir) {
+        Remove-Item -Recurse -Force $targetDir
+    }
 }
 
 $tarCmd = Get-Command "tar.exe" -ErrorAction SilentlyContinue
