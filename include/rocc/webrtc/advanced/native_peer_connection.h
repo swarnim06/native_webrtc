@@ -7,17 +7,19 @@
 
 #include "rocc/webrtc/peer/peer_connection.h"
 #include "rocc/webrtc/webrtc_client.h"
+#include "rocc/webrtc/webrtc_export.h"
+
+namespace webrtc {
+class PeerConnectionFactoryInterface;
+class PeerConnectionInterface;
+}  // namespace webrtc
 
 namespace rocc::webrtc::advanced {
 
-[[nodiscard]] inline ::webrtc::PeerConnectionInterface* GetNativePeerConnection(
-    const PeerConnection& peer) noexcept {
-    return peer.NativeHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::PeerConnectionInterface* GetNativePeerConnection(
+    const PeerConnection& peer) noexcept;
 
-[[nodiscard]] inline ::webrtc::PeerConnectionFactoryInterface*
-GetNativePeerConnectionFactory(const WebRtcClient& client) noexcept {
-    return client.NativeFactoryHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::PeerConnectionFactoryInterface*
+GetNativePeerConnectionFactory(const WebRtcClient& client) noexcept;
 
 }  // namespace rocc::webrtc::advanced

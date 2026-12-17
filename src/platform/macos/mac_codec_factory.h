@@ -38,10 +38,24 @@ int MacSetSenderEncodingConfig(void* objc_factory,
                                int max_bitrate_bps,
                                int min_bitrate_bps,
                                double max_framerate,
+                               double scale_resolution_down_by,
                                bool active,
                                int degradation_pref,
                                char* err_buf,
                                size_t err_cap);
+
+int MacForEachRtpCapability(void* objc_factory,
+                            bool sender,
+                            int kind,
+                            void (*cb)(void* ctx,
+                                       const char* name,
+                                       const char* mime_type,
+                                       int clock_rate,
+                                       int channels,
+                                       const char* sdp_fmtp_line),
+                            void* ctx,
+                            char* err_buf,
+                            size_t err_cap);
 
 }  // namespace rocc::webrtc::internal
 

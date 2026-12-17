@@ -125,21 +125,11 @@ void AudioTrack::ClearSinks() {
     impl_->DetachNativeSink();
 }
 
-::webrtc::MediaStreamTrackInterface* AudioTrack::NativeTrackHandle() const noexcept {
-    return (impl_ && impl_->native_track_) ? internal::NativeTrack_Raw(impl_->native_track_)
-                                            : nullptr;
-}
-
-::webrtc::AudioTrackInterface* AudioTrack::NativeAudioTrackHandle() const noexcept {
-    return (impl_ && impl_->native_track_) ? internal::NativeTrack_RawAudio(impl_->native_track_)
-                                            : nullptr;
-}
-
-internal::RoccNativeTrack* AudioTrack::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_track_ : nullptr;
-}
-
 namespace internal {
+
+RoccNativeTrack* NativeHandleAccess::Track(const AudioTrack& track) noexcept {
+    return track.impl_ ? track.impl_->native_track_ : nullptr;
+}
 
 Result<std::shared_ptr<AudioTrack>> CreateAudioTrackInstance(
     RoccNativeFactory* factory,
@@ -157,7 +147,7 @@ Result<std::shared_ptr<AudioTrack>> CreateAudioTrackInstance(
     auto* native_track = NativeTrack_CreateAudio(
         factory,
         track_id.c_str(),
-        source ? source->NativeBridgeHandle() : nullptr,
+        source ? NativeHandleAccess::Source(*source) : nullptr,
         err_buf,
         sizeof(err_buf));
     if (!native_track) {

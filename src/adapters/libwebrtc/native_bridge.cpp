@@ -39,10 +39,12 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace rocc::webrtc::internal {
@@ -132,20 +134,26 @@ public:
         NativeStatsSummary summary{};
         std::string qlr;
         std::string impl;
+        uint32_t best_video_bytes = 0;
 
         for (const ::webrtc::RTCStats& stats : *report) {
             if (stats.type() == ::webrtc::RTCOutboundRtpStreamStats::kType) {
                 const auto& s = stats.cast_to<::webrtc::RTCOutboundRtpStreamStats>();
                 if (s.kind.has_value() && *s.kind == "video") {
-                    if (s.bytes_sent) summary.bytes_sent = *s.bytes_sent;
-                    if (s.frames_encoded) summary.frames_encoded = *s.frames_encoded;
-                    if (s.frames_per_second) summary.frames_per_second = *s.frames_per_second;
-                    if (s.frame_width) summary.frame_width = *s.frame_width;
-                    if (s.frame_height) summary.frame_height = *s.frame_height;
-                    if (s.quality_limitation_reason) qlr = *s.quality_limitation_reason;
-                    if (s.encoder_implementation) impl = *s.encoder_implementation;
-                    if (s.power_efficient_encoder) {
-                        summary.is_hardware_encoder = *s.power_efficient_encoder;
+                    if (s.bytes_sent) summary.bytes_sent += *s.bytes_sent;
+                    if (s.frames_encoded) summary.frames_encoded += *s.frames_encoded;
+                    const uint64_t stream_bytes = s.bytes_sent.value_or(0);
+                    if (stream_bytes >= best_video_bytes || impl.empty()) {
+                        best_video_bytes = static_cast<uint32_t>(
+                            (std::min<uint64_t>)(stream_bytes, UINT32_MAX));
+                        if (s.frames_per_second) summary.frames_per_second = *s.frames_per_second;
+                        if (s.frame_width) summary.frame_width = *s.frame_width;
+                        if (s.frame_height) summary.frame_height = *s.frame_height;
+                        if (s.quality_limitation_reason) qlr = *s.quality_limitation_reason;
+                        if (s.encoder_implementation) impl = *s.encoder_implementation;
+                        if (s.power_efficient_encoder) {
+                            summary.is_hardware_encoder = *s.power_efficient_encoder;
+                        }
                     }
                 } else if (s.kind.has_value() && *s.kind == "audio") {
                     if (s.bytes_sent) summary.audio_bytes_sent += *s.bytes_sent;
@@ -185,6 +193,245 @@ public:
 private:
     std::weak_ptr<NativeObserverBridge> bridge_;
     NativeStatsSummaryFn cb_{nullptr};
+    void* ctx_{nullptr};
+};
+
+int MapIceCandidateTypeStr(const std::string& type_str) {
+    if (type_str == "host") return 1;
+    if (type_str == "srflx") return 2;
+    if (type_str == "prflx") return 3;
+    if (type_str == "relay") return 4;
+    return 0;
+}
+
+int MapDcStatsStateStr(const std::string& s) {
+    if (s == "connecting") return 0;
+    if (s == "open") return 1;
+    if (s == "closing") return 2;
+    if (s == "closed") return 3;
+    return 0;
+}
+
+std::string ShortCodecName(const std::string& mime) {
+    const auto slash = mime.find('/');
+    return (slash != std::string::npos && slash + 1 < mime.size()) ? mime.substr(slash + 1) : mime;
+}
+
+class BridgeDiagnosticsObserver : public ::webrtc::RTCStatsCollectorCallback {
+public:
+    BridgeDiagnosticsObserver(std::weak_ptr<NativeObserverBridge> bridge,
+                              NativeDiagnosticsFn cb,
+                              void* ctx)
+        : bridge_(std::move(bridge)), cb_(cb), ctx_(ctx) {}
+
+    ~BridgeDiagnosticsObserver() override {
+        if (cb_) {
+            cb_(ctx_, nullptr);
+            cb_ = nullptr;
+        }
+    }
+
+    void OnStatsDelivered(
+        const ::webrtc::scoped_refptr<const ::webrtc::RTCStatsReport>& report) override {
+        auto cb = cb_;
+        cb_ = nullptr;
+        if (!cb) return;
+        auto bridge = bridge_.lock();
+        if (!bridge || bridge->IsClosed() || !report) {
+            cb(ctx_, nullptr);
+            return;
+        }
+
+        std::deque<std::string> str_pool;
+        auto intern = [&](const std::string& s) -> const char* {
+            str_pool.push_back(s);
+            return str_pool.back().c_str();
+        };
+
+        std::unordered_map<std::string, std::string> codec_by_id;
+        std::unordered_map<std::string, int> cand_type_by_id;
+        std::unordered_map<std::string, std::string> cand_proto_by_id;
+        std::unordered_map<std::string, std::string> source_track_by_id;
+        std::unordered_map<uint32_t, uint64_t> remote_lost_by_ssrc;
+
+        NativeDiagnosticsSnapshot snap{};
+        snap.timestamp_us = report->timestamp().us();
+
+        std::string selected_pair_id;
+        std::string transport_local_proto;
+
+        for (const ::webrtc::RTCStats& stats : *report) {
+            if (stats.type() == ::webrtc::RTCCodecStats::kType) {
+                const auto& c = stats.cast_to<::webrtc::RTCCodecStats>();
+                if (c.mime_type) codec_by_id[c.id()] = ShortCodecName(*c.mime_type);
+            } else if (stats.type() == ::webrtc::RTCLocalIceCandidateStats::kType) {
+                const auto& lc = stats.cast_to<::webrtc::RTCLocalIceCandidateStats>();
+                if (lc.candidate_type) cand_type_by_id[lc.id()] = MapIceCandidateTypeStr(*lc.candidate_type);
+                if (lc.protocol) cand_proto_by_id[lc.id()] = *lc.protocol;
+            } else if (stats.type() == ::webrtc::RTCRemoteIceCandidateStats::kType) {
+                const auto& rc = stats.cast_to<::webrtc::RTCRemoteIceCandidateStats>();
+                if (rc.candidate_type) cand_type_by_id[rc.id()] = MapIceCandidateTypeStr(*rc.candidate_type);
+            } else if (stats.type() == ::webrtc::RTCTransportStats::kType) {
+                const auto& tr = stats.cast_to<::webrtc::RTCTransportStats>();
+                if (tr.selected_candidate_pair_id) selected_pair_id = *tr.selected_candidate_pair_id;
+                if (tr.bytes_sent) snap.total_bytes_sent += *tr.bytes_sent;
+                if (tr.bytes_received) snap.total_bytes_received += *tr.bytes_received;
+            } else if (stats.type() == ::webrtc::RTCVideoSourceStats::kType) {
+                const auto& vs = stats.cast_to<::webrtc::RTCVideoSourceStats>();
+                if (vs.track_identifier) source_track_by_id[vs.id()] = *vs.track_identifier;
+            } else if (stats.type() == ::webrtc::RTCAudioSourceStats::kType) {
+                const auto& as = stats.cast_to<::webrtc::RTCAudioSourceStats>();
+                if (as.track_identifier) source_track_by_id[as.id()] = *as.track_identifier;
+                if (as.audio_level) snap.input_audio_level = (std::max)(snap.input_audio_level, *as.audio_level);
+            } else if (stats.type() == ::webrtc::RTCRemoteInboundRtpStreamStats::kType) {
+                const auto& ri = stats.cast_to<::webrtc::RTCRemoteInboundRtpStreamStats>();
+                if (ri.ssrc && ri.packets_lost && *ri.packets_lost > 0) {
+                    remote_lost_by_ssrc[*ri.ssrc] += static_cast<uint64_t>(*ri.packets_lost);
+                }
+                if (ri.kind && *ri.kind == "audio" && ri.packets_lost && *ri.packets_lost > 0) {
+                    snap.audio_packets_lost += static_cast<uint64_t>(*ri.packets_lost);
+                }
+            }
+        }
+
+        std::vector<NativeOutboundVideoStats> out_videos;
+        std::vector<NativeInboundVideoStats> in_videos;
+        std::vector<NativeDataChannelStatsEntry> dc_entries;
+
+        for (const ::webrtc::RTCStats& stats : *report) {
+            if (stats.type() == ::webrtc::RTCOutboundRtpStreamStats::kType) {
+                const auto& s = stats.cast_to<::webrtc::RTCOutboundRtpStreamStats>();
+                if (s.kind && *s.kind == "video") {
+                    NativeOutboundVideoStats v{};
+                    v.ssrc = s.ssrc.value_or(0);
+                    v.mid = intern(s.mid.value_or(""));
+                    std::string tid;
+                    if (s.media_source_id) {
+                        auto it = source_track_by_id.find(*s.media_source_id);
+                        if (it != source_track_by_id.end()) tid = it->second;
+                    }
+                    v.track_id = intern(tid);
+                    v.bytes_sent = s.bytes_sent.value_or(0);
+                    v.packets_sent = s.packets_sent.value_or(0);
+                    v.frames_encoded = s.frames_encoded.value_or(0);
+                    v.frames_per_second = s.frames_per_second.value_or(0.0);
+                    v.frame_width = s.frame_width.value_or(0);
+                    v.frame_height = s.frame_height.value_or(0);
+                    v.encoder_implementation = intern(s.encoder_implementation.value_or(""));
+                    v.is_hardware_encoder = s.power_efficient_encoder.value_or(false);
+                    std::string cname;
+                    if (s.codec_id) {
+                        auto it = codec_by_id.find(*s.codec_id);
+                        if (it != codec_by_id.end()) cname = it->second;
+                    }
+                    v.codec_name = intern(cname);
+                    v.quality_limitation_reason = intern(s.quality_limitation_reason.value_or(""));
+                    if (auto lit = remote_lost_by_ssrc.find(v.ssrc); lit != remote_lost_by_ssrc.end()) {
+                        v.packets_lost = lit->second;
+                    }
+                    v.target_bitrate_bps = s.target_bitrate.value_or(0.0);
+                    out_videos.push_back(v);
+                } else if (s.kind && *s.kind == "audio") {
+                    snap.audio_bytes_sent += s.bytes_sent.value_or(0);
+                    snap.audio_packets_sent += s.packets_sent.value_or(0);
+                }
+            } else if (stats.type() == ::webrtc::RTCInboundRtpStreamStats::kType) {
+                const auto& in = stats.cast_to<::webrtc::RTCInboundRtpStreamStats>();
+                if (in.kind && *in.kind == "video") {
+                    NativeInboundVideoStats v{};
+                    v.ssrc = in.ssrc.value_or(0);
+                    v.mid = intern(in.mid.value_or(""));
+                    v.track_id = intern(in.track_identifier.value_or(""));
+                    v.bytes_received = in.bytes_received.value_or(0);
+                    v.packets_received = in.packets_received.value_or(0);
+                    if (in.packets_lost && *in.packets_lost > 0) {
+                        v.packets_lost = static_cast<uint64_t>(*in.packets_lost);
+                    }
+                    v.frames_decoded = in.frames_decoded.value_or(0);
+                    v.frames_dropped = in.frames_dropped.value_or(0);
+                    v.frames_per_second = in.frames_per_second.value_or(0.0);
+                    v.frame_width = in.frame_width.value_or(0);
+                    v.frame_height = in.frame_height.value_or(0);
+                    v.jitter_ms = in.jitter.value_or(0.0) * 1000.0;
+                    v.freeze_count = in.freeze_count.value_or(0);
+                    v.total_freezes_duration_sec = in.total_freezes_duration.value_or(0.0);
+                    v.decoder_implementation = intern(in.decoder_implementation.value_or(""));
+                    std::string cname;
+                    if (in.codec_id) {
+                        auto it = codec_by_id.find(*in.codec_id);
+                        if (it != codec_by_id.end()) cname = it->second;
+                    }
+                    v.codec_name = intern(cname);
+                    in_videos.push_back(v);
+                } else if (in.kind && *in.kind == "audio") {
+                    snap.audio_bytes_received += in.bytes_received.value_or(0);
+                    snap.audio_packets_received += in.packets_received.value_or(0);
+                    if (in.packets_lost && *in.packets_lost > 0) {
+                        snap.audio_packets_lost += static_cast<uint64_t>(*in.packets_lost);
+                    }
+                    if (in.jitter) {
+                        snap.audio_jitter_ms = (std::max)(snap.audio_jitter_ms, (*in.jitter) * 1000.0);
+                    }
+                    if (in.audio_level) {
+                        snap.output_audio_level = (std::max)(snap.output_audio_level, *in.audio_level);
+                    }
+                }
+            } else if (stats.type() == ::webrtc::RTCIceCandidatePairStats::kType) {
+                const auto& pair = stats.cast_to<::webrtc::RTCIceCandidatePairStats>();
+                const bool is_selected = (!selected_pair_id.empty() && pair.id() == selected_pair_id) ||
+                                         pair.nominated.value_or(false) ||
+                                         (pair.state && *pair.state == "succeeded");
+                if (is_selected) {
+                    if (pair.current_round_trip_time) {
+                        snap.current_rtt_ms = (*pair.current_round_trip_time) * 1000.0;
+                    }
+                    if (pair.available_outgoing_bitrate) {
+                        snap.available_outgoing_bitrate_bps = *pair.available_outgoing_bitrate;
+                    }
+                    if (pair.local_candidate_id) {
+                        if (auto it = cand_type_by_id.find(*pair.local_candidate_id);
+                            it != cand_type_by_id.end()) {
+                            snap.local_candidate_type = it->second;
+                        }
+                        if (auto pit = cand_proto_by_id.find(*pair.local_candidate_id);
+                            pit != cand_proto_by_id.end()) {
+                            transport_local_proto = pit->second;
+                        }
+                    }
+                    if (pair.remote_candidate_id) {
+                        if (auto it = cand_type_by_id.find(*pair.remote_candidate_id);
+                            it != cand_type_by_id.end()) {
+                            snap.remote_candidate_type = it->second;
+                        }
+                    }
+                }
+            } else if (stats.type() == ::webrtc::RTCDataChannelStats::kType) {
+                const auto& dc = stats.cast_to<::webrtc::RTCDataChannelStats>();
+                NativeDataChannelStatsEntry entry{};
+                entry.label = intern(dc.label.value_or(""));
+                entry.id = dc.data_channel_identifier.value_or(-1);
+                entry.state = MapDcStatsStateStr(dc.state.value_or("connecting"));
+                entry.messages_sent = dc.messages_sent.value_or(0);
+                entry.bytes_sent = dc.bytes_sent.value_or(0);
+                entry.messages_received = dc.messages_received.value_or(0);
+                entry.bytes_received = dc.bytes_received.value_or(0);
+                dc_entries.push_back(entry);
+            }
+        }
+
+        snap.outbound_video = out_videos.empty() ? nullptr : out_videos.data();
+        snap.outbound_video_count = out_videos.size();
+        snap.inbound_video = in_videos.empty() ? nullptr : in_videos.data();
+        snap.inbound_video_count = in_videos.size();
+        snap.local_protocol = intern(transport_local_proto);
+        snap.data_channels = dc_entries.empty() ? nullptr : dc_entries.data();
+        snap.data_channel_count = dc_entries.size();
+        cb(ctx_, &snap);
+    }
+
+private:
+    std::weak_ptr<NativeObserverBridge> bridge_;
+    NativeDiagnosticsFn cb_{nullptr};
     void* ctx_{nullptr};
 };
 
@@ -484,6 +731,48 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
     return f ? f->factory.get() : nullptr;
 }
 
+int NativeFactory_GetRtpCapabilities(RoccNativeFactory* factory,
+                                     bool sender,
+                                     int kind,
+                                     NativeCodecCapabilityFn cb,
+                                     void* ctx,
+                                     char* err_buf,
+                                     size_t err_cap) {
+    if (!factory || !factory->factory) {
+        WriteErr(err_buf, err_cap, "Factory is not initialized");
+        return static_cast<int>(ErrorCode::NotInitialized);
+    }
+    if (!cb) return 0;
+#ifdef __APPLE__
+    return MacForEachRtpCapability(
+        factory->objc_factory, sender, kind, cb, ctx, err_buf, err_cap);
+#else
+    const auto media_type = (static_cast<NativeMediaKind>(kind) == NativeMediaKind::Audio)
+        ? ::webrtc::MediaType::AUDIO
+        : ::webrtc::MediaType::VIDEO;
+    const ::webrtc::RtpCapabilities caps = sender
+        ? factory->factory->GetRtpSenderCapabilities(media_type)
+        : factory->factory->GetRtpReceiverCapabilities(media_type);
+    for (const auto& c : caps.codecs) {
+        std::string fmtp;
+        for (const auto& kv : c.parameters) {
+            if (!fmtp.empty()) fmtp += ";";
+            fmtp += kv.first;
+            if (!kv.second.empty()) {
+                fmtp += "=" + kv.second;
+            }
+        }
+        cb(ctx,
+           c.name.c_str(),
+           c.mime_type().c_str(),
+           c.clock_rate.value_or(0),
+           c.num_channels.value_or(0),
+           fmtp.c_str());
+    }
+    return 0;
+#endif
+}
+
 RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
                               const NativePcConfig* config,
                               const NativePcCallbacks* callbacks,
@@ -546,17 +835,7 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
 #endif
     native_pc->bridge = std::move(bridge);
     native_pc->pc = pc_or_err.MoveValue();
-    std::weak_ptr<NativeDcRegistry> weak_dcs = native_pc->dc_registry;
-    native_pc->bridge->SetDataChannelRegistrar(
-        [weak_dcs = std::move(weak_dcs)](
-            const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>& dc) {
-            auto dcs = weak_dcs.lock();
-            if (!dc || !dcs) return;
-            std::lock_guard<std::mutex> lock(dcs->mutex);
-            if (!dcs->closed) {
-                dcs->dcs[dc->label()] = dc;
-            }
-        });
+    native_pc->bridge->SetDcRegistry(native_pc->dc_registry);
     if (native_pc->registry) {
         native_pc->registry->Register(native_pc, [](void* p) {
             NativePc_Close(static_cast<RoccNativePc*>(p));
@@ -587,7 +866,7 @@ void NativePc_Close(RoccNativePc* pc) {
     if (dcs) {
         std::lock_guard<std::mutex> lock(dcs->mutex);
         dcs->closed = true;
-        dcs->dcs.clear();
+        dcs->entries.clear();
     }
     if (bridge) {
         bridge->DetachAllDataChannels();
@@ -698,6 +977,65 @@ int NativePc_AddIceCandidate(RoccNativePc* pc,
     return 0;
 }
 
+namespace {
+
+void ReleaseDataChannelResources(void* raw) {
+    auto* handle = static_cast<RoccNativeDataChannel*>(raw);
+    if (!handle) return;
+    ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
+    std::shared_ptr<NativeDcSharedState> state;
+    uint64_t lid = 0;
+    {
+        std::lock_guard<std::mutex> lock(handle->mutex);
+        dc = std::move(handle->dc);
+        state = std::move(handle->state);
+        lid = handle->listener_id;
+        handle->listener_id = 0;
+    }
+    if (state && lid != 0) {
+        state->UpsertListener(&lid, nullptr);
+    }
+}
+
+::webrtc::scoped_refptr<::webrtc::DataChannelInterface> CopyDcRef(
+    RoccNativeDataChannel* handle,
+    std::shared_ptr<NativeDcSharedState>* out_state = nullptr) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::mutex> lock(handle->mutex);
+    if (out_state) *out_state = handle->state;
+    return handle->dc;
+}
+
+::webrtc::scoped_refptr<::webrtc::DataChannelInterface> FindActiveDcByLabelLocked(
+    const NativeDcRegistry& reg,
+    const char* label) {
+    if (!label) return nullptr;
+    for (auto it = reg.entries.rbegin(); it != reg.entries.rend(); ++it) {
+        if (it->dc &&
+            it->dc->state() != ::webrtc::DataChannelInterface::DataState::kClosed &&
+            it->dc->label() == label) {
+            return it->dc;
+        }
+    }
+    return nullptr;
+}
+
+int MapNativeDcState(::webrtc::DataChannelInterface::DataState s) {
+    switch (s) {
+        case ::webrtc::DataChannelInterface::DataState::kConnecting:
+            return 0;
+        case ::webrtc::DataChannelInterface::DataState::kOpen:
+            return 1;
+        case ::webrtc::DataChannelInterface::DataState::kClosing:
+            return 2;
+        case ::webrtc::DataChannelInterface::DataState::kClosed:
+            return 3;
+    }
+    return 3;
+}
+
+}  // namespace
+
 int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap) {
     auto snap = LockNativePc(pc);
     if (!snap) {
@@ -708,21 +1046,57 @@ int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap) {
     return 0;
 }
 
-int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
-                                         const char* label,
-                                         bool ordered,
-                                         bool negotiated,
-                                         int id,
-                                         char* err_buf,
-                                         size_t err_cap) {
+int NativePc_SetConfiguration(RoccNativePc* pc,
+                              const NativePcConfig* config,
+                              char* err_buf,
+                              size_t err_cap) {
     auto snap = LockNativePc(pc);
     if (!snap) {
         WriteErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    if (!label || label[0] == '\0') {
-        WriteErr(err_buf, err_cap, "DataChannel label must not be empty");
+    if (!config) {
+        WriteErr(err_buf, err_cap, "Configuration is null");
         return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    NativeStatus val_err = ValidateNativePcConfig(*config);
+    if (!val_err.ok()) {
+        WriteErr(err_buf, err_cap, val_err.message);
+        return val_err.code;
+    }
+    auto rtc_cfg = BuildNativeRtcConfig(*config);
+    ConvertRtcConfigToChromium(rtc_cfg);
+    ::webrtc::RTCError rtc_err = snap.pc->SetConfiguration(rtc_cfg);
+    if (!rtc_err.ok()) {
+        WriteErr(err_buf, err_cap, rtc_err.message());
+        return static_cast<int>(ErrorCode::OperationFailed);
+    }
+    return 0;
+}
+
+RoccNativeDataChannel* NativePc_OpenDataChannel(RoccNativePc* pc,
+                                                const char* label,
+                                                bool ordered,
+                                                bool negotiated,
+                                                int id,
+                                                int max_retransmits,
+                                                bool has_max_retransmits,
+                                                int max_packet_life_time_ms,
+                                                bool has_max_packet_life_time,
+                                                const char* protocol,
+                                                int* out_err_code,
+                                                char* err_buf,
+                                                size_t err_cap) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
+        if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::InvalidState);
+        WriteErr(err_buf, err_cap, "PeerConnection is closed");
+        return nullptr;
+    }
+    if (!label || label[0] == '\0') {
+        if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::InvalidArgument);
+        WriteErr(err_buf, err_cap, "DataChannel label must not be empty");
+        return nullptr;
     }
     ::webrtc::DataChannelInit init;
     init.ordered = ordered;
@@ -730,23 +1104,118 @@ int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
     if (id >= 0) {
         init.id = id;
     }
+    if (has_max_retransmits) {
+        init.maxRetransmits = max_retransmits;
+    }
+    if (has_max_packet_life_time) {
+        init.maxRetransmitTime = max_packet_life_time_ms;
+    }
+    if (protocol && protocol[0] != '\0') {
+        init.protocol = protocol;
+    }
     auto dc_or_err = snap.pc->CreateDataChannelOrError(label, &init);
     if (!dc_or_err.ok()) {
+        if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::OperationFailed);
         WriteErr(err_buf, err_cap, dc_or_err.error().message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return nullptr;
     }
     auto dc = dc_or_err.MoveValue();
-    snap.bridge->AttachDataChannel(dc);
+    auto state = snap.bridge->AttachDataChannel(dc);
+    if (!state) {
+        dc->Close();
+        if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::InvalidState);
+        WriteErr(err_buf, err_cap, "PeerConnection is closed");
+        return nullptr;
+    }
     auto dcs = pc->dc_registry;
     if (dcs) {
         std::lock_guard<std::mutex> lock(dcs->mutex);
         if (dcs->closed || pc->closed.load(std::memory_order_acquire)) {
             dc->Close();
+            if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::InvalidState);
             WriteErr(err_buf, err_cap, "PeerConnection is closed");
-            return static_cast<int>(ErrorCode::InvalidState);
+            return nullptr;
         }
-        dcs->dcs[label] = std::move(dc);
+        dcs->entries.push_back(NativeDcRegistry::Entry{dc, state});
     }
+    auto* handle = new RoccNativeDataChannel();
+    handle->registry = pc->registry;
+    handle->dc = std::move(dc);
+    handle->state = std::move(state);
+    if (handle->registry) {
+        handle->registry->Register(handle, &ReleaseDataChannelResources);
+    }
+    return handle;
+}
+
+int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
+                                         const char* label,
+                                         bool ordered,
+                                         bool negotiated,
+                                         int id,
+                                         char* err_buf,
+                                         size_t err_cap) {
+    int err_code = 0;
+    auto* handle = NativePc_OpenDataChannel(
+        pc, label, ordered, negotiated, id, 0, false, 0, false, nullptr,
+        &err_code, err_buf, err_cap);
+    if (!handle) {
+        return err_code != 0 ? err_code : static_cast<int>(ErrorCode::OperationFailed);
+    }
+    NativeDataChannel_Destroy(handle);
+    return 0;
+}
+
+void NativePc_ForEachDataChannel(RoccNativePc* pc,
+                                 void (*cb)(void* ctx, RoccNativeDataChannel*),
+                                 void* ctx) {
+    if (!cb || !pc) return;
+    auto snap = LockNativePc(pc);
+    if (!snap) return;
+    std::vector<NativeDcRegistry::Entry> active;
+    if (auto dcs = pc->dc_registry) {
+        std::lock_guard<std::mutex> lock(dcs->mutex);
+        for (const auto& e : dcs->entries) {
+            if (e.dc && e.dc->state() != ::webrtc::DataChannelInterface::DataState::kClosed) {
+                active.push_back(e);
+            }
+        }
+    }
+    for (auto& e : active) {
+        auto* handle = new RoccNativeDataChannel();
+        handle->registry = pc->registry;
+        handle->dc = std::move(e.dc);
+        handle->state = std::move(e.state);
+        if (handle->registry) {
+            handle->registry->Register(handle, &ReleaseDataChannelResources);
+        }
+        cb(ctx, handle);
+    }
+}
+
+int NativePc_CloseDataChannel(RoccNativePc* pc,
+                              const char* label,
+                              char* err_buf,
+                              size_t err_cap) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
+        WriteErr(err_buf, err_cap, "PeerConnection is closed");
+        return static_cast<int>(ErrorCode::InvalidState);
+    }
+    if (!label) {
+        WriteErr(err_buf, err_cap, "DataChannel label is null");
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
+    if (auto dcs = pc->dc_registry) {
+        std::lock_guard<std::mutex> lock(dcs->mutex);
+        dc = FindActiveDcByLabelLocked(*dcs, label);
+    }
+    if (!dc) {
+        WriteErr(err_buf, err_cap, std::string("DataChannel not found: ") + label);
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    dc->Close();
     return 0;
 }
 
@@ -769,8 +1238,7 @@ int NativePc_SendData(RoccNativePc* pc,
     ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
     if (auto dcs = pc->dc_registry) {
         std::lock_guard<std::mutex> lock(dcs->mutex);
-        auto it = dcs->dcs.find(label);
-        if (it != dcs->dcs.end()) dc = it->second;
+        dc = FindActiveDcByLabelLocked(*dcs, label);
     }
     if (!dc) {
         WriteErr(err_buf, err_cap, std::string("DataChannel not found: ") + label);
@@ -792,8 +1260,7 @@ int64_t NativePc_DataChannelBufferedAmount(RoccNativePc* pc, const char* label) 
     ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
     if (auto dcs = pc->dc_registry) {
         std::lock_guard<std::mutex> lock(dcs->mutex);
-        auto it = dcs->dcs.find(label);
-        if (it != dcs->dcs.end()) dc = it->second;
+        dc = FindActiveDcByLabelLocked(*dcs, label);
     }
     return dc ? static_cast<int64_t>(dc->buffered_amount()) : -1;
 }
@@ -810,6 +1277,113 @@ void NativePc_GetStatsSummary(RoccNativePc* pc, NativeStatsSummaryFn cb, void* c
     }
     auto obs = ::webrtc::make_ref_counted<BridgeStatsSummaryObserver>(snap.bridge, cb, ctx);
     snap.pc->GetStats(obs.get());
+}
+
+void NativePc_GetDiagnostics(RoccNativePc* pc, NativeDiagnosticsFn cb, void* ctx) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
+        if (cb) cb(ctx, nullptr);
+        return;
+    }
+    auto obs = ::webrtc::make_ref_counted<BridgeDiagnosticsObserver>(snap.bridge, cb, ctx);
+    snap.pc->GetStats(obs.get());
+}
+
+void NativeDataChannel_Destroy(RoccNativeDataChannel* dc) {
+    if (!dc) return;
+    auto reg = dc->registry;
+    if (reg) {
+        reg->DestroyHandle(dc, &ReleaseDataChannelResources);
+        return;
+    }
+    ReleaseDataChannelResources(dc);
+    delete dc;
+}
+
+void NativeDataChannel_SetCallbacks(RoccNativeDataChannel* dc,
+                                    const NativeDcCallbacks* callbacks) {
+    std::shared_ptr<NativeDcSharedState> state;
+    uint64_t lid = 0;
+    if (dc) {
+        std::lock_guard<std::mutex> lock(dc->mutex);
+        if (dc->dc && dc->state) {
+            state = dc->state;
+            state->UpsertListener(&dc->listener_id, callbacks);
+            return;
+        }
+        lid = dc->listener_id;
+        dc->listener_id = 0;
+        (void)lid;
+    }
+    if (callbacks && callbacks->release_user_data && callbacks->user_data) {
+        callbacks->release_user_data(callbacks->user_data);
+    }
+}
+
+void NativeDataChannel_Label(RoccNativeDataChannel* dc, NativeStringItemFn cb, void* ctx) {
+    if (!cb) return;
+    if (auto ref = CopyDcRef(dc)) {
+        const std::string l = ref->label();
+        cb(ctx, l.c_str());
+    }
+}
+
+int NativeDataChannel_Id(RoccNativeDataChannel* dc) {
+    auto ref = CopyDcRef(dc);
+    return ref ? ref->id() : -1;
+}
+
+bool NativeDataChannel_Ordered(RoccNativeDataChannel* dc) {
+    auto ref = CopyDcRef(dc);
+    return ref ? ref->ordered() : true;
+}
+
+bool NativeDataChannel_Negotiated(RoccNativeDataChannel* dc) {
+    auto ref = CopyDcRef(dc);
+    return ref ? ref->negotiated() : false;
+}
+
+void NativeDataChannel_Protocol(RoccNativeDataChannel* dc, NativeStringItemFn cb, void* ctx) {
+    if (!cb) return;
+    if (auto ref = CopyDcRef(dc)) {
+        const std::string p = ref->protocol();
+        cb(ctx, p.c_str());
+    }
+}
+
+int NativeDataChannel_State(RoccNativeDataChannel* dc) {
+    auto ref = CopyDcRef(dc);
+    return ref ? MapNativeDcState(ref->state()) : 3;
+}
+
+uint64_t NativeDataChannel_BufferedAmount(RoccNativeDataChannel* dc) {
+    auto ref = CopyDcRef(dc);
+    return ref ? ref->buffered_amount() : 0;
+}
+
+int NativeDataChannel_Send(RoccNativeDataChannel* dc,
+                           const uint8_t* data,
+                           size_t len,
+                           bool binary,
+                           char* err_buf,
+                           size_t err_cap) {
+    auto ref = CopyDcRef(dc);
+    if (!ref) {
+        WriteErr(err_buf, err_cap, "DataChannel is closed or null");
+        return static_cast<int>(ErrorCode::InvalidState);
+    }
+    ::webrtc::CopyOnWriteBuffer buf(data, len);
+    if (!ref->Send(::webrtc::DataBuffer(std::move(buf), binary))) {
+        WriteErr(err_buf, err_cap, "DataChannel Send failed");
+        return static_cast<int>(ErrorCode::OperationFailed);
+    }
+    return 0;
+}
+
+void NativeDataChannel_Close(RoccNativeDataChannel* dc) {
+    if (auto ref = CopyDcRef(dc)) {
+        ref->Close();
+    }
 }
 
 }  // namespace rocc::webrtc::internal

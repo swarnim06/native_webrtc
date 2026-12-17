@@ -1,11 +1,13 @@
 #pragma once
 
 #include "adapters/libwebrtc/native_bridge.h"
+#include "core/native_access_internal.h"
 #include "rocc/webrtc/media/audio_source.h"
 #include "rocc/webrtc/media/audio_track.h"
 #include "rocc/webrtc/media/media_track.h"
 #include "rocc/webrtc/media/video_source.h"
 #include "rocc/webrtc/media/video_track.h"
+#include "rocc/webrtc/peer/data_channel.h"
 #include "rocc/webrtc/peer/rtp_receiver.h"
 #include "rocc/webrtc/peer/rtp_sender.h"
 #include "rocc/webrtc/peer/rtp_transceiver.h"
@@ -40,14 +42,7 @@ inline Error CodeToError(int code, const char* err_buf) {
 
 inline RoccNativeTrack* ExtractNativeTrackBridge(
     const std::shared_ptr<MediaTrack>& track) noexcept {
-    if (!track) return nullptr;
-    if (const auto* vt = dynamic_cast<const VideoTrack*>(track.get())) {
-        return vt->NativeBridgeHandle();
-    }
-    if (const auto* at = dynamic_cast<const AudioTrack*>(track.get())) {
-        return at->NativeBridgeHandle();
-    }
-    return nullptr;
+    return NativeHandleAccess::Track(track);
 }
 
 inline NativeEncodingSpec ToNativeEncodingSpec(const RtpEncodingConfig& cfg) noexcept {
@@ -55,6 +50,7 @@ inline NativeEncodingSpec ToNativeEncodingSpec(const RtpEncodingConfig& cfg) noe
     spec.max_bitrate_bps = cfg.max_bitrate_bps;
     spec.min_bitrate_bps = cfg.min_bitrate_bps;
     spec.max_framerate = cfg.max_framerate;
+    spec.scale_resolution_down_by = cfg.scale_resolution_down_by;
     spec.active = cfg.active;
     return spec;
 }
@@ -175,5 +171,6 @@ private:
 [[nodiscard]] std::shared_ptr<RtpSender> WrapNativeSender(RoccNativeSender* sender);
 [[nodiscard]] std::shared_ptr<RtpReceiver> WrapNativeReceiver(RoccNativeReceiver* receiver);
 [[nodiscard]] std::shared_ptr<RtpTransceiver> WrapNativeTransceiver(RoccNativeTransceiver* tx);
+std::shared_ptr<DataChannel> WrapNativeDataChannel(RoccNativeDataChannel* dc);
 
 }  // namespace rocc::webrtc::internal

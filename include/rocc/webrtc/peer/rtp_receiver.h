@@ -13,14 +13,10 @@
 #include <string>
 #include <vector>
 
-namespace webrtc {
-class RtpReceiverInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
 
 namespace internal {
-struct RoccNativeReceiver;
+struct NativeHandleAccess;
 }  // namespace internal
 
 /**
@@ -43,10 +39,8 @@ public:
     [[nodiscard]] std::shared_ptr<MediaTrack> Track() const;
     [[nodiscard]] std::vector<std::string> StreamIds() const;
 
-    [[nodiscard]] ::webrtc::RtpReceiverInterface* NativeHandle() const noexcept;
-    [[nodiscard]] internal::RoccNativeReceiver* NativeBridgeHandle() const noexcept;
-
 private:
+    friend struct internal::NativeHandleAccess;
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4251)

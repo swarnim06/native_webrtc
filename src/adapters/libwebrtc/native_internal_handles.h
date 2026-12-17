@@ -135,10 +135,86 @@ struct RoccNativeFactory {
     void* log_ctx{nullptr};
 };
 
+struct NativeDcListener {
+    uint64_t id{0};
+    NativeDcCallbacks callbacks{};
+
+    ~NativeDcListener() {
+        if (callbacks.release_user_data && callbacks.user_data) {
+            callbacks.release_user_data(callbacks.user_data);
+            callbacks.user_data = nullptr;
+        }
+    }
+};
+
+struct NativeDcSharedState {
+    std::mutex mutex;
+    uint64_t next_listener_id{1};
+    std::vector<std::shared_ptr<NativeDcListener>> listeners;
+
+    void UpsertListener(uint64_t* in_out_id, const NativeDcCallbacks* next_cb) {
+        if (!in_out_id) return;
+        std::shared_ptr<NativeDcListener> removed;
+        if (!next_cb) {
+            if (*in_out_id == 0) return;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto it = listeners.begin(); it != listeners.end(); ++it) {
+                    if ((*it)->id == *in_out_id) {
+                        removed = std::move(*it);
+                        listeners.erase(it);
+                        break;
+                    }
+                }
+            }
+            *in_out_id = 0;
+            return;
+        }
+
+        auto replacement = std::make_shared<NativeDcListener>();
+        replacement->callbacks = *next_cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (*in_out_id == 0) {
+                *in_out_id = next_listener_id++;
+                replacement->id = *in_out_id;
+                listeners.push_back(std::move(replacement));
+                return;
+            }
+            replacement->id = *in_out_id;
+            for (auto& slot : listeners) {
+                if (slot->id == *in_out_id) {
+                    removed = std::move(slot);
+                    slot = std::move(replacement);
+                    return;
+                }
+            }
+            listeners.push_back(std::move(replacement));
+        }
+    }
+
+    std::vector<std::shared_ptr<NativeDcListener>> SnapshotListeners() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return listeners;
+    }
+};
+
 struct NativeDcRegistry {
     std::mutex mutex;
     bool closed{false};
-    std::map<std::string, ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>> dcs;
+    struct Entry {
+        ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
+        std::shared_ptr<NativeDcSharedState> state;
+    };
+    std::vector<Entry> entries;
+};
+
+struct RoccNativeDataChannel {
+    std::shared_ptr<FactoryResourceRegistry> registry;
+    std::mutex mutex;
+    ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
+    std::shared_ptr<NativeDcSharedState> state;
+    uint64_t listener_id{0};
 };
 
 struct RoccNativePc {

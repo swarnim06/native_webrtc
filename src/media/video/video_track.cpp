@@ -248,21 +248,11 @@ void VideoTrack::ClearSinks() {
     impl_->DetachNativeSink();
 }
 
-::webrtc::MediaStreamTrackInterface* VideoTrack::NativeTrackHandle() const noexcept {
-    return (impl_ && impl_->native_track_) ? internal::NativeTrack_Raw(impl_->native_track_)
-                                            : nullptr;
-}
-
-::webrtc::VideoTrackInterface* VideoTrack::NativeVideoTrackHandle() const noexcept {
-    return (impl_ && impl_->native_track_) ? internal::NativeTrack_RawVideo(impl_->native_track_)
-                                            : nullptr;
-}
-
-internal::RoccNativeTrack* VideoTrack::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_track_ : nullptr;
-}
-
 namespace internal {
+
+RoccNativeTrack* NativeHandleAccess::Track(const VideoTrack& track) noexcept {
+    return track.impl_ ? track.impl_->native_track_ : nullptr;
+}
 
 Result<std::shared_ptr<VideoTrack>> CreateVideoTrackInstance(
     RoccNativeFactory* factory,
@@ -276,13 +266,14 @@ Result<std::shared_ptr<VideoTrack>> CreateVideoTrackInstance(
         return Result<std::shared_ptr<VideoTrack>>::Err(
             ErrorCode::InvalidArgument, "Track ID cannot be empty");
     }
-    if (!source || !source->NativeBridgeHandle()) {
+    auto* native_src = source ? NativeHandleAccess::Source(*source) : nullptr;
+    if (!native_src) {
         return Result<std::shared_ptr<VideoTrack>>::Err(
             ErrorCode::InvalidArgument, "VideoSource cannot be null");
     }
     char err_buf[512] = {0};
     auto* native_track = NativeTrack_CreateVideo(
-        factory, track_id.c_str(), source->NativeBridgeHandle(), err_buf, sizeof(err_buf));
+        factory, track_id.c_str(), native_src, err_buf, sizeof(err_buf));
     if (!native_track) {
         return Result<std::shared_ptr<VideoTrack>>::Err(
             ErrorCode::OperationFailed,

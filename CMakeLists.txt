@@ -24,6 +24,7 @@ include(Packaging)
 
 set(ROCC_WEBRTC_PUBLIC_CORE_SOURCES
     src/common/logger.cpp
+    src/core/advanced_native_access.cpp
     src/core/webrtc_client.cpp
     src/core/webrtc_types.cpp
     src/core/webrtc_version.cpp
@@ -33,6 +34,7 @@ set(ROCC_WEBRTC_PUBLIC_CORE_SOURCES
     src/media/video/video_frame.cpp
     src/media/video/video_source.cpp
     src/media/video/video_track.cpp
+    src/peer/data_channel.cpp
     src/peer/peer_connection.cpp
     src/peer/rtp_objects.cpp
 )

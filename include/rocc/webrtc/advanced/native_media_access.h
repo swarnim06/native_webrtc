@@ -13,47 +13,43 @@
 #include "rocc/webrtc/peer/rtp_receiver.h"
 #include "rocc/webrtc/peer/rtp_sender.h"
 #include "rocc/webrtc/peer/rtp_transceiver.h"
+#include "rocc/webrtc/webrtc_export.h"
+
+namespace webrtc {
+class AudioSourceInterface;
+class AudioTrackInterface;
+class MediaStreamTrackInterface;
+class RtpReceiverInterface;
+class RtpSenderInterface;
+class RtpTransceiverInterface;
+class VideoTrackInterface;
+class VideoTrackSourceInterface;
+}  // namespace webrtc
 
 namespace rocc::webrtc::advanced {
 
-[[nodiscard]] inline ::webrtc::VideoTrackSourceInterface*
-GetNativeVideoSource(const VideoSource& source) noexcept {
-    return source.NativeVideoSourceHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::VideoTrackSourceInterface*
+GetNativeVideoSource(const VideoSource& source) noexcept;
 
-[[nodiscard]] inline ::webrtc::AudioSourceInterface*
-GetNativeAudioSource(const AudioSource& source) noexcept {
-    return source.NativeAudioSourceHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::AudioSourceInterface*
+GetNativeAudioSource(const AudioSource& source) noexcept;
 
-[[nodiscard]] inline ::webrtc::MediaStreamTrackInterface*
-GetNativeTrack(const MediaTrack& track) noexcept {
-    return track.NativeTrackHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::MediaStreamTrackInterface*
+GetNativeTrack(const MediaTrack& track) noexcept;
 
-[[nodiscard]] inline ::webrtc::VideoTrackInterface*
-GetNativeVideoTrack(const VideoTrack& track) noexcept {
-    return track.NativeVideoTrackHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::VideoTrackInterface*
+GetNativeVideoTrack(const VideoTrack& track) noexcept;
 
-[[nodiscard]] inline ::webrtc::AudioTrackInterface*
-GetNativeAudioTrack(const AudioTrack& track) noexcept {
-    return track.NativeAudioTrackHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::AudioTrackInterface*
+GetNativeAudioTrack(const AudioTrack& track) noexcept;
 
-[[nodiscard]] inline ::webrtc::RtpSenderInterface*
-GetNativeRtpSender(const RtpSender& sender) noexcept {
-    return sender.NativeHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::RtpSenderInterface*
+GetNativeRtpSender(const RtpSender& sender) noexcept;
 
-[[nodiscard]] inline ::webrtc::RtpReceiverInterface*
-GetNativeRtpReceiver(const RtpReceiver& receiver) noexcept {
-    return receiver.NativeHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::RtpReceiverInterface*
+GetNativeRtpReceiver(const RtpReceiver& receiver) noexcept;
 
-[[nodiscard]] inline ::webrtc::RtpTransceiverInterface*
-GetNativeRtpTransceiver(const RtpTransceiver& transceiver) noexcept {
-    return transceiver.NativeHandle();
-}
+[[nodiscard]] ROCC_WEBRTC_API ::webrtc::RtpTransceiverInterface*
+GetNativeRtpTransceiver(const RtpTransceiver& transceiver) noexcept;
 
 }  // namespace rocc::webrtc::advanced

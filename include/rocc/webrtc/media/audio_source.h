@@ -12,14 +12,10 @@
 #include <cstdint>
 #include <memory>
 
-namespace webrtc {
-class AudioSourceInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
 
 namespace internal {
-struct RoccNativeAudioSource;
+struct NativeHandleAccess;
 }  // namespace internal
 
 enum class AudioInputMode {
@@ -64,10 +60,9 @@ public:
 
     [[nodiscard]] AudioSourceConfig Config() const noexcept;
     [[nodiscard]] uint64_t DeliveredSamples() const noexcept;
-    [[nodiscard]] ::webrtc::AudioSourceInterface* NativeAudioSourceHandle() const noexcept;
-    [[nodiscard]] internal::RoccNativeAudioSource* NativeBridgeHandle() const noexcept;
 
 private:
+    friend struct internal::NativeHandleAccess;
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4251)

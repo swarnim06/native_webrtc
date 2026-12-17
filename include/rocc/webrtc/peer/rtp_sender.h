@@ -15,14 +15,10 @@
 #include <string>
 #include <vector>
 
-namespace webrtc {
-class RtpSenderInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
 
 namespace internal {
-struct RoccNativeSender;
+struct NativeHandleAccess;
 }  // namespace internal
 
 enum class DegradationPreference {
@@ -36,6 +32,7 @@ struct RtpEncodingConfig {
     int max_bitrate_bps{0};
     int min_bitrate_bps{0};
     double max_framerate{0.0};
+    double scale_resolution_down_by{0.0};
     bool active{true};
 };
 
@@ -65,10 +62,8 @@ public:
         const RtpEncodingConfig& encoding,
         DegradationPreference degradation = DegradationPreference::MaintainResolution);
 
-    [[nodiscard]] ::webrtc::RtpSenderInterface* NativeHandle() const noexcept;
-    [[nodiscard]] internal::RoccNativeSender* NativeBridgeHandle() const noexcept;
-
 private:
+    friend struct internal::NativeHandleAccess;
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4251)

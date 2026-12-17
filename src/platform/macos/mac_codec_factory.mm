@@ -314,6 +314,7 @@ int MacSetSenderEncodingConfig(void* objc_factory,
                                int max_bitrate_bps,
                                int min_bitrate_bps,
                                double max_framerate,
+                               double scale_resolution_down_by,
                                bool active,
                                int degradation_pref,
                                char* err_buf,
@@ -322,6 +323,38 @@ int MacSetSenderEncodingConfig(void* objc_factory,
         WriteNativeErr(err_buf, err_cap, "Sender or factory is null");
         return static_cast<int>(NativeErrorCode::InvalidArgument);
     }
+    if (max_bitrate_bps < 0 || min_bitrate_bps < 0 ||
+        (min_bitrate_bps > 0 && max_bitrate_bps > 0 && min_bitrate_bps > max_bitrate_bps)) {
+        WriteNativeErr(err_buf, err_cap, "Invalid bitrate range: min_bitrate_bps exceeds max_bitrate_bps");
+        return static_cast<int>(NativeErrorCode::InvalidArgument);
+    }
+    if (max_framerate < 0.0) {
+        WriteNativeErr(err_buf, err_cap, "Invalid max_framerate: must be non-negative");
+        return static_cast<int>(NativeErrorCode::InvalidArgument);
+    }
+    if (scale_resolution_down_by > 0.0 && scale_resolution_down_by < 1.0) {
+        WriteNativeErr(err_buf, err_cap, "Invalid scale_resolution_down_by: must be >= 1.0");
+        return static_cast<int>(NativeErrorCode::InvalidArgument);
+    }
+    RTCDegradationPreference mappedDeg = RTCDegradationPreferenceMaintainResolution;
+    switch (static_cast<NativeDegradationPreference>(degradation_pref)) {
+        case NativeDegradationPreference::Disabled:
+            mappedDeg = RTCDegradationPreferenceDisabled;
+            break;
+        case NativeDegradationPreference::MaintainFramerate:
+            mappedDeg = RTCDegradationPreferenceMaintainFramerate;
+            break;
+        case NativeDegradationPreference::MaintainResolution:
+            mappedDeg = RTCDegradationPreferenceMaintainResolution;
+            break;
+        case NativeDegradationPreference::Balanced:
+            mappedDeg = RTCDegradationPreferenceBalanced;
+            break;
+        default:
+            WriteNativeErr(err_buf, err_cap, "Unsupported DegradationPreference");
+            return static_cast<int>(NativeErrorCode::InvalidArgument);
+    }
+
     @autoreleasepool {
         RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
             (__bridge RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)objc_factory;
@@ -344,25 +377,83 @@ int MacSetSenderEncodingConfig(void* objc_factory,
         enc.maxBitrateBps = (max_bitrate_bps > 0) ? @(max_bitrate_bps) : nil;
         enc.minBitrateBps = (min_bitrate_bps > 0) ? @(min_bitrate_bps) : nil;
         enc.maxFramerate = (max_framerate > 0.0) ? @(max_framerate) : nil;
+        enc.scaleResolutionDownBy =
+            (scale_resolution_down_by >= 1.0) ? @(scale_resolution_down_by) : nil;
         params.encodings = encodings;
-
-        RTCDegradationPreference mappedDeg = RTCDegradationPreferenceMaintainResolution;
-        switch (static_cast<NativeDegradationPreference>(degradation_pref)) {
-            case NativeDegradationPreference::Disabled:
-                mappedDeg = RTCDegradationPreferenceDisabled;
-                break;
-            case NativeDegradationPreference::MaintainFramerate:
-                mappedDeg = RTCDegradationPreferenceMaintainFramerate;
-                break;
-            case NativeDegradationPreference::MaintainResolution:
-                mappedDeg = RTCDegradationPreferenceMaintainResolution;
-                break;
-            case NativeDegradationPreference::Balanced:
-                mappedDeg = RTCDegradationPreferenceBalanced;
-                break;
-        }
         params.degradationPreference = @(mappedDeg);
+
         objcSender.parameters = params;
+
+        // Read back parameters because ObjC RTCRtpSender::setParameters returns void.
+        RTC_OBJC_TYPE(RTCRtpParameters)* readback = objcSender.parameters;
+        if (!readback || readback.encodings.count == 0) {
+            WriteNativeErr(err_buf, err_cap, "RTCRtpSender setParameters rejected encoding update");
+            return static_cast<int>(NativeErrorCode::OperationFailed);
+        }
+        RTC_OBJC_TYPE(RTCRtpEncodingParameters)* verified = readback.encodings[0];
+        if (verified.isActive != (active ? YES : NO) ||
+            (max_bitrate_bps > 0 && verified.maxBitrateBps.intValue != max_bitrate_bps) ||
+            (min_bitrate_bps > 0 && verified.minBitrateBps.intValue != min_bitrate_bps) ||
+            (scale_resolution_down_by >= 1.0 && verified.scaleResolutionDownBy == nil)) {
+            WriteNativeErr(err_buf, err_cap, "RTCRtpSender rejected requested encoding parameters");
+            return static_cast<int>(NativeErrorCode::OperationFailed);
+        }
+        return 0;
+    }
+}
+
+int MacForEachRtpCapability(void* objc_factory,
+                            bool sender,
+                            int kind,
+                            void (*cb)(void* ctx,
+                                       const char* name,
+                                       const char* mime_type,
+                                       int clock_rate,
+                                       int channels,
+                                       const char* sdp_fmtp_line),
+                            void* ctx,
+                            char* err_buf,
+                            size_t err_cap) {
+    if (!objc_factory) {
+        WriteNativeErr(err_buf, err_cap, "Factory is not initialized");
+        return static_cast<int>(NativeErrorCode::NotInitialized);
+    }
+    if (!cb) return 0;
+    @autoreleasepool {
+        RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
+            (__bridge RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)objc_factory;
+        NSString* nsKind = (static_cast<NativeMediaKind>(kind) == NativeMediaKind::Audio)
+            ? kRTCMediaStreamTrackKindAudio
+            : kRTCMediaStreamTrackKindVideo;
+        RTC_OBJC_TYPE(RTCRtpCapabilities)* caps = sender
+            ? [objcFactory rtpSenderCapabilitiesForKind:nsKind]
+            : [objcFactory rtpReceiverCapabilitiesForKind:nsKind];
+        if (!caps) {
+            WriteNativeErr(err_buf, err_cap, "RTP capabilities unavailable");
+            return static_cast<int>(NativeErrorCode::OperationFailed);
+        }
+        for (RTC_OBJC_TYPE(RTCRtpCodecCapability)* codec in caps.codecs) {
+            NSString* name = codec.name ? codec.name : @"";
+            NSString* mime = codec.mimeType ? codec.mimeType : @"";
+            NSMutableArray<NSString*>* fmtpParts = [NSMutableArray array];
+            if (codec.parameters) {
+                for (NSString* key in codec.parameters) {
+                    NSString* val = codec.parameters[key];
+                    if (val.length > 0) {
+                        [fmtpParts addObject:[NSString stringWithFormat:@"%@=%@", key, val]];
+                    } else {
+                        [fmtpParts addObject:key];
+                    }
+                }
+            }
+            NSString* fmtp = [fmtpParts componentsJoinedByString:@";"];
+            cb(ctx,
+               [name UTF8String],
+               [mime UTF8String],
+               codec.clockRate ? codec.clockRate.intValue : 0,
+               codec.numChannels ? codec.numChannels.intValue : 0,
+               fmtp ? [fmtp UTF8String] : "");
+        }
         return 0;
     }
 }

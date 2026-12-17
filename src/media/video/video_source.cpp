@@ -118,17 +118,11 @@ uint64_t VideoSource::DroppedFrames() const noexcept {
                : 0;
 }
 
-::webrtc::VideoTrackSourceInterface* VideoSource::NativeVideoSourceHandle() const noexcept {
-    return (impl_ && impl_->native_source_)
-               ? internal::NativeVideoSource_Raw(impl_->native_source_)
-               : nullptr;
-}
-
-internal::RoccNativeVideoSource* VideoSource::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_source_ : nullptr;
-}
-
 namespace internal {
+
+RoccNativeVideoSource* NativeHandleAccess::Source(const VideoSource& source) noexcept {
+    return source.impl_ ? source.impl_->native_source_ : nullptr;
+}
 
 Result<std::shared_ptr<VideoSource>> CreateVideoSourceInstance(RoccNativeFactory* factory,
                                                               const VideoSourceConfig& config) {

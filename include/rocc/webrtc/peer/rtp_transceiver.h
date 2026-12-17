@@ -16,14 +16,10 @@
 #include <string>
 #include <vector>
 
-namespace webrtc {
-class RtpTransceiverInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
 
 namespace internal {
-struct RoccNativeTransceiver;
+struct NativeHandleAccess;
 }  // namespace internal
 
 enum class TransceiverDirection {
@@ -32,6 +28,14 @@ enum class TransceiverDirection {
     RecvOnly,
     Inactive,
     Stopped
+};
+
+struct RtpCodecCapabilityInfo {
+    std::string name;
+    std::string mime_type;
+    int clock_rate{0};
+    int channels{0};
+    std::string sdp_fmtp_line;
 };
 
 struct RtpTransceiverInit {
@@ -71,10 +75,8 @@ public:
      */
     [[nodiscard]] Error SetCodecPreferences(const std::vector<std::string>& preferred_codec_names);
 
-    [[nodiscard]] ::webrtc::RtpTransceiverInterface* NativeHandle() const noexcept;
-    [[nodiscard]] internal::RoccNativeTransceiver* NativeBridgeHandle() const noexcept;
-
 private:
+    friend struct internal::NativeHandleAccess;
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4251)

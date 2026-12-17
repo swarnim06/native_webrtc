@@ -22,11 +22,11 @@
 #include <string>
 #include <vector>
 
-namespace webrtc {
-class PeerConnectionFactoryInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
+
+namespace internal {
+struct NativeHandleAccess;
+}  // namespace internal
 
 /**
  * @brief Owns the libwebrtc PeerConnectionFactory and internal execution threads.
@@ -76,12 +76,16 @@ public:
     [[nodiscard]] Error SetAudioOutputDevice(const std::string& device_id_or_index);
     [[nodiscard]] Error SetUseExternalAudioInput(bool external_only);
 
+    [[nodiscard]] Result<std::vector<RtpCodecCapabilityInfo>> GetSenderCapabilities(
+        MediaKind kind) const;
+    [[nodiscard]] Result<std::vector<RtpCodecCapabilityInfo>> GetReceiverCapabilities(
+        MediaKind kind) const;
+
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] size_t ActivePeerConnectionCount() const noexcept;
 
-    [[nodiscard]] ::webrtc::PeerConnectionFactoryInterface* NativeFactoryHandle() const noexcept;
-
 private:
+    friend struct internal::NativeHandleAccess;
     explicit WebRtcClient(const WebRtcClientConfig& config);
 
 #ifdef _MSC_VER

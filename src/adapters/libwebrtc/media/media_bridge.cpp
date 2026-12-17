@@ -136,6 +136,11 @@ void ApplyEncodingSpec(const NativeEncodingSpec& spec, ::webrtc::RtpEncodingPara
     } else {
         dst.max_framerate.reset();
     }
+    if (spec.scale_resolution_down_by >= 1.0) {
+        dst.scale_resolution_down_by = spec.scale_resolution_down_by;
+    } else {
+        dst.scale_resolution_down_by.reset();
+    }
 }
 
 ::webrtc::RtpTransceiverInit BuildNativeTransceiverInit(const NativeTransceiverInitSpec* spec) {
@@ -3066,6 +3071,7 @@ int NativeSender_SetEncodingConfig(RoccNativeSender* sender,
                                       encoding->max_bitrate_bps,
                                       encoding->min_bitrate_bps,
                                       encoding->max_framerate,
+                                      encoding->scale_resolution_down_by,
                                       encoding->active,
                                       degradation_pref,
                                       err_buf,

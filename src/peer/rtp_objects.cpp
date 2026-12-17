@@ -87,14 +87,13 @@ Error RtpSender::SetEncodingConfig(const RtpEncodingConfig& encoding,
     return internal::CodeToError(code, err_buf);
 }
 
-::webrtc::RtpSenderInterface* RtpSender::NativeHandle() const noexcept {
-    return (impl_ && impl_->native_sender_) ? internal::NativeSender_Raw(impl_->native_sender_)
-                                             : nullptr;
+namespace internal {
+
+RoccNativeSender* NativeHandleAccess::Sender(const RtpSender& sender) noexcept {
+    return sender.impl_ ? sender.impl_->native_sender_ : nullptr;
 }
 
-internal::RoccNativeSender* RtpSender::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_sender_ : nullptr;
-}
+}  // namespace internal
 
 class RtpReceiver::Impl {
 public:
@@ -143,15 +142,13 @@ std::vector<std::string> RtpReceiver::StreamIds() const {
     return ids;
 }
 
-::webrtc::RtpReceiverInterface* RtpReceiver::NativeHandle() const noexcept {
-    return (impl_ && impl_->native_receiver_)
-               ? internal::NativeReceiver_Raw(impl_->native_receiver_)
-               : nullptr;
+namespace internal {
+
+RoccNativeReceiver* NativeHandleAccess::Receiver(const RtpReceiver& receiver) noexcept {
+    return receiver.impl_ ? receiver.impl_->native_receiver_ : nullptr;
 }
 
-internal::RoccNativeReceiver* RtpReceiver::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_receiver_ : nullptr;
-}
+}  // namespace internal
 
 class RtpTransceiver::Impl {
 public:
@@ -256,16 +253,11 @@ Error RtpTransceiver::SetCodecPreferences(const std::vector<std::string>& prefer
     return internal::CodeToError(code, err_buf);
 }
 
-::webrtc::RtpTransceiverInterface* RtpTransceiver::NativeHandle() const noexcept {
-    return (impl_ && impl_->native_tx_) ? internal::NativeTransceiver_Raw(impl_->native_tx_)
-                                         : nullptr;
-}
-
-internal::RoccNativeTransceiver* RtpTransceiver::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_tx_ : nullptr;
-}
-
 namespace internal {
+
+RoccNativeTransceiver* NativeHandleAccess::Transceiver(const RtpTransceiver& tx) noexcept {
+    return tx.impl_ ? tx.impl_->native_tx_ : nullptr;
+}
 
 std::shared_ptr<RtpSender> WrapNativeSender(RoccNativeSender* sender) {
     if (!sender) return nullptr;

@@ -34,6 +34,7 @@ namespace rocc::webrtc::internal {
 
 struct RoccNativeFactory;
 struct RoccNativePc;
+struct RoccNativeDataChannel;
 struct RoccNativeVideoSource;
 struct RoccNativeAudioSource;
 struct RoccNativeTrack;
@@ -61,6 +62,7 @@ struct NativeEncodingSpec {
     int max_bitrate_bps{0};
     int min_bitrate_bps{0};
     double max_framerate{0.0};
+    double scale_resolution_down_by{0.0};
     bool active{true};
 };
 
@@ -92,6 +94,95 @@ struct NativeStatsSummary {
 
 using NativeStatsSummaryFn = void (*)(void* ctx, const NativeStatsSummary* stats);
 
+struct NativeOutboundVideoStats {
+    const char* track_id{nullptr};
+    const char* mid{nullptr};
+    uint32_t ssrc{0};
+    uint64_t bytes_sent{0};
+    uint64_t packets_sent{0};
+    uint32_t frames_encoded{0};
+    double frames_per_second{0.0};
+    uint32_t frame_width{0};
+    uint32_t frame_height{0};
+    const char* encoder_implementation{nullptr};
+    bool is_hardware_encoder{false};
+    const char* codec_name{nullptr};
+    const char* quality_limitation_reason{nullptr};
+    uint64_t packets_lost{0};
+    double target_bitrate_bps{0.0};
+};
+
+struct NativeInboundVideoStats {
+    const char* track_id{nullptr};
+    const char* mid{nullptr};
+    uint32_t ssrc{0};
+    uint64_t bytes_received{0};
+    uint64_t packets_received{0};
+    uint64_t packets_lost{0};
+    uint32_t frames_decoded{0};
+    uint32_t frames_dropped{0};
+    double frames_per_second{0.0};
+    uint32_t frame_width{0};
+    uint32_t frame_height{0};
+    double jitter_ms{0.0};
+    uint32_t freeze_count{0};
+    double total_freezes_duration_sec{0.0};
+    const char* decoder_implementation{nullptr};
+    const char* codec_name{nullptr};
+};
+
+struct NativeDataChannelStatsEntry {
+    const char* label{nullptr};
+    int id{-1};
+    int state{0};
+    uint64_t messages_sent{0};
+    uint64_t bytes_sent{0};
+    uint64_t messages_received{0};
+    uint64_t bytes_received{0};
+};
+
+struct NativeDiagnosticsSnapshot {
+    int64_t timestamp_us{0};
+    const NativeOutboundVideoStats* outbound_video{nullptr};
+    size_t outbound_video_count{0};
+    const NativeInboundVideoStats* inbound_video{nullptr};
+    size_t inbound_video_count{0};
+    uint64_t audio_bytes_sent{0};
+    uint64_t audio_packets_sent{0};
+    uint64_t audio_bytes_received{0};
+    uint64_t audio_packets_received{0};
+    uint64_t audio_packets_lost{0};
+    double audio_jitter_ms{0.0};
+    double input_audio_level{0.0};
+    double output_audio_level{0.0};
+    int local_candidate_type{0};
+    int remote_candidate_type{0};
+    const char* local_protocol{nullptr};
+    double current_rtt_ms{-1.0};
+    double available_outgoing_bitrate_bps{0.0};
+    uint64_t total_bytes_sent{0};
+    uint64_t total_bytes_received{0};
+    const NativeDataChannelStatsEntry* data_channels{nullptr};
+    size_t data_channel_count{0};
+};
+
+using NativeDiagnosticsFn = void (*)(void* ctx, const NativeDiagnosticsSnapshot* snapshot);
+
+using NativeCodecCapabilityFn = void (*)(void* ctx,
+                                         const char* name,
+                                         const char* mime_type,
+                                         int clock_rate,
+                                         int channels,
+                                         const char* sdp_fmtp_line);
+
+struct NativeDcCallbacks {
+    void* user_data{nullptr};
+    void (*release_user_data)(void* user_data){nullptr};
+    void (*on_state_change)(void* user_data, int state){nullptr};
+    void (*on_message)(void* user_data, const uint8_t* data, size_t len, bool binary){nullptr};
+    void (*on_buffered_amount_change)(void* user_data, uint64_t previous_amount){nullptr};
+};
+
 struct NativeAudioDeviceItem {
     int kind{0}; // 0 = Microphone, 1 = Speaker
     int index{-1};
@@ -110,6 +201,12 @@ struct NativePcCallbacks {
     void (*on_ice_gathering_state)(void* user_data, int state){nullptr};
     void (*on_connection_state)(void* user_data, int state){nullptr};
     void (*on_ice_candidate)(void* user_data, const char* mid, int mline, const char* cand){nullptr};
+    void (*on_ice_candidate_error)(void* user_data,
+                                   const char* address,
+                                   int port,
+                                   const char* url,
+                                   int error_code,
+                                   const char* error_text){nullptr};
     void (*on_renegotiation_needed)(void* user_data){nullptr};
     void (*on_track)(void* user_data,
                      const char* track_id,
@@ -118,8 +215,20 @@ struct NativePcCallbacks {
                      RoccNativeTrack* track,
                      RoccNativeReceiver* receiver,
                      RoccNativeTransceiver* transceiver){nullptr};
+    void (*on_remove_track)(void* user_data, RoccNativeReceiver* receiver){nullptr};
+    void (*on_data_channel)(void* user_data, RoccNativeDataChannel* channel){nullptr};
     void (*on_dc_state)(void* user_data, const char* label, bool is_open){nullptr};
     void (*on_dc_message)(void* user_data, const char* label, const char* data, size_t len){nullptr};
+    void (*on_dc_data)(void* user_data,
+                       int channel_id,
+                       const char* label,
+                       const uint8_t* data,
+                       size_t len,
+                       bool binary){nullptr};
+    void (*on_dc_buffered_amount)(void* user_data,
+                                  int channel_id,
+                                  const char* label,
+                                  uint64_t previous_amount){nullptr};
 };
 
 using NativeSdpResultFn = void (*)(void* ctx,
@@ -178,6 +287,13 @@ ROCC_NATIVE_API int NativeFactory_SetExternalAudioInput(RoccNativeFactory* facto
                                                         bool external_only,
                                                         char* err_buf,
                                                         size_t err_cap);
+ROCC_NATIVE_API int NativeFactory_GetRtpCapabilities(RoccNativeFactory* factory,
+                                                     bool sender,
+                                                     int kind,
+                                                     NativeCodecCapabilityFn cb,
+                                                     void* ctx,
+                                                     char* err_buf,
+                                                     size_t err_cap);
 
 ROCC_NATIVE_API RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
                                               const NativePcConfig* config,
@@ -210,6 +326,23 @@ ROCC_NATIVE_API int NativePc_AddIceCandidate(RoccNativePc* pc,
                                              char* err_buf,
                                              size_t err_cap);
 ROCC_NATIVE_API int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap);
+ROCC_NATIVE_API int NativePc_SetConfiguration(RoccNativePc* pc,
+                                            const NativePcConfig* config,
+                                            char* err_buf,
+                                            size_t err_cap);
+ROCC_NATIVE_API RoccNativeDataChannel* NativePc_OpenDataChannel(RoccNativePc* pc,
+                                                                const char* label,
+                                                                bool ordered,
+                                                                bool negotiated,
+                                                                int id,
+                                                                int max_retransmits,
+                                                                bool has_max_retransmits,
+                                                                int max_packet_life_time_ms,
+                                                                bool has_max_packet_life_time,
+                                                                const char* protocol,
+                                                                int* out_err_code,
+                                                                char* err_buf,
+                                                                size_t err_cap);
 ROCC_NATIVE_API int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
                                                          const char* label,
                                                          bool ordered,
@@ -217,6 +350,10 @@ ROCC_NATIVE_API int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
                                                          int id,
                                                          char* err_buf,
                                                          size_t err_cap);
+ROCC_NATIVE_API void NativePc_ForEachDataChannel(
+    RoccNativePc* pc, void (*cb)(void* ctx, RoccNativeDataChannel*), void* ctx);
+ROCC_NATIVE_API int NativePc_CloseDataChannel(
+    RoccNativePc* pc, const char* label, char* err_buf, size_t err_cap);
 ROCC_NATIVE_API int NativePc_SendData(RoccNativePc* pc,
                                       const char* label,
                                       const char* data,
@@ -228,7 +365,31 @@ ROCC_NATIVE_API int64_t NativePc_DataChannelBufferedAmount(RoccNativePc* pc, con
 ROCC_NATIVE_API void NativePc_GetStatsSummary(RoccNativePc* pc,
                                               NativeStatsSummaryFn cb,
                                               void* ctx);
+ROCC_NATIVE_API void NativePc_GetDiagnostics(RoccNativePc* pc,
+                                             NativeDiagnosticsFn cb,
+                                             void* ctx);
 ROCC_NATIVE_API ::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc);
+
+// DataChannel
+ROCC_NATIVE_API void NativeDataChannel_Destroy(RoccNativeDataChannel* dc);
+ROCC_NATIVE_API void NativeDataChannel_SetCallbacks(RoccNativeDataChannel* dc,
+                                                  const NativeDcCallbacks* callbacks);
+ROCC_NATIVE_API void NativeDataChannel_Label(
+    RoccNativeDataChannel* dc, NativeStringItemFn cb, void* ctx);
+ROCC_NATIVE_API int NativeDataChannel_Id(RoccNativeDataChannel* dc);
+ROCC_NATIVE_API bool NativeDataChannel_Ordered(RoccNativeDataChannel* dc);
+ROCC_NATIVE_API bool NativeDataChannel_Negotiated(RoccNativeDataChannel* dc);
+ROCC_NATIVE_API void NativeDataChannel_Protocol(
+    RoccNativeDataChannel* dc, NativeStringItemFn cb, void* ctx);
+ROCC_NATIVE_API int NativeDataChannel_State(RoccNativeDataChannel* dc);
+ROCC_NATIVE_API uint64_t NativeDataChannel_BufferedAmount(RoccNativeDataChannel* dc);
+ROCC_NATIVE_API int NativeDataChannel_Send(RoccNativeDataChannel* dc,
+                                           const uint8_t* data,
+                                           size_t len,
+                                           bool binary,
+                                           char* err_buf,
+                                           size_t err_cap);
+ROCC_NATIVE_API void NativeDataChannel_Close(RoccNativeDataChannel* dc);
 
 // Media Sources & Tracks
 ROCC_NATIVE_API RoccNativeVideoSource* NativeVideoSource_Create(

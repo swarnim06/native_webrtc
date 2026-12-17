@@ -12,14 +12,10 @@
 #include <cstdint>
 #include <memory>
 
-namespace webrtc {
-class VideoTrackSourceInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
 
 namespace internal {
-struct RoccNativeVideoSource;
+struct NativeHandleAccess;
 }  // namespace internal
 
 struct VideoSourceConfig {
@@ -53,10 +49,9 @@ public:
     [[nodiscard]] VideoSourceConfig Config() const noexcept;
     [[nodiscard]] uint64_t DeliveredFrames() const noexcept;
     [[nodiscard]] uint64_t DroppedFrames() const noexcept;
-    [[nodiscard]] ::webrtc::VideoTrackSourceInterface* NativeVideoSourceHandle() const noexcept;
-    [[nodiscard]] internal::RoccNativeVideoSource* NativeBridgeHandle() const noexcept;
 
 private:
+    friend struct internal::NativeHandleAccess;
     static void* RetainBufferToken(void* token);
     static void ReleaseBufferToken(void* handle);
 

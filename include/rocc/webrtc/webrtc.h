@@ -15,6 +15,7 @@
 #include "rocc/webrtc/media/video_track.h"
 #include "rocc/webrtc/network/ice_server.h"
 #include "rocc/webrtc/network/network_config.h"
+#include "rocc/webrtc/peer/data_channel.h"
 #include "rocc/webrtc/peer/peer_connection.h"
 #include "rocc/webrtc/peer/peer_connection_config.h"
 #include "rocc/webrtc/peer/peer_connection_observer.h"

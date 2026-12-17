@@ -997,4 +997,373 @@ TEST(SdkIntegrationTest, SimultaneousPlatformMicAndExternalPcmDoNotDisableEachOt
     client->Shutdown();
 }
 
+class Phase3LoopbackObserver final : public LoopbackObserver {
+public:
+    struct ReceivedPacket {
+        int channel_id{-1};
+        std::string label;
+        std::vector<uint8_t> data;
+        bool binary{false};
+    };
+
+    void OnDataChannel(std::shared_ptr<DataChannel> channel) override {
+        {
+            std::lock_guard<std::mutex> lock(p3_mu_);
+            remote_dcs_.push_back(channel);
+        }
+        p3_cv_.notify_all();
+    }
+
+    void OnDataChannelData(int channel_id,
+                           const std::string& label,
+                           const std::vector<uint8_t>& data,
+                           bool binary) override {
+        {
+            std::lock_guard<std::mutex> lock(p3_mu_);
+            packets_.push_back(ReceivedPacket{channel_id, label, data, binary});
+        }
+        p3_cv_.notify_all();
+    }
+
+    void OnDataChannelBufferedAmountChanged(int channel_id,
+                                            const std::string& label,
+                                            uint64_t previous_amount) override {
+        std::lock_guard<std::mutex> lock(p3_mu_);
+        buffered_events_.push_back({channel_id, label, previous_amount});
+        p3_cv_.notify_all();
+    }
+
+    void OnRemoveTrack(const std::shared_ptr<RtpReceiver>& receiver) override {
+        {
+            std::lock_guard<std::mutex> lock(p3_mu_);
+            removed_receivers_.push_back(receiver);
+        }
+        p3_cv_.notify_all();
+    }
+
+    void OnIceCandidateError(const std::string& address,
+                             int port,
+                             const std::string& url,
+                             int error_code,
+                             const std::string& error_text) override {
+        std::lock_guard<std::mutex> lock(p3_mu_);
+        candidate_errors_.push_back(address + ":" + std::to_string(port) + " " + url +
+                                    " (" + std::to_string(error_code) + ") " + error_text);
+        p3_cv_.notify_all();
+    }
+
+    bool WaitRemoteDataChannels(size_t count, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(p3_mu_);
+        return p3_cv_.wait_for(lock, timeout, [&] { return remote_dcs_.size() >= count; });
+    }
+
+    bool WaitPacket(const std::function<bool(const ReceivedPacket&)>& pred,
+                    std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(p3_mu_);
+        return p3_cv_.wait_for(lock, timeout, [&] {
+            for (const auto& p : packets_) {
+                if (pred(p)) return true;
+            }
+            return false;
+        });
+    }
+
+    bool WaitRemovedTracks(size_t count, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(p3_mu_);
+        return p3_cv_.wait_for(lock, timeout, [&] { return removed_receivers_.size() >= count; });
+    }
+
+    std::vector<std::shared_ptr<DataChannel>> RemoteDataChannels() const {
+        std::lock_guard<std::mutex> lock(p3_mu_);
+        return remote_dcs_;
+    }
+
+    std::vector<ReceivedPacket> Packets() const {
+        std::lock_guard<std::mutex> lock(p3_mu_);
+        return packets_;
+    }
+
+private:
+    mutable std::mutex p3_mu_;
+    std::condition_variable p3_cv_;
+    std::vector<std::shared_ptr<DataChannel>> remote_dcs_;
+    std::vector<ReceivedPacket> packets_;
+    struct BufferedEv {
+        int id;
+        std::string label;
+        uint64_t prev;
+    };
+    std::vector<BufferedEv> buffered_events_;
+    std::vector<std::shared_ptr<RtpReceiver>> removed_receivers_;
+    std::vector<std::string> candidate_errors_;
+};
+
+TEST(SdkIntegrationTest, DataChannelHandleSupportsMultipleSameLabelBinaryBufferedAmountAndClosePruning) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<Phase3LoopbackObserver>();
+    auto obs2 = std::make_shared<Phase3LoopbackObserver>();
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    class TestDcObserver final : public DataChannelObserver {
+    public:
+        void OnStateChange(DataChannelState state) override {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                last_state_ = state;
+                state_changes_.push_back(static_cast<int>(state));
+            }
+            cv_.notify_all();
+        }
+        void OnMessage(const std::vector<uint8_t>& data, bool binary) override {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (binary) {
+                    binary_msgs_.push_back(data);
+                } else {
+                    text_msgs_.emplace_back(data.begin(), data.end());
+                }
+            }
+            cv_.notify_all();
+        }
+        void OnBufferedAmountChange(uint64_t prev) override {
+            std::lock_guard<std::mutex> lock(mu_);
+            buffered_changes_.push_back(prev);
+        }
+
+        bool WaitState(DataChannelState expected, std::chrono::milliseconds timeout) {
+            std::unique_lock<std::mutex> lock(mu_);
+            return cv_.wait_for(lock, timeout, [&] { return last_state_ == expected; });
+        }
+        std::string StateTrace() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            std::string s = "changes=" + std::to_string(state_changes_.size()) + " [";
+            for (int v : state_changes_) s += std::to_string(v) + ",";
+            s += "] last=" + std::to_string(static_cast<int>(last_state_));
+            return s;
+        }
+        bool WaitBinaryCount(size_t count, std::chrono::milliseconds timeout) {
+            std::unique_lock<std::mutex> lock(mu_);
+            return cv_.wait_for(lock, timeout, [&] { return binary_msgs_.size() >= count; });
+        }
+        std::vector<std::vector<uint8_t>> BinaryMsgs() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            return binary_msgs_;
+        }
+        size_t BufferedChanges() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            return buffered_changes_.size();
+        }
+
+    private:
+        mutable std::mutex mu_;
+        std::condition_variable cv_;
+        DataChannelState last_state_{DataChannelState::Connecting};
+        std::vector<int> state_changes_;
+        std::vector<std::string> text_msgs_;
+        std::vector<std::vector<uint8_t>> binary_msgs_;
+        std::vector<uint64_t> buffered_changes_;
+    };
+
+    // Create two DataChannels with identical label "dup_ctrl" via negotiated SCTP IDs 11 and 12,
+    // plus an in-band unnegotiated channel "dcep_ctrl".
+    DataChannelConfig cfg11;
+    cfg11.ordered = true;
+    cfg11.negotiated = true;
+    cfg11.id = 11;
+    auto pc1_dc11 = pc1->OpenDataChannel("dup_ctrl", cfg11).value();
+    auto pc2_dc11 = pc2->OpenDataChannel("dup_ctrl", cfg11).value();
+
+    DataChannelConfig cfg12;
+    cfg12.ordered = false;
+    cfg12.max_retransmits = 0;
+    cfg12.negotiated = true;
+    cfg12.id = 12;
+    auto pc1_dc12 = pc1->OpenDataChannel("dup_ctrl", cfg12).value();
+    auto pc2_dc12 = pc2->OpenDataChannel("dup_ctrl", cfg12).value();
+
+    auto dcep_dc = pc1->OpenDataChannel("dcep_ctrl", DataChannelConfig{}).value();
+    (void)dcep_dc;
+
+    auto obs_dc11_tx = std::make_shared<TestDcObserver>();
+    auto obs_dc11_rx = std::make_shared<TestDcObserver>();
+    auto obs_dc12_rx = std::make_shared<TestDcObserver>();
+    pc1_dc11->SetObserver(obs_dc11_tx);
+    pc2_dc11->SetObserver(obs_dc11_rx);
+    pc2_dc12->SetObserver(obs_dc12_rx);
+
+    EXPECT_EQ(pc1_dc11->Id(), 11);
+    EXPECT_EQ(pc1_dc12->Id(), 12);
+    EXPECT_EQ(pc1_dc11->Label(), "dup_ctrl");
+    EXPECT_EQ(pc1_dc12->Label(), "dup_ctrl");
+    EXPECT_GE(pc1->GetDataChannels().size(), 3u);
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitRemoteDataChannels(1, std::chrono::seconds(5)));
+    ASSERT_TRUE(obs_dc11_tx->WaitState(DataChannelState::Open, std::chrono::seconds(2)))
+        << "tx=" << obs_dc11_tx->StateTrace()
+        << " rx11=" << obs_dc11_rx->StateTrace()
+        << " rx12=" << obs_dc12_rx->StateTrace()
+        << " pc1_dc11=" << static_cast<int>(pc1_dc11->State())
+        << " pc2_dc11=" << static_cast<int>(pc2_dc11->State())
+        << " dcep=" << static_cast<int>(dcep_dc->State());
+    ASSERT_TRUE(obs_dc11_rx->WaitState(DataChannelState::Open, std::chrono::seconds(5)));
+    ASSERT_TRUE(obs_dc12_rx->WaitState(DataChannelState::Open, std::chrono::seconds(5)));
+
+    // Text payload arrives with binary=false; binary payload with embedded NULs arrives with binary=true.
+    ASSERT_TRUE(pc1_dc11->Send("hello-text").ok());
+    const std::vector<uint8_t> bin11{0x00, 0x7F, 0xFF, 0x10, 0x00, 0x42};
+    const std::vector<uint8_t> bin12{0xCA, 0xFE, 0xBA, 0xBE};
+    ASSERT_TRUE(pc1_dc11->Send(bin11).ok());
+    ASSERT_TRUE(pc1_dc12->Send(bin12).ok());
+
+    ASSERT_TRUE(obs2->WaitPacket(
+        [](const Phase3LoopbackObserver::ReceivedPacket& p) {
+            return p.channel_id == 11 && !p.binary &&
+                   std::string(p.data.begin(), p.data.end()) == "hello-text";
+        },
+        std::chrono::seconds(5)));
+    ASSERT_TRUE(obs_dc11_rx->WaitBinaryCount(1, std::chrono::seconds(5)));
+    ASSERT_TRUE(obs_dc12_rx->WaitBinaryCount(1, std::chrono::seconds(5)));
+    EXPECT_EQ(obs_dc11_rx->BinaryMsgs().at(0), bin11);
+    EXPECT_EQ(obs_dc12_rx->BinaryMsgs().at(0), bin12);
+    EXPECT_GE(obs_dc11_tx->BufferedChanges(), 1u);
+
+    // Closing pc1_dc11 must prune it from pc1->GetDataChannels() without touching pc1_dc12.
+    pc1_dc11->Close();
+    ASSERT_TRUE(obs_dc11_tx->WaitState(DataChannelState::Closed, std::chrono::seconds(5)));
+    bool found_11 = false;
+    bool found_12 = false;
+    for (const auto& ch : pc1->GetDataChannels()) {
+        if (ch->Id() == 11) found_11 = true;
+        if (ch->Id() == 12 && ch->State() == DataChannelState::Open) found_12 = true;
+    }
+    EXPECT_FALSE(found_11);
+    EXPECT_TRUE(found_12);
+
+    client->Shutdown();
+}
+
+TEST(SdkIntegrationTest, DiagnosticsSnapshotPopulatesInboundOutboundVideoAudioCandidateTypesAndDcStats) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<Phase3LoopbackObserver>();
+    auto obs2 = std::make_shared<Phase3LoopbackObserver>();
+    auto rx_sink = std::make_shared<DecodedVideoRecorder>();
+    obs2->AttachRemoteVideoSink(rx_sink);
+
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto vsrc = client->CreateVideoSource({}).value();
+    auto vtrack = client->CreateVideoTrack("diag-v0", vsrc).value();
+    ASSERT_TRUE(pc1->AddTrack(vtrack, {"diag-stream"}).ok());
+
+    auto asrc = client->CreateAudioSource({.input_mode = AudioInputMode::ExternalPcm}).value();
+    auto atrack = client->CreateAudioTrack("diag-a0", asrc).value();
+    ASSERT_TRUE(pc1->AddTrack(atrack, {"diag-stream"}).ok());
+
+    auto dc = pc1->OpenDataChannel("diag-dc", DataChannelConfig{}).value();
+    ASSERT_TRUE(dc != nullptr);
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitRemoteTracks(1, std::chrono::seconds(5)));
+
+    auto frame_buf = VideoFrameBuffer::CreateI420(160, 120);
+    std::vector<int16_t> pcm(480, 1200);
+    for (int i = 1; i <= 40; ++i) {
+        std::memset(frame_buf->MutablePlaneY(), static_cast<uint8_t>((i * 19) % 240), 160 * 120);
+        ASSERT_TRUE(vsrc->PushFrame(frame_buf, static_cast<int64_t>(i) * 33'333).ok());
+        ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+        if (rx_sink->Count() >= 3) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_GE(rx_sink->Count(), 2);
+
+    std::promise<DiagnosticsSnapshot> tx_p;
+    auto tx_f = tx_p.get_future();
+    pc1->GetDiagnostics([&](const DiagnosticsSnapshot& d) { tx_p.set_value(d); });
+    ASSERT_EQ(tx_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const DiagnosticsSnapshot tx_diag = tx_f.get();
+
+    EXPECT_GT(tx_diag.timestamp_us, 0);
+    ASSERT_FALSE(tx_diag.outbound_video.empty());
+    EXPECT_GT(tx_diag.outbound_video[0].bytes_sent, 0u);
+    EXPECT_GT(tx_diag.outbound_video[0].frames_encoded, 0u);
+    EXPECT_FALSE(tx_diag.outbound_video[0].codec_name.empty());
+    EXPECT_GT(tx_diag.transport.total_bytes_sent, 0u);
+    EXPECT_EQ(tx_diag.transport.local_candidate_type, IceCandidateType::Host);
+    EXPECT_FALSE(tx_diag.data_channels.empty());
+    EXPECT_EQ(tx_diag.data_channels[0].label, "diag-dc");
+    EXPECT_EQ(tx_diag.data_channels[0].state, DataChannelState::Open);
+
+    std::promise<DiagnosticsSnapshot> rx_p;
+    auto rx_f = rx_p.get_future();
+    pc2->GetDiagnostics([&](const DiagnosticsSnapshot& d) { rx_p.set_value(d); });
+    ASSERT_EQ(rx_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const DiagnosticsSnapshot rx_diag = rx_f.get();
+    ASSERT_FALSE(rx_diag.inbound_video.empty());
+    EXPECT_GT(rx_diag.inbound_video[0].frames_decoded, 0u);
+    EXPECT_GT(rx_diag.inbound_video[0].bytes_received, 0u);
+    EXPECT_FALSE(rx_diag.inbound_video[0].codec_name.empty());
+
+    client->Shutdown();
+}
+
+TEST(SdkIntegrationTest, SetConfigurationAndRemoveTrackTriggerExpectedCallbacks) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<Phase3LoopbackObserver>();
+    auto obs2 = std::make_shared<Phase3LoopbackObserver>();
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto vsrc = client->CreateVideoSource({}).value();
+    auto vtrack = client->CreateVideoTrack("rem-v0", vsrc).value();
+    auto sender = pc1->AddTrack(vtrack, {"rem-s0"}).value();
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitRemoteTracks(1, std::chrono::seconds(5)));
+
+    // SetConfiguration validates and updates ICE config cleanly on active PC
+    // (updating ice_servers is valid post-SLD; mutating pool_size post-SLD is rejected by libwebrtc).
+    PeerConnectionConfig bad_cfg;
+    bad_cfg.ice_servers.push_back(IceServer{});
+    EXPECT_FALSE(pc1->SetConfiguration(bad_cfg).ok());
+
+    PeerConnectionConfig good_cfg;
+    good_cfg.ice_servers.push_back(IceServer{{"stun:stun.l.google.com:19302"}, "", ""});
+    const Error cfg_err = pc1->SetConfiguration(good_cfg);
+    EXPECT_TRUE(cfg_err.ok()) << cfg_err.message;
+
+    // Removing the local sender track and renegotiating fires OnRemoveTrack on the remote PC.
+    ASSERT_TRUE(pc1->RemoveTrack(sender).ok());
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    EXPECT_TRUE(obs2->WaitRemovedTracks(1, std::chrono::seconds(5)));
+
+    client->Shutdown();
+}
+
 }  // namespace

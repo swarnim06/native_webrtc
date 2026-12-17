@@ -66,17 +66,11 @@ uint64_t AudioSource::DeliveredSamples() const noexcept {
                : 0;
 }
 
-::webrtc::AudioSourceInterface* AudioSource::NativeAudioSourceHandle() const noexcept {
-    return (impl_ && impl_->native_source_)
-               ? internal::NativeAudioSource_Raw(impl_->native_source_)
-               : nullptr;
-}
-
-internal::RoccNativeAudioSource* AudioSource::NativeBridgeHandle() const noexcept {
-    return impl_ ? impl_->native_source_ : nullptr;
-}
-
 namespace internal {
+
+RoccNativeAudioSource* NativeHandleAccess::Source(const AudioSource& source) noexcept {
+    return source.impl_ ? source.impl_->native_source_ : nullptr;
+}
 
 Result<std::shared_ptr<AudioSource>> CreateAudioSourceInstance(RoccNativeFactory* factory,
                                                              const AudioSourceConfig& config) {

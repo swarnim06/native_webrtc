@@ -13,13 +13,12 @@
 namespace rocc::webrtc::internal {
 
 struct FactoryResourceRegistry;
+struct NativeDcRegistry;
+struct NativeDcSharedState;
 
 class NativeObserverBridge final : public ::webrtc::PeerConnectionObserver,
                                    public std::enable_shared_from_this<NativeObserverBridge> {
 public:
-    using DataChannelRegisterFn =
-        std::function<void(const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>&)>;
-
     NativeObserverBridge(NativePcCallbacks callbacks,
                          ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory,
                          std::shared_ptr<FactoryResourceRegistry> registry,
@@ -28,10 +27,12 @@ public:
 
     void MarkClosed();
     void ReleaseFactory();
-    void SetDataChannelRegistrar(DataChannelRegisterFn fn);
+    void SetDcRegistry(std::weak_ptr<NativeDcRegistry> dc_registry);
     [[nodiscard]] bool IsClosed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
-    void AttachDataChannel(const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>& channel);
+    std::shared_ptr<NativeDcSharedState> AttachDataChannel(
+        const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>& channel,
+        std::shared_ptr<NativeDcSharedState> state = nullptr);
     void DetachAllDataChannels();
 
     // ::webrtc::PeerConnectionObserver overrides
@@ -47,7 +48,13 @@ public:
     void OnIceGatheringChange(
         ::webrtc::PeerConnectionInterface::IceGatheringState new_state) override;
     void OnIceCandidate(const ::webrtc::IceCandidate* candidate) override;
+    void OnIceCandidateError(const std::string& address,
+                             int port,
+                             const std::string& url,
+                             int error_code,
+                             const std::string& error_text) override;
     void OnTrack(::webrtc::scoped_refptr<::webrtc::RtpTransceiverInterface> transceiver) override;
+    void OnRemoveTrack(::webrtc::scoped_refptr<::webrtc::RtpReceiverInterface> receiver) override;
 
 private:
     class DcBridge;
@@ -59,9 +66,10 @@ private:
     std::atomic<bool> closed_{false};
 
     mutable std::mutex dc_mutex_;
-    DataChannelRegisterFn dc_registrar_;
+    std::weak_ptr<NativeDcRegistry> dc_registry_weak_;
     struct DcEntry {
         ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> channel;
+        std::shared_ptr<NativeDcSharedState> state;
         std::unique_ptr<DcBridge> observer;
     };
     std::vector<DcEntry> data_channels_;

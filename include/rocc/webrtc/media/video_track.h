@@ -12,14 +12,10 @@
 #include <memory>
 #include <string>
 
-namespace webrtc {
-class VideoTrackInterface;
-}  // namespace webrtc
-
 namespace rocc::webrtc {
 
 namespace internal {
-struct RoccNativeTrack;
+struct NativeHandleAccess;
 }  // namespace internal
 
 enum class VideoContentHint {
@@ -66,11 +62,8 @@ public:
     void RemoveSink(const std::shared_ptr<VideoSink>& sink);
     void ClearSinks();
 
-    [[nodiscard]] ::webrtc::MediaStreamTrackInterface* NativeTrackHandle() const noexcept override;
-    [[nodiscard]] ::webrtc::VideoTrackInterface* NativeVideoTrackHandle() const noexcept;
-    [[nodiscard]] internal::RoccNativeTrack* NativeBridgeHandle() const noexcept;
-
 private:
+    friend struct internal::NativeHandleAccess;
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4251)

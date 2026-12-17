@@ -494,4 +494,96 @@ TEST(MediaApiTest, LazyNativeSinkAndSharedBufferAndAudioVolumeWork) {
     client->Shutdown();
 }
 
+TEST(MediaApiTest, GetSenderAndReceiverCapabilitiesReturnVideoAndAudioCodecs) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto video_tx = client->GetSenderCapabilities(MediaKind::Video);
+    ASSERT_TRUE(video_tx.ok()) << video_tx.error().message;
+    ASSERT_FALSE(video_tx.value().empty());
+    bool found_video = false;
+    for (const auto& c : video_tx.value()) {
+        EXPECT_FALSE(c.mime_type.empty());
+        if (c.mime_type.find("H264") != std::string::npos ||
+            c.mime_type.find("VP8") != std::string::npos ||
+            c.mime_type.find("VP9") != std::string::npos) {
+            EXPECT_GT(c.clock_rate, 0);
+            found_video = true;
+        }
+    }
+    EXPECT_TRUE(found_video);
+
+    auto audio_rx = client->GetReceiverCapabilities(MediaKind::Audio);
+    ASSERT_TRUE(audio_rx.ok()) << audio_rx.error().message;
+    ASSERT_FALSE(audio_rx.value().empty());
+    bool found_opus = false;
+    for (const auto& c : audio_rx.value()) {
+        if (c.mime_type.find("opus") != std::string::npos ||
+            c.mime_type.find("OPUS") != std::string::npos) {
+            EXPECT_GT(c.clock_rate, 0);
+            found_opus = true;
+        }
+    }
+    EXPECT_TRUE(found_opus);
+
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, SetEncodingConfigRejectsInvalidBitrateAndScaleOnAllPlatforms) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto pc = client->CreatePeerConnection(PeerConnectionConfig{}, nullptr).value();
+    auto vsrc = client->CreateVideoSource({}).value();
+    auto vtrack = client->CreateVideoTrack("enc-v0", vsrc).value();
+    auto sender = pc->AddTrack(vtrack, {"enc-s0"}).value();
+
+    RtpEncodingConfig bad_bitrate{};
+    bad_bitrate.min_bitrate_bps = 1'500'000;
+    bad_bitrate.max_bitrate_bps = 500'000;
+    EXPECT_FALSE(sender->SetEncodingConfig(bad_bitrate).ok());
+
+    RtpEncodingConfig bad_scale{};
+    bad_scale.scale_resolution_down_by = 0.5;
+    EXPECT_FALSE(sender->SetEncodingConfig(bad_scale).ok());
+
+    RtpEncodingConfig valid_enc{};
+    valid_enc.min_bitrate_bps = 150'000;
+    valid_enc.max_bitrate_bps = 1'500'000;
+    valid_enc.max_framerate = 30.0;
+    valid_enc.scale_resolution_down_by = 2.0;
+    const Error ok_err = sender->SetEncodingConfig(valid_enc);
+    EXPECT_TRUE(ok_err.ok()) << ok_err.message;
+
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, GetStatsSummaryAndDiagnosticsInvokeCallbackEvenWhenClosed) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto pc = client->CreatePeerConnection(PeerConnectionConfig{}, nullptr).value();
+    pc->Close();
+
+    std::promise<PeerStatsSummary> summary_p;
+    auto summary_f = summary_p.get_future();
+    pc->GetStatsSummary([&](const PeerStatsSummary& s) { summary_p.set_value(s); });
+    ASSERT_EQ(summary_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    (void)summary_f.get();
+
+    std::promise<DiagnosticsSnapshot> diag_p;
+    auto diag_f = diag_p.get_future();
+    pc->GetDiagnostics([&](const DiagnosticsSnapshot& d) { diag_p.set_value(d); });
+    ASSERT_EQ(diag_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    (void)diag_f.get();
+
+    client->Shutdown();
+}
+
 }  // namespace

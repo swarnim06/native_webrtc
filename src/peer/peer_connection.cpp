@@ -44,28 +44,120 @@ struct PendingStatsCtx {
     StatsSummaryCallback cb;
 };
 
+struct PendingDiagnosticsCtx {
+    std::weak_ptr<ObserverState> state;
+    DiagnosticsCallback cb;
+};
+
 void HandleNativeStatsSummary(void* raw_ctx, const internal::NativeStatsSummary* stats) {
     std::unique_ptr<PendingStatsCtx> ctx(static_cast<PendingStatsCtx*>(raw_ctx));
-    auto state = ctx->state.lock();
-    if (!state || state->closed.load(std::memory_order_acquire) || !ctx->cb || !stats) return;
+    if (!ctx || !ctx->cb) return;
     PeerStatsSummary out;
-    out.bytes_sent = stats->bytes_sent;
-    out.frames_encoded = stats->frames_encoded;
-    out.frames_per_second = stats->frames_per_second;
-    out.frame_width = stats->frame_width;
-    out.frame_height = stats->frame_height;
-    out.quality_limitation_reason =
-        stats->quality_limitation_reason ? stats->quality_limitation_reason : "";
-    out.encoder_implementation =
-        stats->encoder_implementation ? stats->encoder_implementation : "";
-    out.is_hardware_encoder = stats->is_hardware_encoder;
-    out.current_rtt_ms = stats->current_rtt_ms;
-    out.available_outgoing_bitrate_bps = stats->available_outgoing_bitrate_bps;
-    out.packets_lost = stats->packets_lost;
-    out.audio_bytes_sent = stats->audio_bytes_sent;
-    out.audio_packets_sent = stats->audio_packets_sent;
-    out.audio_bytes_received = stats->audio_bytes_received;
-    out.audio_packets_received = stats->audio_packets_received;
+    auto state = ctx->state.lock();
+    if (state && !state->closed.load(std::memory_order_acquire) && stats) {
+        out.bytes_sent = stats->bytes_sent;
+        out.frames_encoded = stats->frames_encoded;
+        out.frames_per_second = stats->frames_per_second;
+        out.frame_width = stats->frame_width;
+        out.frame_height = stats->frame_height;
+        out.quality_limitation_reason =
+            stats->quality_limitation_reason ? stats->quality_limitation_reason : "";
+        out.encoder_implementation =
+            stats->encoder_implementation ? stats->encoder_implementation : "";
+        out.is_hardware_encoder = stats->is_hardware_encoder;
+        out.current_rtt_ms = stats->current_rtt_ms;
+        out.available_outgoing_bitrate_bps = stats->available_outgoing_bitrate_bps;
+        out.packets_lost = stats->packets_lost;
+        out.audio_bytes_sent = stats->audio_bytes_sent;
+        out.audio_packets_sent = stats->audio_packets_sent;
+        out.audio_bytes_received = stats->audio_bytes_received;
+        out.audio_packets_received = stats->audio_packets_received;
+    }
+    ctx->cb(out);
+}
+
+void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSnapshot* snap) {
+    std::unique_ptr<PendingDiagnosticsCtx> ctx(static_cast<PendingDiagnosticsCtx*>(raw_ctx));
+    if (!ctx || !ctx->cb) return;
+    DiagnosticsSnapshot out;
+    auto state = ctx->state.lock();
+    if (state && !state->closed.load(std::memory_order_acquire) && snap) {
+        out.timestamp_us = snap->timestamp_us;
+        out.outbound_video.reserve(snap->outbound_video_count);
+        for (size_t i = 0; i < snap->outbound_video_count; ++i) {
+            const auto& s = snap->outbound_video[i];
+            OutboundVideoTrackStats item;
+            item.track_id = s.track_id ? s.track_id : "";
+            item.mid = s.mid ? s.mid : "";
+            item.ssrc = s.ssrc;
+            item.bytes_sent = s.bytes_sent;
+            item.packets_sent = s.packets_sent;
+            item.frames_encoded = s.frames_encoded;
+            item.frames_per_second = s.frames_per_second;
+            item.frame_width = s.frame_width;
+            item.frame_height = s.frame_height;
+            item.encoder_implementation = s.encoder_implementation ? s.encoder_implementation : "";
+            item.is_hardware_encoder = s.is_hardware_encoder;
+            item.codec_name = s.codec_name ? s.codec_name : "";
+            item.quality_limitation_reason =
+                s.quality_limitation_reason ? s.quality_limitation_reason : "";
+            item.packets_lost = s.packets_lost;
+            item.target_bitrate_bps = s.target_bitrate_bps;
+            out.outbound_video.push_back(std::move(item));
+        }
+        out.inbound_video.reserve(snap->inbound_video_count);
+        for (size_t i = 0; i < snap->inbound_video_count; ++i) {
+            const auto& s = snap->inbound_video[i];
+            InboundVideoTrackStats item;
+            item.track_id = s.track_id ? s.track_id : "";
+            item.mid = s.mid ? s.mid : "";
+            item.ssrc = s.ssrc;
+            item.bytes_received = s.bytes_received;
+            item.packets_received = s.packets_received;
+            item.packets_lost = s.packets_lost;
+            item.frames_decoded = s.frames_decoded;
+            item.frames_dropped = s.frames_dropped;
+            item.frames_per_second = s.frames_per_second;
+            item.frame_width = s.frame_width;
+            item.frame_height = s.frame_height;
+            item.jitter_ms = s.jitter_ms;
+            item.freeze_count = s.freeze_count;
+            item.total_freezes_duration_sec = s.total_freezes_duration_sec;
+            item.decoder_implementation = s.decoder_implementation ? s.decoder_implementation : "";
+            item.codec_name = s.codec_name ? s.codec_name : "";
+            out.inbound_video.push_back(std::move(item));
+        }
+        out.audio.bytes_sent = snap->audio_bytes_sent;
+        out.audio.packets_sent = snap->audio_packets_sent;
+        out.audio.bytes_received = snap->audio_bytes_received;
+        out.audio.packets_received = snap->audio_packets_received;
+        out.audio.packets_lost = snap->audio_packets_lost;
+        out.audio.jitter_ms = snap->audio_jitter_ms;
+        out.audio.input_audio_level = snap->input_audio_level;
+        out.audio.output_audio_level = snap->output_audio_level;
+
+        out.transport.local_candidate_type = static_cast<IceCandidateType>(snap->local_candidate_type);
+        out.transport.remote_candidate_type = static_cast<IceCandidateType>(snap->remote_candidate_type);
+        out.transport.local_protocol = snap->local_protocol ? snap->local_protocol : "";
+        out.transport.current_rtt_ms = snap->current_rtt_ms;
+        out.transport.available_outgoing_bitrate_bps = snap->available_outgoing_bitrate_bps;
+        out.transport.total_bytes_sent = snap->total_bytes_sent;
+        out.transport.total_bytes_received = snap->total_bytes_received;
+
+        out.data_channels.reserve(snap->data_channel_count);
+        for (size_t i = 0; i < snap->data_channel_count; ++i) {
+            const auto& d = snap->data_channels[i];
+            DataChannelStatsEntry entry;
+            entry.label = d.label ? d.label : "";
+            entry.id = d.id;
+            entry.state = static_cast<DataChannelState>(d.state);
+            entry.messages_sent = d.messages_sent;
+            entry.bytes_sent = d.bytes_sent;
+            entry.messages_received = d.messages_received;
+            entry.bytes_received = d.bytes_received;
+            out.data_channels.push_back(std::move(entry));
+        }
+    }
     ctx->cb(out);
 }
 
@@ -145,6 +237,23 @@ void OnNativeIceCandidate(void* user_data, const char* mid, int mline, const cha
     }
 }
 
+void OnNativeIceCandidateError(void* user_data,
+                               const char* address,
+                               int port,
+                               const char* url,
+                               int error_code,
+                               const char* error_text) {
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
+    if (auto obs = state->LockObserver()) {
+        obs->OnIceCandidateError(address ? address : "",
+                                 port,
+                                 url ? url : "",
+                                 error_code,
+                                 error_text ? error_text : "");
+    }
+}
+
 void OnNativeRenegotiationNeeded(void* user_data) {
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
@@ -176,6 +285,47 @@ void OnNativeTrack(void* user_data,
     info.receiver = internal::WrapNativeReceiver(receiver);
     info.transceiver = internal::WrapNativeTransceiver(transceiver);
     obs->OnTrack(info);
+}
+
+void OnNativeRemoveTrack(void* user_data, internal::RoccNativeReceiver* receiver) {
+    auto* state = UnwrapObserverState(user_data);
+    auto obs = state ? state->LockObserver() : nullptr;
+    if (!obs) {
+        if (receiver) internal::NativeReceiver_Destroy(receiver);
+        return;
+    }
+    obs->OnRemoveTrack(internal::WrapNativeReceiver(receiver));
+}
+
+struct PcConfigStorage {
+    std::vector<std::vector<const char*>> url_ptrs;
+    std::vector<internal::NativeIceServerSpec> server_specs;
+    internal::NativePcConfig native_cfg;
+};
+
+PcConfigStorage BuildNativePcConfigStorage(const PeerConnectionConfig& config) {
+    PcConfigStorage out;
+    out.url_ptrs.resize(config.ice_servers.size());
+    out.server_specs.resize(config.ice_servers.size());
+    for (size_t i = 0; i < config.ice_servers.size(); ++i) {
+        for (const auto& u : config.ice_servers[i].urls) {
+            out.url_ptrs[i].push_back(u.c_str());
+        }
+        out.server_specs[i].urls =
+            out.url_ptrs[i].empty() ? nullptr : out.url_ptrs[i].data();
+        out.server_specs[i].url_count = out.url_ptrs[i].size();
+        out.server_specs[i].username = config.ice_servers[i].username.c_str();
+        out.server_specs[i].credential = config.ice_servers[i].credential.c_str();
+    }
+    out.native_cfg.servers =
+        out.server_specs.empty() ? nullptr : out.server_specs.data();
+    out.native_cfg.server_count = out.server_specs.size();
+    out.native_cfg.ice_transport_policy =
+        static_cast<int>(config.network.ice_transport_policy);
+    out.native_cfg.bundle_policy = static_cast<int>(config.network.bundle_policy);
+    out.native_cfg.rtcp_mux_policy = static_cast<int>(config.network.rtcp_mux_policy);
+    out.native_cfg.ice_candidate_pool_size = config.network.ice_candidate_pool_size;
+    return out;
 }
 
 struct TransceiverInitStorage {
@@ -210,6 +360,16 @@ void CollectWrappedItem(void* ctx, NativeT* native_item) {
     static_cast<std::vector<WrapperT>*>(ctx)->push_back(WrapFn(native_item));
 }
 
+void OnNativeDataChannel(void* user_data, internal::RoccNativeDataChannel* channel) {
+    auto* state = UnwrapObserverState(user_data);
+    auto obs = state ? state->LockObserver() : nullptr;
+    if (!obs) {
+        if (channel) internal::NativeDataChannel_Destroy(channel);
+        return;
+    }
+    obs->OnDataChannel(internal::WrapNativeDataChannel(channel));
+}
+
 void OnNativeDcState(void* user_data, const char* label, bool is_open) {
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
@@ -223,6 +383,35 @@ void OnNativeDcMessage(void* user_data, const char* label, const char* data, siz
     if (!state) return;
     if (auto obs = state->LockObserver()) {
         obs->OnDataChannelMessage(label ? label : "", std::string(data ? data : "", len));
+    }
+}
+
+void OnNativeDcData(void* user_data,
+                    int channel_id,
+                    const char* label,
+                    const uint8_t* data,
+                    size_t len,
+                    bool binary) {
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
+    if (auto obs = state->LockObserver()) {
+        std::vector<uint8_t> payload;
+        if (data && len > 0) {
+            payload.assign(data, data + len);
+        }
+        obs->OnDataChannelData(channel_id, label ? label : "", payload, binary);
+    }
+}
+
+void OnNativeDcBufferedAmount(void* user_data,
+                              int channel_id,
+                              const char* label,
+                              uint64_t previous_amount) {
+    auto* state = UnwrapObserverState(user_data);
+    if (!state) return;
+    if (auto obs = state->LockObserver()) {
+        obs->OnDataChannelBufferedAmountChanged(
+            channel_id, label ? label : "", previous_amount);
     }
 }
 
@@ -276,38 +465,25 @@ Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
     cbs.on_ice_gathering_state = &OnNativeIceGatheringState;
     cbs.on_connection_state = &OnNativeConnectionState;
     cbs.on_ice_candidate = &OnNativeIceCandidate;
+    cbs.on_ice_candidate_error = &OnNativeIceCandidateError;
     cbs.on_renegotiation_needed = &OnNativeRenegotiationNeeded;
     cbs.on_track = &OnNativeTrack;
+    cbs.on_remove_track = &OnNativeRemoveTrack;
+    cbs.on_data_channel = &OnNativeDataChannel;
     cbs.on_dc_state = &OnNativeDcState;
     cbs.on_dc_message = &OnNativeDcMessage;
+    cbs.on_dc_data = &OnNativeDcData;
+    cbs.on_dc_buffered_amount = &OnNativeDcBufferedAmount;
 
-    std::vector<std::vector<const char*>> url_ptrs(config.ice_servers.size());
-    std::vector<internal::NativeIceServerSpec> server_specs(config.ice_servers.size());
-    for (size_t i = 0; i < config.ice_servers.size(); ++i) {
-        for (const auto& u : config.ice_servers[i].urls) {
-            url_ptrs[i].push_back(u.c_str());
-        }
-        server_specs[i].urls = url_ptrs[i].empty() ? nullptr : url_ptrs[i].data();
-        server_specs[i].url_count = url_ptrs[i].size();
-        server_specs[i].username = config.ice_servers[i].username.c_str();
-        server_specs[i].credential = config.ice_servers[i].credential.c_str();
-    }
-
-    internal::NativePcConfig native_cfg;
-    native_cfg.servers = server_specs.empty() ? nullptr : server_specs.data();
-    native_cfg.server_count = server_specs.size();
-    native_cfg.ice_transport_policy = static_cast<int>(config.network.ice_transport_policy);
-    native_cfg.bundle_policy = static_cast<int>(config.network.bundle_policy);
-    native_cfg.rtcp_mux_policy = static_cast<int>(config.network.rtcp_mux_policy);
-    native_cfg.ice_candidate_pool_size = config.network.ice_candidate_pool_size;
+    const PcConfigStorage cfg_storage = BuildNativePcConfigStorage(config);
 
     int err_code = 0;
     char err_buf[512] = {0};
     // NativePc_Create unconditionally takes ownership of cbs.user_data (freeing via
     // release_user_data on every failure or destroy path) so we release unique_ptr ownership here.
     (void)state_holder.release();
-    internal::RoccNativePc* native_pc =
-        internal::NativePc_Create(factory, &native_cfg, &cbs, &err_code, err_buf, sizeof(err_buf));
+    internal::RoccNativePc* native_pc = internal::NativePc_Create(
+        factory, &cfg_storage.native_cfg, &cbs, &err_code, err_buf, sizeof(err_buf));
     if (!native_pc) {
         return Result<std::shared_ptr<PeerConnection>>::Err(
             static_cast<ErrorCode>(err_code ? err_code : static_cast<int>(ErrorCode::OperationFailed)),
@@ -397,6 +573,17 @@ Error PeerConnection::RestartIce() {
     return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
 }
 
+Error PeerConnection::SetConfiguration(const PeerConnectionConfig& config) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Error::Make(ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    const PcConfigStorage cfg_storage = BuildNativePcConfigStorage(config);
+    char err_buf[512] = {0};
+    const int code = internal::NativePc_SetConfiguration(
+        impl_->native_pc_, &cfg_storage.native_cfg, err_buf, sizeof(err_buf));
+    return internal::CodeToError(code, err_buf);
+}
+
 Result<std::shared_ptr<RtpSender>> PeerConnection::AddTrack(
     const std::shared_ptr<MediaTrack>& track,
     const std::vector<std::string>& stream_ids) {
@@ -436,12 +623,16 @@ Error PeerConnection::RemoveTrack(const std::shared_ptr<RtpSender>& sender) {
     if (IsClosed() || !impl_->native_pc_) {
         return Error::Make(ErrorCode::InvalidState, "PeerConnection is closed");
     }
-    if (!sender || !sender->NativeBridgeHandle()) {
+    if (!sender) {
+        return Error::Make(ErrorCode::InvalidArgument, "RtpSender cannot be null");
+    }
+    auto* native_sender = internal::NativeHandleAccess::Sender(*sender);
+    if (!native_sender) {
         return Error::Make(ErrorCode::InvalidArgument, "RtpSender cannot be null");
     }
     char err_buf[512] = {0};
     const int code = internal::NativePc_RemoveTrack(
-        impl_->native_pc_, sender->NativeBridgeHandle(), err_buf, sizeof(err_buf));
+        impl_->native_pc_, native_sender, err_buf, sizeof(err_buf));
     return internal::CodeToError(code, err_buf);
 }
 
@@ -541,25 +732,69 @@ std::vector<std::shared_ptr<RtpTransceiver>> PeerConnection::GetTransceivers() c
     return out;
 }
 
+Result<std::shared_ptr<DataChannel>> PeerConnection::OpenDataChannel(
+    const std::string& label,
+    const DataChannelConfig& config) {
+    if (IsClosed() || !impl_->native_pc_) {
+        return Result<std::shared_ptr<DataChannel>>::Err(
+            ErrorCode::InvalidState, "PeerConnection is closed");
+    }
+    int err_code = 0;
+    char err_buf[512] = {0};
+    auto* native_dc = internal::NativePc_OpenDataChannel(
+        impl_->native_pc_,
+        label.c_str(),
+        config.ordered,
+        config.negotiated,
+        config.id,
+        config.max_retransmits.value_or(0),
+        config.max_retransmits.has_value(),
+        config.max_packet_life_time_ms.value_or(0),
+        config.max_packet_life_time_ms.has_value(),
+        config.protocol.c_str(),
+        &err_code,
+        err_buf,
+        sizeof(err_buf));
+    if (!native_dc) {
+        return Result<std::shared_ptr<DataChannel>>::Err(
+            err_code == 0 ? ErrorCode::OperationFailed : static_cast<ErrorCode>(err_code),
+            err_buf[0] != '\0' ? err_buf : "OpenDataChannel failed");
+    }
+    return Result<std::shared_ptr<DataChannel>>::Ok(
+        internal::WrapNativeDataChannel(native_dc));
+}
+
 Error PeerConnection::CreateDataChannel(const std::string& label, bool ordered) {
     return CreateDataChannel(label, DataChannelConfig{.ordered = ordered});
 }
 
 Error PeerConnection::CreateDataChannel(const std::string& label,
                                         const DataChannelConfig& config) {
+    auto res = OpenDataChannel(label, config);
+    return res.ok() ? Error::Ok() : res.error();
+}
+
+std::vector<std::shared_ptr<DataChannel>> PeerConnection::GetDataChannels() const {
+    std::vector<std::shared_ptr<DataChannel>> out;
+    if (!IsClosed() && impl_->native_pc_) {
+        internal::NativePc_ForEachDataChannel(
+            impl_->native_pc_,
+            &CollectWrappedItem<internal::RoccNativeDataChannel,
+                                std::shared_ptr<DataChannel>,
+                                &internal::WrapNativeDataChannel>,
+            &out);
+    }
+    return out;
+}
+
+Error PeerConnection::CloseDataChannel(const std::string& label) {
     if (IsClosed() || !impl_->native_pc_) {
         return Error::Make(ErrorCode::InvalidState, "PeerConnection is closed");
     }
     char err_buf[512] = {0};
-    const int code = internal::NativePc_CreateDataChannelWithConfig(
-        impl_->native_pc_,
-        label.c_str(),
-        config.ordered,
-        config.negotiated,
-        config.id,
-        err_buf,
-        sizeof(err_buf));
-    return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
+    const int code = internal::NativePc_CloseDataChannel(
+        impl_->native_pc_, label.c_str(), err_buf, sizeof(err_buf));
+    return internal::CodeToError(code, err_buf);
 }
 
 Error PeerConnection::SendData(const std::string& label,
@@ -592,6 +827,17 @@ void PeerConnection::GetStatsSummary(StatsSummaryCallback callback) {
     internal::NativePc_GetStatsSummary(impl_->native_pc_, &HandleNativeStatsSummary, ctx);
 }
 
+void PeerConnection::GetDiagnostics(DiagnosticsCallback callback) {
+    if (IsClosed() || !impl_->native_pc_) {
+        if (callback) {
+            callback(DiagnosticsSnapshot{});
+        }
+        return;
+    }
+    auto* ctx = new PendingDiagnosticsCtx{impl_->state_, std::move(callback)};
+    internal::NativePc_GetDiagnostics(impl_->native_pc_, &HandleNativeDiagnostics, ctx);
+}
+
 void PeerConnection::Close() {
     impl_->Close();
 }
@@ -616,8 +862,12 @@ bool PeerConnection::IsClosed() const noexcept {
     return impl_->state_->closed.load(std::memory_order_acquire);
 }
 
-::webrtc::PeerConnectionInterface* PeerConnection::NativeHandle() const noexcept {
-    return internal::NativePc_Raw(impl_->native_pc_);
+namespace internal {
+
+RoccNativePc* NativeHandleAccess::Peer(const PeerConnection& pc) noexcept {
+    return pc.impl_ ? pc.impl_->native_pc_ : nullptr;
 }
+
+}  // namespace internal
 
 }  // namespace rocc::webrtc

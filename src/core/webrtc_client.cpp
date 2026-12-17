@@ -1,6 +1,7 @@
 #include "rocc/webrtc/webrtc_client.h"
 #include "adapters/libwebrtc/native_bridge.h"
 #include "common/logger.h"
+#include "core/native_access_internal.h"
 #include "media/media_internal.h"
 
 #include <algorithm>
@@ -254,6 +255,40 @@ public:
         return code == 0 ? Error::Ok() : Error::Make(static_cast<ErrorCode>(code), err_buf);
     }
 
+    Result<std::vector<RtpCodecCapabilityInfo>> GetRtpCapabilities(bool sender, MediaKind kind) const {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<std::vector<RtpCodecCapabilityInfo>>::Err(
+                ErrorCode::NotInitialized,
+                "WebRtcClient must be initialized before querying RTP capabilities");
+        }
+        std::vector<RtpCodecCapabilityInfo> out;
+        auto collect = [](void* ctx,
+                          const char* name,
+                          const char* mime_type,
+                          int clock_rate,
+                          int channels,
+                          const char* fmtp) {
+            auto* list = static_cast<std::vector<RtpCodecCapabilityInfo>*>(ctx);
+            RtpCodecCapabilityInfo info;
+            info.name = name ? name : "";
+            info.mime_type = mime_type ? mime_type : "";
+            info.clock_rate = clock_rate;
+            info.channels = channels;
+            info.sdp_fmtp_line = fmtp ? fmtp : "";
+            list->push_back(std::move(info));
+        };
+        char err_buf[512] = {0};
+        const int code = internal::NativeFactory_GetRtpCapabilities(
+            native_factory, sender, static_cast<int>(kind), collect, &out, err_buf, sizeof(err_buf));
+        if (code != 0) {
+            return Result<std::vector<RtpCodecCapabilityInfo>>::Err(
+                static_cast<ErrorCode>(code),
+                err_buf[0] != '\0' ? err_buf : "Failed to query RTP capabilities");
+        }
+        return Result<std::vector<RtpCodecCapabilityInfo>>::Ok(std::move(out));
+    }
+
     bool IsInitialized() const noexcept {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         return native_factory != nullptr && !shutting_down.load(std::memory_order_acquire);
@@ -351,6 +386,16 @@ Error WebRtcClient::SetUseExternalAudioInput(bool external_only) {
     return impl_->SetUseExternalAudioInput(external_only);
 }
 
+Result<std::vector<RtpCodecCapabilityInfo>> WebRtcClient::GetSenderCapabilities(
+    MediaKind kind) const {
+    return impl_->GetRtpCapabilities(true, kind);
+}
+
+Result<std::vector<RtpCodecCapabilityInfo>> WebRtcClient::GetReceiverCapabilities(
+    MediaKind kind) const {
+    return impl_->GetRtpCapabilities(false, kind);
+}
+
 bool WebRtcClient::IsInitialized() const noexcept {
     return impl_->IsInitialized();
 }
@@ -359,8 +404,11 @@ size_t WebRtcClient::ActivePeerConnectionCount() const noexcept {
     return impl_->ActivePeerConnectionCount();
 }
 
-::webrtc::PeerConnectionFactoryInterface* WebRtcClient::NativeFactoryHandle() const noexcept {
-    return impl_->NativeFactoryHandle();
+namespace internal {
+::webrtc::PeerConnectionFactoryInterface* NativeHandleAccess::RawFactory(
+    const WebRtcClient& client) noexcept {
+    return client.impl_ ? client.impl_->NativeFactoryHandle() : nullptr;
 }
+}  // namespace internal
 
 }  // namespace rocc::webrtc
