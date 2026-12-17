@@ -2,11 +2,13 @@
 
 #ifdef __APPLE__
 
+#include "api/video/video_frame_buffer.h"
 #include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder_factory.h"
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 namespace webrtc {
 class RtpSenderInterface;
@@ -56,6 +58,42 @@ int MacForEachRtpCapability(void* objc_factory,
                             void* ctx,
                             char* err_buf,
                             size_t err_cap);
+
+bool MacInspectAndRetainCvPixelBuffer(void* cv_pixel_buffer,
+                                      int* out_width,
+                                      int* out_height,
+                                      int* out_pixel_format,
+                                      void** out_retained_handle);
+void MacReleaseCvPixelBuffer(void* handle, void* ctx);
+
+::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> MacWrapCvPixelBuffer(
+    void* cv_pixel_buffer,
+    int adapted_width,
+    int adapted_height,
+    int crop_width,
+    int crop_height,
+    int crop_x,
+    int crop_y);
+
+bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
+                                void* dst_nv12_y,
+                                int dst_nv12_sy,
+                                void* dst_nv12_uv,
+                                int dst_nv12_suv,
+                                void* dst_bgra,
+                                int dst_bgra_stride,
+                                int* out_is_nv12,
+                                int* out_width,
+                                int* out_height);
+
+void MacProbeHardwareCodecSupport(void* objc_factory,
+                                  bool* h264_enc,
+                                  bool* h264_dec,
+                                  bool* h265_enc,
+                                  bool* h265_dec,
+                                  bool* av1_enc,
+                                  bool* av1_dec,
+                                  std::string& adapter_out);
 
 }  // namespace rocc::webrtc::internal
 

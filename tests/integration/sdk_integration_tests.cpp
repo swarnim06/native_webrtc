@@ -6,11 +6,25 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+#endif
 
 namespace {
 
@@ -1365,5 +1379,185 @@ TEST(SdkIntegrationTest, SetConfigurationAndRemoveTrackTriggerExpectedCallbacks)
 
     client->Shutdown();
 }
+
+#ifdef __APPLE__
+TEST(SdkIntegrationTest, CvPixelBufferZeroCopyLoopbackUsesVideoToolbox) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    cfg.prefer_hardware_codecs = true;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<LoopbackObserver>();
+    auto obs2 = std::make_shared<LoopbackObserver>();
+    auto rx_sink = std::make_shared<DecodedVideoRecorder>();
+    obs2->AttachRemoteVideoSink(rx_sink);
+
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = true}).value();
+    auto vtrack = client->CreateVideoTrack("gpu-mac-v0", vsrc).value();
+    ASSERT_TRUE(pc1->AddTrack(vtrack, {"gpu-stream"}).ok());
+
+    auto transceivers = pc1->GetTransceivers();
+    ASSERT_FALSE(transceivers.empty());
+    ASSERT_TRUE(transceivers[0]->SetCodecPreferences({"H264"}).ok());
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitRemoteTracks(1, std::chrono::seconds(5)));
+
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef iosurface_props = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, iosurface_props);
+    CFRelease(iosurface_props);
+
+    CVPixelBufferRef px = nullptr;
+    ASSERT_EQ(CVPixelBufferCreate(
+                  kCFAllocatorDefault,
+                  320,
+                  180,
+                  kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                  attrs,
+                  &px),
+              kCVReturnSuccess);
+    CFRelease(attrs);
+    ASSERT_NE(px, nullptr);
+
+    ASSERT_EQ(CVPixelBufferLockBaseAddress(px, 0), kCVReturnSuccess);
+    auto* y_dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 0));
+    const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(px, 0);
+    auto* uv_dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 1));
+    const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(px, 1);
+    for (int r = 0; r < 180; ++r) {
+        std::memset(y_dst + static_cast<size_t>(r) * y_stride, 96, 320);
+    }
+    for (int r = 0; r < 90; ++r) {
+        std::memset(uv_dst + static_cast<size_t>(r) * uv_stride, 128, 320);
+    }
+    CVPixelBufferUnlockBaseAddress(px, 0);
+
+    auto gpu_buf = VideoFrameBuffer::FromCvPixelBuffer(px);
+    // Drop caller's reference immediately to prove VideoFrameBuffer owns its own CFRetain.
+    CVPixelBufferRelease(px);
+    ASSERT_NE(gpu_buf, nullptr);
+    EXPECT_EQ(gpu_buf->native_type(), NativeBufferType::CvPixelBuffer);
+    EXPECT_EQ(gpu_buf->width(), 320);
+    EXPECT_EQ(gpu_buf->height(), 180);
+
+    for (int i = 1; i <= 40; ++i) {
+        ASSERT_TRUE(vsrc->PushFrame(gpu_buf, static_cast<int64_t>(i) * 33'333).ok());
+        if (rx_sink->Count() >= 3) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    EXPECT_GE(rx_sink->Count(), 2);
+    EXPECT_EQ(rx_sink->LastWidth(), 320);
+    EXPECT_EQ(rx_sink->LastHeight(), 180);
+
+    std::promise<DiagnosticsSnapshot> diag_p;
+    auto diag_f = diag_p.get_future();
+    pc1->GetDiagnostics([&](const DiagnosticsSnapshot& d) { diag_p.set_value(d); });
+    ASSERT_EQ(diag_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const DiagnosticsSnapshot tx_diag = diag_f.get();
+    ASSERT_FALSE(tx_diag.outbound_video.empty());
+    EXPECT_GT(tx_diag.outbound_video[0].frames_encoded, 0u);
+    EXPECT_NE(tx_diag.outbound_video[0].encoder_implementation.find("VideoToolbox"), std::string::npos);
+    EXPECT_TRUE(tx_diag.outbound_video[0].is_hardware_encoder);
+
+    client->Shutdown();
+}
+#endif  // __APPLE__
+
+#ifdef _WIN32
+TEST(SdkIntegrationTest, D3D11Texture2DLoopbackEncodesAndFallsBackSafely) {
+    Microsoft::WRL::ComPtr<ID3D11Device> d3d_dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx;
+    D3D_FEATURE_LEVEL fl{};
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    HRESULT hr = ::D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION,
+        &d3d_dev, &fl, &d3d_ctx);
+    if (FAILED(hr) || !d3d_dev) {
+        hr = ::D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr, 0, D3D11_SDK_VERSION, &d3d_dev, &fl, &d3d_ctx);
+    }
+    ASSERT_TRUE(SUCCEEDED(hr) && d3d_dev && d3d_ctx);
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 320;
+    desc.Height = 180;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+    std::vector<uint8_t> init_bgra(320u * 180u * 4u, 0x70);
+    D3D11_SUBRESOURCE_DATA init_data{};
+    init_data.pSysMem = init_bgra.data();
+    init_data.SysMemPitch = 320 * 4;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    ASSERT_TRUE(SUCCEEDED(d3d_dev->CreateTexture2D(&desc, &init_data, &tex)) && tex);
+
+    auto gpu_buf = VideoFrameBuffer::FromD3D11Texture2D(tex.Get(), d3d_dev.Get());
+    tex.Reset();
+    ASSERT_NE(gpu_buf, nullptr);
+    EXPECT_EQ(gpu_buf->native_type(), NativeBufferType::D3D11Texture2D);
+    EXPECT_EQ(gpu_buf->width(), 320);
+    EXPECT_EQ(gpu_buf->height(), 180);
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    cfg.prefer_hardware_codecs = true;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto obs1 = std::make_shared<LoopbackObserver>();
+    auto obs2 = std::make_shared<LoopbackObserver>();
+    auto rx_sink = std::make_shared<DecodedVideoRecorder>();
+    obs2->AttachRemoteVideoSink(rx_sink);
+
+    auto pc1 = client->CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client->CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->SetRemotePeer(pc2);
+    obs2->SetRemotePeer(pc1);
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = true}).value();
+    auto vtrack = client->CreateVideoTrack("gpu-win-v0", vsrc).value();
+    ASSERT_TRUE(pc1->AddTrack(vtrack, {"gpu-stream"}).ok());
+
+    RunOfferAnswerExchange(pc1, obs1, pc2, obs2);
+    ASSERT_TRUE(obs1->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_TRUE(obs2->WaitRemoteTracks(1, std::chrono::seconds(5)));
+
+    for (int i = 1; i <= 40; ++i) {
+        ASSERT_TRUE(vsrc->PushFrame(gpu_buf, static_cast<int64_t>(i) * 33'333).ok());
+        if (rx_sink->Count() >= 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    EXPECT_GE(rx_sink->Count(), 2);
+
+    std::promise<DiagnosticsSnapshot> diag_p;
+    auto diag_f = diag_p.get_future();
+    pc1->GetDiagnostics([&](const DiagnosticsSnapshot& d) { diag_p.set_value(d); });
+    ASSERT_EQ(diag_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    const DiagnosticsSnapshot tx_diag = diag_f.get();
+    ASSERT_FALSE(tx_diag.outbound_video.empty());
+    EXPECT_GT(tx_diag.outbound_video[0].frames_encoded, 0u);
+
+    client->Shutdown();
+}
+#endif  // _WIN32
 
 }  // namespace

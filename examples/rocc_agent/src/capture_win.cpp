@@ -422,6 +422,30 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
             return;
         }
 
+        D3D11_TEXTURE2D_DESC gpu_desc{};
+        gpu_desc.Width = static_cast<UINT>(cap_w);
+        gpu_desc.Height = static_cast<UINT>(cap_h);
+        gpu_desc.MipLevels = 1;
+        gpu_desc.ArraySize = 1;
+        gpu_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        gpu_desc.SampleDesc.Count = 1;
+        gpu_desc.Usage = D3D11_USAGE_DEFAULT;
+        gpu_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        gpu_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        constexpr size_t kGpuRingSize = 4;
+        std::vector<ID3D11Texture2D*> gpu_ring;
+        const char* cpu_cap_env = std::getenv("ROCC_WIN_CPU_CAPTURE");
+        const bool force_cpu_capture = (cpu_cap_env && std::strcmp(cpu_cap_env, "1") == 0);
+        if (!force_cpu_capture) {
+            for (size_t i = 0; i < kGpuRingSize; ++i) {
+                ID3D11Texture2D* gtex = nullptr;
+                if (SUCCEEDED(d3d_device->CreateTexture2D(&gpu_desc, nullptr, &gtex)) && gtex) {
+                    gpu_ring.push_back(gtex);
+                }
+            }
+        }
+
         D3D11_TEXTURE2D_DESC staging_desc{};
         staging_desc.Width = static_cast<UINT>(cap_w);
         staging_desc.Height = static_cast<UINT>(cap_h);
@@ -435,6 +459,7 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
         ID3D11Texture2D* staging = nullptr;
         hr = d3d_device->CreateTexture2D(&staging_desc, nullptr, &staging);
         if (FAILED(hr) || !staging) {
+            for (auto* gtex : gpu_ring) SafeRelease(gtex);
             SafeRelease(dup);
             SafeRelease(d3d_ctx);
             SafeRelease(d3d_device);
@@ -445,7 +470,8 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
         }
 
         std::cout << "[Capture] Started Windows DXGI screen capture ("
-                  << cap_w << "x" << cap_h << "@" << impl_->fps << "fps)" << std::endl;
+                  << cap_w << "x" << cap_h << "@" << impl_->fps << "fps, mode="
+                  << (!gpu_ring.empty() ? "gpu-d3d11" : "cpu-staging") << ")" << std::endl;
         promise.set_value(true);
 
         const auto frame_interval = std::chrono::milliseconds(1000 / impl_->fps);
@@ -469,23 +495,48 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
                 ID3D11Texture2D* tex = nullptr;
                 if (SUCCEEDED(desktop_res->QueryInterface(__uuidof(ID3D11Texture2D),
                                                           reinterpret_cast<void**>(&tex))) && tex) {
-                    d3d_ctx->CopyResource(staging, tex);
-                    D3D11_MAPPED_SUBRESOURCE mapped{};
-                    if (SUCCEEDED(d3d_ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
-                        const int64_t ts_us = NowSteadyMicros();
-                        std::lock_guard<std::mutex> lock(impl_->sink_mutex);
-                        if (impl_->sink && impl_->running.load(std::memory_order_relaxed)) {
-                            impl_->scratch_frame.PreparePacked(
-                                rocc::webrtc::PixelFormat::BGRA, cap_w, cap_h, ts_us);
-                            CopyPlaneRows(static_cast<const uint8_t*>(mapped.pData),
-                                          static_cast<int>(mapped.RowPitch),
-                                          impl_->scratch_frame.MutablePlaneY(),
-                                          impl_->scratch_frame.stride_y,
-                                          cap_w * 4,
-                                          cap_h);
-                            impl_->sink->OnCapturedFrame(impl_->scratch_frame);
+                    const int64_t ts_us = NowSteadyMicros();
+                    bool pushed_gpu = false;
+                    if (!gpu_ring.empty()) {
+                        ID3D11Texture2D* free_slot = nullptr;
+                        for (auto* slot : gpu_ring) {
+                            slot->AddRef();
+                            if (slot->Release() == 1) {
+                                free_slot = slot;
+                                break;
+                            }
                         }
-                        d3d_ctx->Unmap(staging, 0);
+                        if (free_slot) {
+                            d3d_ctx->CopyResource(free_slot, tex);
+                            d3d_ctx->Flush();
+                            if (auto gpu_buf = rocc::webrtc::VideoFrameBuffer::FromD3D11Texture2D(
+                                    free_slot, d3d_device)) {
+                                std::lock_guard<std::mutex> lock(impl_->sink_mutex);
+                                if (impl_->sink && impl_->running.load(std::memory_order_relaxed)) {
+                                    impl_->sink->OnCapturedFrameBuffer(gpu_buf, ts_us);
+                                    pushed_gpu = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!pushed_gpu) {
+                        d3d_ctx->CopyResource(staging, tex);
+                        D3D11_MAPPED_SUBRESOURCE mapped{};
+                        if (SUCCEEDED(d3d_ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                            std::lock_guard<std::mutex> lock(impl_->sink_mutex);
+                            if (impl_->sink && impl_->running.load(std::memory_order_relaxed)) {
+                                impl_->scratch_frame.PreparePacked(
+                                    rocc::webrtc::PixelFormat::BGRA, cap_w, cap_h, ts_us);
+                                CopyPlaneRows(static_cast<const uint8_t*>(mapped.pData),
+                                              static_cast<int>(mapped.RowPitch),
+                                              impl_->scratch_frame.MutablePlaneY(),
+                                              impl_->scratch_frame.stride_y,
+                                              cap_w * 4,
+                                              cap_h);
+                                impl_->sink->OnCapturedFrame(impl_->scratch_frame);
+                            }
+                            d3d_ctx->Unmap(staging, 0);
+                        }
                     }
                     SafeRelease(tex);
                 }
@@ -499,6 +550,7 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
             }
         }
 
+        for (auto* gtex : gpu_ring) SafeRelease(gtex);
         SafeRelease(staging);
         SafeRelease(dup);
         SafeRelease(d3d_ctx);

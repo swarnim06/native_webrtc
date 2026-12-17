@@ -15,6 +15,10 @@
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
+
 namespace {
 
 std::atomic<bool> g_count_allocs{false};
@@ -267,6 +271,175 @@ BenchStats RunAudioUnalignedPush(WebRtcClient& client, int iters, bool active_pc
                         iters);
 }
 
+#ifdef __APPLE__
+BenchStats RunThreeConsoleMacGpuFanout(WebRtcClient& client, int width, int height, int warmup, int iters) {
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef iosurf = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, iosurf);
+    CFRelease(iosurf);
+    CVPixelBufferRef px = nullptr;
+    CVPixelBufferCreate(
+        kCFAllocatorDefault, static_cast<size_t>(width), static_cast<size_t>(height),
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &px);
+    CFRelease(attrs);
+    auto gpu_buf = VideoFrameBuffer::FromCvPixelBuffer(px);
+    if (px) CVPixelBufferRelease(px);
+
+    std::vector<std::shared_ptr<VideoSource>> srcs;
+    std::vector<std::shared_ptr<VideoTrack>> trks;
+    std::vector<std::shared_ptr<NullSink>> sinks;
+    for (int i = 0; i < 3; ++i) {
+        auto s = client.CreateVideoSource({.is_screencast = true}).value();
+        auto t = client.CreateVideoTrack("gpu-f" + std::to_string(i), s).value();
+        auto k = std::make_shared<NullSink>();
+        t->AddSink(k);
+        srcs.push_back(std::move(s));
+        trks.push_back(std::move(t));
+        sinks.push_back(std::move(k));
+    }
+
+    for (int i = 0; i < warmup; ++i) {
+        for (auto& s : srcs) (void)s->PushFrame(gpu_buf, static_cast<int64_t>(i + 1) * 16667);
+    }
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(iters));
+    g_alloc_calls.store(0, std::memory_order_relaxed);
+    g_alloc_bytes.store(0, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_release);
+
+    for (int i = 0; i < iters; ++i) {
+        const int64_t ts = static_cast<int64_t>(warmup + i + 1) * 16667;
+        const auto t0 = Clock::now();
+        for (auto& s : srcs) {
+            (void)s->PushFrame(gpu_buf, ts);
+        }
+        const auto t1 = Clock::now();
+        samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    g_count_allocs.store(false, std::memory_order_release);
+    for (size_t i = 0; i < 3; ++i) trks[i]->RemoveSink(sinks[i]);
+    return ComputeStats(samples,
+                        g_alloc_calls.load(std::memory_order_relaxed),
+                        g_alloc_bytes.load(std::memory_order_relaxed),
+                        iters);
+}
+
+BenchStats RunActivePcVideoSubmit(WebRtcClient& client, bool use_gpu_cvpixel, int width, int height, int warmup, int iters) {
+    struct BenchObs final : public PeerConnectionObserver {
+        std::weak_ptr<PeerConnection> remote;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool connected{false};
+        void OnIceCandidate(const IceCandidate& c) override {
+            if (auto r = remote.lock()) (void)r->AddIceCandidate(c);
+        }
+        void OnConnectionStateChanged(PeerConnectionState s) override {
+            std::lock_guard<std::mutex> lock(mu);
+            if (s == PeerConnectionState::Connected) connected = true;
+            cv.notify_all();
+        }
+        void WaitConnected() {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, std::chrono::seconds(5), [&] { return connected; });
+        }
+    };
+    auto obs1 = std::make_shared<BenchObs>();
+    auto obs2 = std::make_shared<BenchObs>();
+    auto pc1 = client.CreatePeerConnection(PeerConnectionConfig{}, obs1).value();
+    auto pc2 = client.CreatePeerConnection(PeerConnectionConfig{}, obs2).value();
+    obs1->remote = pc2;
+    obs2->remote = pc1;
+
+    auto vsrc = client.CreateVideoSource({.is_screencast = true}).value();
+    auto vtrack = client.CreateVideoTrack("gpu-bench", vsrc).value();
+    (void)pc1->AddTrack(vtrack, {"bench-stream"});
+    auto txs = pc1->GetTransceivers();
+    if (!txs.empty()) {
+        (void)txs[0]->SetCodecPreferences({"H264"});
+    }
+    {
+        std::promise<Result<SessionDescription>> op;
+        auto of = op.get_future();
+        pc1->CreateOffer([&](Result<SessionDescription> r) { op.set_value(std::move(r)); });
+        auto offer = of.get();
+        if (offer.ok()) {
+            std::promise<Error> p1, p2;
+            auto f1 = p1.get_future();
+            auto f2 = p2.get_future();
+            pc1->SetLocalDescription(offer.value(), [&](Error e) { p1.set_value(std::move(e)); });
+            pc2->SetRemoteDescription(offer.value(), [&](Error e) { p2.set_value(std::move(e)); });
+            (void)f1.get();
+            (void)f2.get();
+            std::promise<Result<SessionDescription>> ap;
+            auto af = ap.get_future();
+            pc2->CreateAnswer([&](Result<SessionDescription> r) { ap.set_value(std::move(r)); });
+            auto ans = af.get();
+            if (ans.ok()) {
+                std::promise<Error> p3, p4;
+                auto f3 = p3.get_future();
+                auto f4 = p4.get_future();
+                pc2->SetLocalDescription(ans.value(), [&](Error e) { p3.set_value(std::move(e)); });
+                pc1->SetRemoteDescription(ans.value(), [&](Error e) { p4.set_value(std::move(e)); });
+                (void)f3.get();
+                (void)f4.get();
+            }
+        }
+    }
+    obs1->WaitConnected();
+    obs2->WaitConnected();
+
+    std::shared_ptr<VideoFrameBuffer> buf;
+    if (use_gpu_cvpixel) {
+        CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFMutableDictionaryRef iosurf = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, iosurf);
+        CFRelease(iosurf);
+        CVPixelBufferRef px = nullptr;
+        CVPixelBufferCreate(
+            kCFAllocatorDefault, static_cast<size_t>(width), static_cast<size_t>(height),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &px);
+        CFRelease(attrs);
+        buf = VideoFrameBuffer::FromCvPixelBuffer(px);
+        if (px) CVPixelBufferRelease(px);
+    } else {
+        buf = VideoFrameBuffer::CreateNV12(width, height);
+        std::memset(buf->MutablePlaneY(), 0x5A, buf->DataSize());
+    }
+
+    for (int i = 0; i < warmup; ++i) {
+        (void)vsrc->PushFrame(buf, static_cast<int64_t>(i + 1) * 16667);
+    }
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(iters));
+    g_alloc_calls.store(0, std::memory_order_relaxed);
+    g_alloc_bytes.store(0, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_release);
+
+    for (int i = 0; i < iters; ++i) {
+        const int64_t ts = static_cast<int64_t>(warmup + i + 1) * 16667;
+        const auto t0 = Clock::now();
+        (void)vsrc->PushFrame(buf, ts);
+        const auto t1 = Clock::now();
+        samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    g_count_allocs.store(false, std::memory_order_release);
+    pc1->Close();
+    pc2->Close();
+    return ComputeStats(samples,
+                        g_alloc_calls.load(std::memory_order_relaxed),
+                        g_alloc_bytes.load(std::memory_order_relaxed),
+                        iters);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -321,6 +494,14 @@ int main() {
     PrintRow("3x 1080p I420 fanout (SharedBuf)", RunThreeConsoleFanout(*client, PixelFormat::I420, 1920, 1080, 5, 30, true, true));
     PrintRow("3x 2160p NV12 fanout (active Copy)", RunThreeConsoleFanout(*client, PixelFormat::NV12, 3840, 2160, 3, 20, true, false));
     PrintRow("3x 2160p NV12 fanout (SharedBuf)", RunThreeConsoleFanout(*client, PixelFormat::NV12, 3840, 2160, 3, 20, true, true));
+#ifdef __APPLE__
+    PrintRow("3x 1080p GPU CVPixelBuffer + CPU sink", RunThreeConsoleMacGpuFanout(*client, 1920, 1080, 5, 30));
+    PrintRow("3x 2160p GPU CVPixelBuffer + CPU sink", RunThreeConsoleMacGpuFanout(*client, 3840, 2160, 3, 20));
+    PrintRow("1080p CPU NV12 -> H264 PC", RunActivePcVideoSubmit(*client, false, 1920, 1080, 5, 60));
+    PrintRow("1080p GPU CVPixel -> H264 PC", RunActivePcVideoSubmit(*client, true, 1920, 1080, 5, 60));
+    PrintRow("2160p CPU NV12 -> H264 PC", RunActivePcVideoSubmit(*client, false, 3840, 2160, 5, 30));
+    PrintRow("2160p GPU CVPixel -> H264 PC", RunActivePcVideoSubmit(*client, true, 3840, 2160, 5, 30));
+#endif
 
     std::cout << "\n-- Audio ExternalPcm (unaligned 441 samples @ 48kHz) --\n";
     PrintRow("48kHz stereo unaligned (no PC)", RunAudioUnalignedPush(*client, 1000, false));

@@ -376,6 +376,14 @@ void CopyPlaneRows(const uint8_t* src,
 
 class VideoFrameBuffer::Impl {
 public:
+    ~Impl() {
+        if (native_release_fn && native_handle) {
+            native_release_fn(native_handle, native_release_ctx);
+            native_handle = nullptr;
+            native_aux_handle = nullptr;
+        }
+    }
+
     int width{0};
     int height{0};
     PixelFormat format{PixelFormat::I420};
@@ -387,6 +395,9 @@ public:
     size_t v_offset{0};
     NativeBufferType native_type{NativeBufferType::None};
     void* native_handle{nullptr};
+    void* native_aux_handle{nullptr};
+    void (*native_release_fn)(void*, void*){nullptr};
+    void* native_release_ctx{nullptr};
     std::vector<uint8_t> data;
     std::mutex pin_mutex;
     std::shared_ptr<const VideoFrameBuffer> self_pin;
@@ -639,6 +650,84 @@ std::shared_ptr<VideoFrameBuffer> VideoFrameBuffer::ConvertToI420(
     return buf;
 }
 
+std::shared_ptr<VideoFrameBuffer> VideoFrameBuffer::FromCvPixelBuffer(
+    void* cv_pixel_buffer) {
+    int w = 0, h = 0, fmt = 0;
+    void* retained = nullptr;
+    if (!internal::NativeVideoBuffer_InspectCvPixelBuffer(
+            cv_pixel_buffer, &w, &h, &fmt, &retained) ||
+        !retained || !ValidI420Dims(w, h)) {
+        if (retained) {
+            internal::NativeVideoBuffer_ReleaseCvPixelBuffer(retained);
+        }
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->width = w;
+    impl->height = h;
+    impl->format = static_cast<PixelFormat>(fmt);
+    impl->native_type = NativeBufferType::CvPixelBuffer;
+    impl->native_handle = retained;
+    impl->native_release_fn = [](void* handle, void*) {
+        internal::NativeVideoBuffer_ReleaseCvPixelBuffer(handle);
+    };
+    return std::make_shared<VideoFrameBuffer>(std::move(impl));
+}
+
+std::shared_ptr<VideoFrameBuffer> VideoFrameBuffer::FromD3D11Texture2D(
+    void* d3d11_texture2d, void* d3d11_device) {
+    int w = 0, h = 0, fmt = 0;
+    void* retained_tex = nullptr;
+    void* retained_dev = nullptr;
+    if (!internal::NativeVideoBuffer_InspectD3D11Texture(
+            d3d11_texture2d, d3d11_device, &w, &h, &fmt, &retained_tex, &retained_dev) ||
+        !retained_tex || !ValidI420Dims(w, h)) {
+        if (retained_tex || retained_dev) {
+            internal::NativeVideoBuffer_ReleaseD3D11Texture(retained_tex, retained_dev);
+        }
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->width = w;
+    impl->height = h;
+    impl->format = static_cast<PixelFormat>(fmt);
+    impl->native_type = NativeBufferType::D3D11Texture2D;
+    impl->native_handle = retained_tex;
+    impl->native_aux_handle = retained_dev;
+    impl->native_release_ctx = retained_dev;
+    impl->native_release_fn = [](void* tex, void* dev) {
+        internal::NativeVideoBuffer_ReleaseD3D11Texture(tex, dev);
+    };
+    return std::make_shared<VideoFrameBuffer>(std::move(impl));
+}
+
+std::shared_ptr<VideoFrameBuffer> VideoFrameBuffer::WrapNativeHandle(
+    NativeBufferType type,
+    int width,
+    int height,
+    PixelFormat format,
+    void* native_handle,
+    void (*release_fn)(void* handle, void* ctx),
+    void* release_ctx,
+    void* aux_handle) {
+    if (type == NativeBufferType::None || !native_handle || !ValidI420Dims(width, height)) {
+        if (release_fn && native_handle) {
+            release_fn(native_handle, release_ctx);
+        }
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->width = width;
+    impl->height = height;
+    impl->format = format;
+    impl->native_type = type;
+    impl->native_handle = native_handle;
+    impl->native_aux_handle = aux_handle;
+    impl->native_release_fn = release_fn;
+    impl->native_release_ctx = release_ctx;
+    return std::make_shared<VideoFrameBuffer>(std::move(impl));
+}
+
 int VideoFrameBuffer::width() const noexcept { return impl_ ? impl_->width : 0; }
 int VideoFrameBuffer::height() const noexcept { return impl_ ? impl_->height : 0; }
 PixelFormat VideoFrameBuffer::format() const noexcept { return impl_ ? impl_->format : PixelFormat::I420; }
@@ -648,6 +737,7 @@ int VideoFrameBuffer::stride_v() const noexcept { return impl_ ? impl_->stride_v
 size_t VideoFrameBuffer::DataSize() const noexcept { return impl_ ? impl_->data.size() : 0; }
 NativeBufferType VideoFrameBuffer::native_type() const noexcept { return impl_ ? impl_->native_type : NativeBufferType::None; }
 void* VideoFrameBuffer::native_handle() const noexcept { return impl_ ? impl_->native_handle : nullptr; }
+void* VideoFrameBuffer::native_aux_handle() const noexcept { return impl_ ? impl_->native_aux_handle : nullptr; }
 
 void* VideoFrameBuffer::PinForBridge(const std::shared_ptr<const VideoFrameBuffer>& self) const {
     if (!impl_ || !self || self.get() != this) return nullptr;
@@ -672,32 +762,40 @@ void VideoFrameBuffer::UnpinFromBridge(void* pinned) noexcept {
 }
 
 bool VideoFrameBuffer::IsValid() const noexcept {
-    return impl_ && ValidI420Dims(impl_->width, impl_->height) && !impl_->data.empty();
+    if (!impl_ || !ValidI420Dims(impl_->width, impl_->height)) {
+        return false;
+    }
+    if (!impl_->data.empty()) {
+        return true;
+    }
+    return impl_->native_type != NativeBufferType::None && impl_->native_handle != nullptr;
 }
 
 const uint8_t* VideoFrameBuffer::PlaneY() const noexcept {
-    return IsValid() ? impl_->data.data() + impl_->y_offset : nullptr;
+    return (IsValid() && !impl_->data.empty()) ? impl_->data.data() + impl_->y_offset : nullptr;
 }
 uint8_t* VideoFrameBuffer::MutablePlaneY() noexcept {
-    return IsValid() ? impl_->data.data() + impl_->y_offset : nullptr;
+    return (IsValid() && !impl_->data.empty()) ? impl_->data.data() + impl_->y_offset : nullptr;
 }
 const uint8_t* VideoFrameBuffer::PlaneU() const noexcept {
-    return (IsValid() && (impl_->format == PixelFormat::I420 || impl_->format == PixelFormat::NV12))
+    return (IsValid() && !impl_->data.empty() &&
+            (impl_->format == PixelFormat::I420 || impl_->format == PixelFormat::NV12))
                ? impl_->data.data() + impl_->u_offset
                : nullptr;
 }
 uint8_t* VideoFrameBuffer::MutablePlaneU() noexcept {
-    return (IsValid() && (impl_->format == PixelFormat::I420 || impl_->format == PixelFormat::NV12))
+    return (IsValid() && !impl_->data.empty() &&
+            (impl_->format == PixelFormat::I420 || impl_->format == PixelFormat::NV12))
                ? impl_->data.data() + impl_->u_offset
                : nullptr;
 }
 const uint8_t* VideoFrameBuffer::PlaneV() const noexcept {
-    return (IsValid() && impl_->format == PixelFormat::I420)
+    return (IsValid() && !impl_->data.empty() && impl_->format == PixelFormat::I420)
                ? impl_->data.data() + impl_->v_offset
                : nullptr;
 }
 uint8_t* VideoFrameBuffer::MutablePlaneV() noexcept {
-    return (IsValid() && impl_->format == PixelFormat::I420)
+    return (IsValid() && !impl_->data.empty() && impl_->format == PixelFormat::I420)
                ? impl_->data.data() + impl_->v_offset
                : nullptr;
 }
@@ -705,7 +803,7 @@ uint8_t* VideoFrameBuffer::MutablePlaneV() noexcept {
 VideoFrameView VideoFrameBuffer::View(int64_t timestamp_us,
                                       VideoRotation rotation) const noexcept {
     VideoFrameView view;
-    if (!IsValid()) return view;
+    if (!IsValid() || impl_->data.empty()) return view;
     view.width = impl_->width;
     view.height = impl_->height;
     view.format = impl_->format;

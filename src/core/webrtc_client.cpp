@@ -289,6 +289,39 @@ public:
         return Result<std::vector<RtpCodecCapabilityInfo>>::Ok(std::move(out));
     }
 
+    Result<HardwareCodecSupport> GetHardwareCodecSupport() const {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        if (!native_factory || shutting_down.load(std::memory_order_acquire)) {
+            return Result<HardwareCodecSupport>::Err(
+                ErrorCode::NotInitialized, "WebRtcClient is not initialized");
+        }
+        HardwareCodecSupport out{};
+        auto assign_adapter = [](void* ctx, const char* str) {
+            if (ctx && str) {
+                *static_cast<std::string*>(ctx) = str;
+            }
+        };
+        char err_buf[512] = {0};
+        const int code = internal::NativeFactory_GetHardwareCodecSupport(
+            native_factory,
+            &out.h264_hw_encode,
+            &out.h264_hw_decode,
+            &out.h265_hw_encode,
+            &out.h265_hw_decode,
+            &out.av1_hw_encode,
+            &out.av1_hw_decode,
+            assign_adapter,
+            &out.adapter_name,
+            err_buf,
+            sizeof(err_buf));
+        if (code != 0) {
+            return Result<HardwareCodecSupport>::Err(
+                static_cast<ErrorCode>(code),
+                err_buf[0] != '\0' ? err_buf : "Failed to query hardware codec support");
+        }
+        return Result<HardwareCodecSupport>::Ok(std::move(out));
+    }
+
     bool IsInitialized() const noexcept {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         return native_factory != nullptr && !shutting_down.load(std::memory_order_acquire);
@@ -394,6 +427,10 @@ Result<std::vector<RtpCodecCapabilityInfo>> WebRtcClient::GetSenderCapabilities(
 Result<std::vector<RtpCodecCapabilityInfo>> WebRtcClient::GetReceiverCapabilities(
     MediaKind kind) const {
     return impl_->GetRtpCapabilities(false, kind);
+}
+
+Result<HardwareCodecSupport> WebRtcClient::GetHardwareCodecSupport() const {
+    return impl_->GetHardwareCodecSupport();
 }
 
 bool WebRtcClient::IsInitialized() const noexcept {

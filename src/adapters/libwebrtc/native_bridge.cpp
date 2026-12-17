@@ -554,6 +554,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
 
     auto* f = new RoccNativeFactory();
     f->registry = std::make_shared<FactoryResourceRegistry>();
+    f->prefer_hw_codecs = prefer_hw_codecs;
     f->log_fn = log_fn;
     f->log_ctx = log_ctx;
 
@@ -594,7 +595,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     if (enable_video) {
 #if defined(_WIN32)
         video_enc = CreateWinVideoEncoderFactory(prefer_hw_codecs);
-        video_dec = CreateWinVideoDecoderFactory();
+        video_dec = CreateWinVideoDecoderFactory(prefer_hw_codecs);
 #else
         (void)prefer_hw_codecs;
         video_enc = ::webrtc::CreateBuiltinVideoEncoderFactory();
@@ -771,6 +772,46 @@ int NativeFactory_GetRtpCapabilities(RoccNativeFactory* factory,
     }
     return 0;
 #endif
+}
+
+int NativeFactory_GetHardwareCodecSupport(RoccNativeFactory* factory,
+                                          bool* h264_enc,
+                                          bool* h264_dec,
+                                          bool* h265_enc,
+                                          bool* h265_dec,
+                                          bool* av1_enc,
+                                          bool* av1_dec,
+                                          NativeStringItemFn adapter_cb,
+                                          void* adapter_ctx,
+                                          char* err_buf,
+                                          size_t err_cap) {
+    if (!factory || !factory->factory) {
+        WriteErr(err_buf, err_cap, "Factory is not initialized");
+        return static_cast<int>(ErrorCode::NotInitialized);
+    }
+    bool h264e = false, h264d = false, h265e = false, h265d = false, av1e = false, av1d = false;
+    std::string adapter;
+#ifdef __APPLE__
+    if (factory->prefer_hw_codecs) {
+        MacProbeHardwareCodecSupport(
+            factory->objc_factory, &h264e, &h264d, &h265e, &h265d, &av1e, &av1d, adapter);
+    } else {
+        adapter = "Software Codec Factory";
+    }
+#elif defined(_WIN32)
+    WinProbeHardwareCodecSupport(
+        factory->prefer_hw_codecs, &h264e, &h264d, &h265e, &h265d, &av1e, &av1d, adapter);
+#else
+    adapter = "libwebrtc Builtin Software";
+#endif
+    if (h264_enc) *h264_enc = h264e;
+    if (h264_dec) *h264_dec = h264d;
+    if (h265_enc) *h265_enc = h265e;
+    if (h265_dec) *h265_dec = h265d;
+    if (av1_enc) *av1_enc = av1e;
+    if (av1_dec) *av1_dec = av1d;
+    if (adapter_cb) adapter_cb(adapter_ctx, adapter.c_str());
+    return 0;
 }
 
 RoccNativePc* NativePc_Create(RoccNativeFactory* factory,

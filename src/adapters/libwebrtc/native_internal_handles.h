@@ -131,6 +131,7 @@ struct RoccNativeFactory {
 #ifdef __APPLE__
     void* objc_factory{nullptr};
 #endif
+    bool prefer_hw_codecs{true};
     NativeLogFn log_fn{nullptr};
     void* log_ctx{nullptr};
 };

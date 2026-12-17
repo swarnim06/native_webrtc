@@ -15,6 +15,13 @@ class ICaptureFrameSink {
 public:
     virtual ~ICaptureFrameSink() = default;
     virtual void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) = 0;
+    virtual void OnCapturedFrameBuffer(
+        const std::shared_ptr<const rocc::webrtc::VideoFrameBuffer>& buffer,
+        int64_t timestamp_us) {
+        if (buffer) {
+            OnCapturedFrameView(buffer->View(timestamp_us));
+        }
+    }
     virtual void OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) {
         if (auto copy = rocc::webrtc::VideoFrameBuffer::CopyFrom(view)) {
             rocc::webrtc::VideoFrame fallback;
@@ -58,6 +65,9 @@ public:
     std::uint64_t GetDroppedFrames() const;
 
     void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) override;
+    void OnCapturedFrameBuffer(
+        const std::shared_ptr<const rocc::webrtc::VideoFrameBuffer>& buffer,
+        int64_t timestamp_us) override;
     void OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) override;
 
 private:

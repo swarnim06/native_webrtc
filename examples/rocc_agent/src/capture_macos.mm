@@ -51,12 +51,25 @@ void DeliverCvPixelBufferToSink(CVPixelBufferRef pixel_buffer,
     const int height = static_cast<int>(CVPixelBufferGetHeight(pixel_buffer));
     if (width <= 0 || height <= 0) return;
 
+    const int64_t ts_us = NowSteadyMicros();
+    const char* cpu_env = std::getenv("ROCC_MAC_CPU_CAPTURE");
+    const bool force_cpu = (cpu_env && std::strcmp(cpu_env, "1") == 0);
+    if (!force_cpu) {
+        if (auto gpu_buf = rocc::webrtc::VideoFrameBuffer::FromCvPixelBuffer(pixel_buffer)) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->stopped && state->sink) {
+                state->sink->OnCapturedFrameBuffer(gpu_buf, ts_us);
+                return;
+            }
+            return;
+        }
+    }
+
     if (CVPixelBufferLockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
         return;
     }
 
     const OSType fmt = CVPixelBufferGetPixelFormatType(pixel_buffer);
-    const int64_t ts_us = NowSteadyMicros();
 
     {
         std::lock_guard<std::mutex> lock(state->mutex);

@@ -2,7 +2,9 @@
 #include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
 
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <VideoToolbox/VideoToolbox.h>
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/video_codecs/builtin_video_decoder_factory.h"
@@ -20,8 +22,10 @@
 #import "sdk/objc/api/peerconnection/RTCRtpTransceiver.h"
 #import "sdk/objc/components/video_codec/RTCDefaultVideoDecoderFactory.h"
 #import "sdk/objc/components/video_codec/RTCDefaultVideoEncoderFactory.h"
+#import "sdk/objc/components/video_frame_buffer/RTCCVPixelBuffer.h"
 #include "sdk/objc/native/api/video_decoder_factory.h"
 #include "sdk/objc/native/api/video_encoder_factory.h"
+#include "sdk/objc/native/api/video_frame_buffer.h"
 
 namespace {
 
@@ -137,8 +141,12 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
     if ([_inner respondsToSelector:@selector(queryCodecSupport:scalabilityMode:)]) {
         return [_inner queryCodecSupport:info scalabilityMode:scalabilityMode];
     }
+    NSString* upper = info ? [info.name uppercaseString] : @"";
+    const BOOL isVtCodec = ([upper isEqualToString:@"H264"] ||
+                            [upper isEqualToString:@"H265"] ||
+                            [upper isEqualToString:@"HEVC"]);
     return [[RTC_OBJC_TYPE(RTCVideoEncoderCodecSupport) alloc] initWithSupported:true
-                                                                 isPowerEfficient:false];
+                                                                 isPowerEfficient:(_preferHwCodec && isVtCodec)];
 }
 
 @end
@@ -455,6 +463,195 @@ int MacForEachRtpCapability(void* objc_factory,
                fmtp ? [fmtp UTF8String] : "");
         }
         return 0;
+    }
+}
+
+bool MacInspectAndRetainCvPixelBuffer(void* cv_pixel_buffer,
+                                      int* out_width,
+                                      int* out_height,
+                                      int* out_pixel_format,
+                                      void** out_retained_handle) {
+    if (!cv_pixel_buffer || !out_width || !out_height || !out_pixel_format || !out_retained_handle) {
+        return false;
+    }
+    CVPixelBufferRef px = static_cast<CVPixelBufferRef>(cv_pixel_buffer);
+    const size_t w = CVPixelBufferGetWidth(px);
+    const size_t h = CVPixelBufferGetHeight(px);
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+        return false;
+    }
+    const OSType fmt = CVPixelBufferGetPixelFormatType(px);
+    int mapped_fmt = -1;
+    if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        mapped_fmt = static_cast<int>(NativePixelFormat::NV12);
+    } else if (fmt == kCVPixelFormatType_32BGRA) {
+        mapped_fmt = static_cast<int>(NativePixelFormat::BGRA);
+    } else {
+        return false;
+    }
+    CVPixelBufferRetain(px);
+    *out_width = static_cast<int>(w);
+    *out_height = static_cast<int>(h);
+    *out_pixel_format = mapped_fmt;
+    *out_retained_handle = px;
+    return true;
+}
+
+void MacReleaseCvPixelBuffer(void* handle, void*) {
+    if (handle) {
+        CVPixelBufferRelease(static_cast<CVPixelBufferRef>(handle));
+    }
+}
+
+::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> MacWrapCvPixelBuffer(
+    void* cv_pixel_buffer,
+    int adapted_width,
+    int adapted_height,
+    int crop_width,
+    int crop_height,
+    int crop_x,
+    int crop_y) {
+    if (!cv_pixel_buffer) return nullptr;
+    @autoreleasepool {
+        CVPixelBufferRef px = static_cast<CVPixelBufferRef>(cv_pixel_buffer);
+        const OSType fmt = CVPixelBufferGetPixelFormatType(px);
+        NSSet<NSNumber*>* supported = [RTC_OBJC_TYPE(RTCCVPixelBuffer) supportedPixelFormats];
+        if (![supported containsObject:@(fmt)]) {
+            return nullptr;
+        }
+        RTC_OBJC_TYPE(RTCCVPixelBuffer)* objcBuf = [[RTC_OBJC_TYPE(RTCCVPixelBuffer) alloc]
+            initWithPixelBuffer:px
+                   adaptedWidth:adapted_width
+                  adaptedHeight:adapted_height
+                      cropWidth:crop_width
+                     cropHeight:crop_height
+                          cropX:crop_x
+                          cropY:crop_y];
+        if (!objcBuf) return nullptr;
+        return ::webrtc::ObjCToNativeVideoFrameBuffer(objcBuf);
+    }
+}
+
+bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
+                                void* dst_nv12_y,
+                                int dst_nv12_sy,
+                                void* dst_nv12_uv,
+                                int dst_nv12_suv,
+                                void* dst_bgra,
+                                int dst_bgra_stride,
+                                int* out_is_nv12,
+                                int* out_width,
+                                int* out_height) {
+    if (!cv_pixel_buffer) return false;
+    CVPixelBufferRef px = static_cast<CVPixelBufferRef>(cv_pixel_buffer);
+    if (CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return false;
+    }
+    const int w = static_cast<int>(CVPixelBufferGetWidth(px));
+    const int h = static_cast<int>(CVPixelBufferGetHeight(px));
+    const OSType fmt = CVPixelBufferGetPixelFormatType(px);
+    bool ok = false;
+    if ((fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+         fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+        dst_nv12_y && dst_nv12_uv) {
+        const uint8_t* src_y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 0));
+        const int src_sy = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(px, 0));
+        const uint8_t* src_uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 1));
+        const int src_suv = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(px, 1));
+        if (src_y && src_uv) {
+            for (int r = 0; r < h; ++r) {
+                std::memcpy(static_cast<uint8_t*>(dst_nv12_y) + static_cast<size_t>(r) * dst_nv12_sy,
+                            src_y + static_cast<size_t>(r) * src_sy,
+                            static_cast<size_t>(w));
+            }
+            const int uv_h = (h + 1) / 2;
+            const int uv_row = ((w + 1) / 2) * 2;
+            for (int r = 0; r < uv_h; ++r) {
+                std::memcpy(static_cast<uint8_t*>(dst_nv12_uv) + static_cast<size_t>(r) * dst_nv12_suv,
+                            src_uv + static_cast<size_t>(r) * src_suv,
+                            static_cast<size_t>(uv_row));
+            }
+            if (out_is_nv12) *out_is_nv12 = 1;
+            ok = true;
+        }
+    } else if (fmt == kCVPixelFormatType_32BGRA && dst_bgra) {
+        const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(px));
+        const int src_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(px));
+        if (src) {
+            for (int r = 0; r < h; ++r) {
+                std::memcpy(static_cast<uint8_t*>(dst_bgra) + static_cast<size_t>(r) * dst_bgra_stride,
+                            src + static_cast<size_t>(r) * src_stride,
+                            static_cast<size_t>(w) * 4u);
+            }
+            if (out_is_nv12) *out_is_nv12 = 0;
+            ok = true;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+    if (out_width) *out_width = w;
+    if (out_height) *out_height = h;
+    return ok;
+}
+
+void MacProbeHardwareCodecSupport(void* objc_factory,
+                                  bool* h264_enc,
+                                  bool* h264_dec,
+                                  bool* h265_enc,
+                                  bool* h265_dec,
+                                  bool* av1_enc,
+                                  bool* av1_dec,
+                                  std::string& adapter_out) {
+    if (h264_enc) *h264_enc = false;
+    if (h264_dec) *h264_dec = false;
+    if (h265_enc) *h265_enc = false;
+    if (h265_dec) *h265_dec = false;
+    if (av1_enc) *av1_enc = false;
+    if (av1_dec) *av1_dec = false;
+    adapter_out = "Apple VideoToolbox";
+    (void)objc_factory;
+
+    @autoreleasepool {
+        RTCDefaultVideoEncoderFactory* encFactory = [[RTCDefaultVideoEncoderFactory alloc] init];
+        RTCDefaultVideoDecoderFactory* decFactory = [[RTCDefaultVideoDecoderFactory alloc] init];
+        NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo)*>* encCodecs = [encFactory supportedCodecs];
+        NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo)*>* decCodecs = [decFactory supportedCodecs];
+
+        for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in encCodecs) {
+            NSString* upper = [info.name uppercaseString];
+            bool hw = false;
+            if ([encFactory respondsToSelector:@selector(queryCodecSupport:scalabilityMode:)]) {
+                RTC_OBJC_TYPE(RTCVideoEncoderCodecSupport)* sup =
+                    [encFactory queryCodecSupport:info scalabilityMode:nil];
+                hw = sup && sup.isSupported && sup.isPowerEfficient;
+            }
+            if (!hw && ([upper isEqualToString:@"H264"] ||
+                        [upper isEqualToString:@"H265"] ||
+                        [upper isEqualToString:@"HEVC"])) {
+                id<RTC_OBJC_TYPE(RTCVideoEncoder)> enc = [encFactory createEncoder:info];
+                if (enc && [[enc implementationName] rangeOfString:@"VideoToolbox"].location != NSNotFound) {
+                    hw = true;
+                }
+            }
+            if ([upper isEqualToString:@"H264"] && h264_enc) {
+                *h264_enc = *h264_enc || hw;
+            } else if (([upper isEqualToString:@"H265"] || [upper isEqualToString:@"HEVC"]) && h265_enc) {
+                *h265_enc = *h265_enc || hw;
+            } else if ([upper isEqualToString:@"AV1"] && av1_enc) {
+                *av1_enc = *av1_enc || hw;
+            }
+        }
+
+        const bool vt_h264_dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
+        const bool vt_h265_dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+        for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in decCodecs) {
+            NSString* upper = [info.name uppercaseString];
+            if ([upper isEqualToString:@"H264"] && h264_dec) {
+                *h264_dec = *h264_dec || vt_h264_dec;
+            } else if (([upper isEqualToString:@"H265"] || [upper isEqualToString:@"HEVC"]) && h265_dec) {
+                *h265_dec = *h265_dec || vt_h265_dec;
+            }
+        }
     }
 }
 

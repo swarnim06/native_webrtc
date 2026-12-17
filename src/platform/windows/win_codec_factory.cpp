@@ -1,4 +1,6 @@
 #include "platform/windows/win_codec_factory.h"
+#include "platform/windows/win_d3d11_frame.h"
+#include "adapters/libwebrtc/native_enums.h"
 
 #ifdef _WIN32
 
@@ -35,8 +37,10 @@
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "third_party/libyuv/include/libyuv/convert.h"
+#include "third_party/libyuv/include/libyuv/convert_argb.h"
 #include "third_party/libyuv/include/libyuv/convert_from.h"
 #include "third_party/libyuv/include/libyuv/planar_functions.h"
+#include "third_party/libyuv/include/libyuv/scale.h"
 
 #include <algorithm>
 #include <atomic>
@@ -47,6 +51,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -653,7 +658,20 @@ public:
             10'000'000LL / static_cast<LONGLONG>(std::max<uint32_t>(1, fps_));
         const LONGLONG pts_100ns = next_pts_100ns_;
         next_pts_100ns_ += dur_100ns;
-        ComPtr<IMFSample> input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
+        bool used_d3d_sample = false;
+        ComPtr<IMFSample> input_sample;
+        if (supports_d3d11_input_ &&
+            frame.video_frame_buffer() &&
+            frame.video_frame_buffer()->type() == ::webrtc::VideoFrameBuffer::Type::kNative &&
+            frame.video_frame_buffer()->storage_representation() == "rocc_d3d11_texture2d") {
+            const auto* d3d_fb = static_cast<const WinD3D11NativeFrameBuffer*>(
+                frame.video_frame_buffer().get());
+            input_sample = CreateD3D11InputSampleLocked(*d3d_fb, pts_100ns, dur_100ns);
+            used_d3d_sample = (input_sample != nullptr);
+        }
+        if (!input_sample) {
+            input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
+        }
         if (!input_sample) {
             return WEBRTC_VIDEO_CODEC_ERROR;
         }
@@ -676,6 +694,13 @@ public:
                 return FailCode();
             }
             hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
+            if (FAILED(hr) && used_d3d_sample) {
+                supports_d3d11_input_ = false;
+                input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
+                if (input_sample) {
+                    hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
+                }
+            }
             if (FAILED(hr)) {
                 pending_frames_.pop_back();
                 return FailCode();
@@ -694,6 +719,13 @@ public:
             if (hr == MF_E_NOTACCEPTING) {
                 DrainSyncOutputsLocked();
                 hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
+            }
+            if (FAILED(hr) && used_d3d_sample) {
+                supports_d3d11_input_ = false;
+                input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
+                if (input_sample) {
+                    hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
+                }
             }
             if (FAILED(hr)) {
                 pending_frames_.pop_back();
@@ -732,7 +764,7 @@ public:
             ? prefix
             : (prefix + " (" + adapter_name_ + ")");
         info.is_hardware_accelerated = is_hardware_;
-        info.supports_native_handle = false;
+        info.supports_native_handle = supports_d3d11_input_;
         info.has_trusted_rate_controller = false;
         info.requested_resolution_alignment = 2;
         info.scaling_settings = ScalingSettings(24, 37);
@@ -786,6 +818,15 @@ private:
         dxgi_manager_.Reset();
         d3d_context_.Reset();
         d3d_device_.Reset();
+        video_ctx_.Reset();
+        video_dev_.Reset();
+        vp_.Reset();
+        vp_enum_.Reset();
+        vp_src_w_ = 0;
+        vp_src_h_ = 0;
+        vp_src_fmt_ = DXGI_FORMAT_UNKNOWN;
+        gpu_nv12_pool_.clear();
+        supports_d3d11_input_ = false;
         if (mf_started_) {
             ::MFShutdown();
             mf_started_ = false;
@@ -816,6 +857,15 @@ private:
         dxgi_manager_.Reset();
         d3d_context_.Reset();
         d3d_device_.Reset();
+        video_ctx_.Reset();
+        video_dev_.Reset();
+        vp_.Reset();
+        vp_enum_.Reset();
+        vp_src_w_ = 0;
+        vp_src_h_ = 0;
+        vp_src_fmt_ = DXGI_FORMAT_UNKNOWN;
+        gpu_nv12_pool_.clear();
+        supports_d3d11_input_ = false;
         is_async_ = false;
         input_is_nv12_ = true;
         input_stream_id_ = 0;
@@ -839,8 +889,13 @@ private:
         adapter_name_ = cand.friendly_name;
         is_hardware_ = cand.is_hardware;
 
+        bool mf_d3d11_aware = false;
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(transform_->GetAttributes(&attrs)) && attrs) {
+            UINT32 d3d11_val = 0;
+            if (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_val)) && d3d11_val != 0) {
+                mf_d3d11_aware = true;
+            }
             UINT32 async_val = 0;
             if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &async_val)) && async_val != 0) {
                 if (FAILED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE))) {
@@ -887,9 +942,10 @@ private:
                 UINT reset_token = 0;
                 if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_) {
                     if (SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token))) {
-                        (void)transform_->ProcessMessage(
+                        const HRESULT d3d_hr = transform_->ProcessMessage(
                             MFT_MESSAGE_SET_D3D_MANAGER,
                             reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get()));
+                        supports_d3d11_input_ = mf_d3d11_aware && SUCCEEDED(d3d_hr);
                     }
                 }
             }
@@ -958,6 +1014,7 @@ private:
             input_is_nv12_ = true;
         } else if (try_set_input(MFVideoFormat_IYUV)) {
             input_is_nv12_ = false;
+            supports_d3d11_input_ = false;
         } else {
             return false;
         }
@@ -1069,6 +1126,183 @@ private:
         *out_sample = std::move(sample);
         *out_buffer = std::move(buf);
         return true;
+    }
+
+    struct GpuNv12Surface {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11VideoProcessorOutputView> out_view;
+    };
+
+    bool AcquirePooledGpuNv12Locked(ComPtr<ID3D11Texture2D>* out_tex,
+                                    ComPtr<ID3D11VideoProcessorOutputView>* out_view) {
+        if (!d3d_device_ || !video_dev_ || !vp_enum_) return false;
+        for (auto& slot : gpu_nv12_pool_) {
+            if (slot.texture && slot.out_view) {
+                slot.texture->AddRef();
+                const ULONG refs = slot.texture->Release();
+                // Pool owns 1 ref on texture plus 1 ref held internally by out_view == 2.
+                if (refs <= 2) {
+                    *out_tex = slot.texture;
+                    *out_view = slot.out_view;
+                    return true;
+                }
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width_;
+        desc.Height = height_;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+        ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, &tex)) || !tex) {
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov_desc{};
+        ov_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ov_desc.Texture2D.MipSlice = 0;
+        ComPtr<ID3D11VideoProcessorOutputView> ov;
+        if (FAILED(video_dev_->CreateVideoProcessorOutputView(tex.Get(), vp_enum_.Get(), &ov_desc, &ov)) ||
+            !ov) {
+            return false;
+        }
+        if (gpu_nv12_pool_.size() < 4) {
+            gpu_nv12_pool_.push_back(GpuNv12Surface{tex, ov});
+        }
+        *out_tex = std::move(tex);
+        *out_view = std::move(ov);
+        return true;
+    }
+
+    bool EnsureVideoProcessorLocked(UINT src_w, UINT src_h, DXGI_FORMAT src_fmt) {
+        if (!d3d_device_ || !d3d_context_) return false;
+        if (!video_dev_ && FAILED(d3d_device_.As(&video_dev_))) return false;
+        if (!video_ctx_ && FAILED(d3d_context_.As(&video_ctx_))) return false;
+        if (vp_ && vp_enum_ && vp_src_w_ == src_w && vp_src_h_ == src_h && vp_src_fmt_ == src_fmt) {
+            return true;
+        }
+        vp_.Reset();
+        vp_enum_.Reset();
+        gpu_nv12_pool_.clear();
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
+        cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cdesc.InputWidth = src_w;
+        cdesc.InputHeight = src_h;
+        cdesc.OutputWidth = width_;
+        cdesc.OutputHeight = height_;
+        cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        if (FAILED(video_dev_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_)) || !vp_enum_) {
+            return false;
+        }
+        if (FAILED(video_dev_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_)) || !vp_) {
+            vp_enum_.Reset();
+            return false;
+        }
+        vp_src_w_ = src_w;
+        vp_src_h_ = src_h;
+        vp_src_fmt_ = src_fmt;
+        return true;
+    }
+
+    ComPtr<IMFSample> CreateD3D11InputSampleLocked(const WinD3D11NativeFrameBuffer& d3d_fb,
+                                                   LONGLONG pts_100ns,
+                                                   LONGLONG dur_100ns) {
+        ID3D11Texture2D* raw_src = d3d_fb.D3D11Texture();
+        if (!raw_src || !d3d_device_ || !d3d_context_) return nullptr;
+
+        ComPtr<ID3D11Texture2D> src_tex;
+        if (d3d_fb.D3D11Device() == d3d_device_.Get()) {
+            src_tex = raw_src;
+        } else {
+            ComPtr<IDXGIResource> dxgi_res;
+            HANDLE shared_handle = nullptr;
+            if (SUCCEEDED(raw_src->QueryInterface(IID_PPV_ARGS(&dxgi_res))) &&
+                dxgi_res && SUCCEEDED(dxgi_res->GetSharedHandle(&shared_handle)) &&
+                shared_handle) {
+                (void)d3d_device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&src_tex));
+            }
+        }
+        if (!src_tex) return nullptr;
+
+        D3D11_TEXTURE2D_DESC src_desc{};
+        src_tex->GetDesc(&src_desc);
+        if (src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+            src_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+            src_desc.Format != DXGI_FORMAT_NV12) {
+            return nullptr;
+        }
+
+        if (!EnsureVideoProcessorLocked(src_desc.Width, src_desc.Height, src_desc.Format)) {
+            return nullptr;
+        }
+
+        ComPtr<ID3D11Texture2D> dst_tex;
+        ComPtr<ID3D11VideoProcessorOutputView> out_view;
+        if (!AcquirePooledGpuNv12Locked(&dst_tex, &out_view)) {
+            return nullptr;
+        }
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
+        iv_desc.FourCC = 0;
+        iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        iv_desc.Texture2D.MipSlice = 0;
+        iv_desc.Texture2D.ArraySlice = 0;
+        ComPtr<ID3D11VideoProcessorInputView> in_view;
+        if (FAILED(video_dev_->CreateVideoProcessorInputView(
+                src_tex.Get(), vp_enum_.Get(), &iv_desc, &in_view)) ||
+            !in_view) {
+            return nullptr;
+        }
+
+        RECT src_rect{
+            static_cast<LONG>((std::max)(0, d3d_fb.CropX())),
+            static_cast<LONG>((std::max)(0, d3d_fb.CropY())),
+            static_cast<LONG>((std::min<int>)(static_cast<int>(src_desc.Width),
+                                             (std::max)(0, d3d_fb.CropX()) + d3d_fb.CropWidth())),
+            static_cast<LONG>((std::min<int>)(static_cast<int>(src_desc.Height),
+                                             (std::max)(0, d3d_fb.CropY()) + d3d_fb.CropHeight())),
+        };
+        if (src_rect.right <= src_rect.left || src_rect.bottom <= src_rect.top) {
+            src_rect = RECT{0, 0, static_cast<LONG>(src_desc.Width), static_cast<LONG>(src_desc.Height)};
+        }
+        RECT dst_rect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+
+        video_ctx_->VideoProcessorSetStreamFrameFormat(vp_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        video_ctx_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src_rect);
+        video_ctx_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst_rect);
+        video_ctx_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &dst_rect);
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = in_view.Get();
+        if (FAILED(video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &stream))) {
+            return nullptr;
+        }
+        d3d_context_->Flush();
+
+        ComPtr<IMFMediaBuffer> mf_buf;
+        if (FAILED(::MFCreateDXGISurfaceBuffer(
+                __uuidof(ID3D11Texture2D), dst_tex.Get(), 0, FALSE, &mf_buf)) ||
+            !mf_buf) {
+            return nullptr;
+        }
+        DWORD max_len = 0;
+        if (SUCCEEDED(mf_buf->GetMaxLength(&max_len)) && max_len > 0) {
+            (void)mf_buf->SetCurrentLength(max_len);
+        }
+        ComPtr<IMFSample> sample;
+        if (FAILED(::MFCreateSample(&sample)) || !sample) {
+            return nullptr;
+        }
+        sample->AddBuffer(mf_buf.Get());
+        sample->SetSampleTime(pts_100ns);
+        sample->SetSampleDuration(dur_100ns);
+        return sample;
     }
 
     ComPtr<IMFSample> CreateInputSampleLocked(const ::webrtc::VideoFrame& frame,
@@ -1352,14 +1586,25 @@ private:
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
     ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
+    ComPtr<ID3D11VideoDevice> video_dev_;
+    ComPtr<ID3D11VideoContext> video_ctx_;
+    ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
+    ComPtr<ID3D11VideoProcessor> vp_;
+    UINT vp_src_w_{0};
+    UINT vp_src_h_{0};
+    DXGI_FORMAT vp_src_fmt_{DXGI_FORMAT_UNKNOWN};
+    std::vector<GpuNv12Surface> gpu_nv12_pool_;
+    bool supports_d3d11_input_{false};
 };
 
 class WinMfVideoDecoder final : public ::webrtc::VideoDecoder {
 public:
-    explicit WinMfVideoDecoder(MfCodecKind kind)
+    WinMfVideoDecoder(MfCodecKind kind, bool prefer_hw_codecs, bool has_sw_fallback)
         : kind_(kind),
-          desc_(GetMfCodecDescriptor(kind)) {
-        auto probe = ProbeFirstMft(kind_, /*is_encoder=*/false, /*prefer_hw=*/true);
+          desc_(GetMfCodecDescriptor(kind)),
+          prefer_hw_codecs_(prefer_hw_codecs),
+          has_sw_fallback_(has_sw_fallback) {
+        auto probe = ProbeFirstMft(kind_, /*is_encoder=*/false, prefer_hw_codecs_);
         decoder_name_ = std::move(probe.name);
         is_hardware_ = probe.is_hardware;
     }
@@ -1385,7 +1630,7 @@ public:
             ? static_cast<uint32_t>(settings.max_render_resolution().Height())
             : 720u;
 
-        const auto candidates = EnumerateMftCandidates(kind_, /*is_encoder=*/false, /*prefer_hw=*/true);
+        const auto candidates = EnumerateMftCandidates(kind_, /*is_encoder=*/false, prefer_hw_codecs_);
         for (const auto& cand : candidates) {
             if (TryConfigureDecoderCandidateLocked(cand, init_w, init_h)) {
                 configured_ = true;
@@ -1450,12 +1695,12 @@ public:
         if (is_async_) {
             if (!WaitForAsyncNeedInputAndDrainOutputsLocked()) {
                 pending_timestamps_.pop_back();
-                return WEBRTC_VIDEO_CODEC_ERROR;
+                return FailCode();
             }
             hr = transform_->ProcessInput(input_stream_id_, sample.Get(), 0);
             if (FAILED(hr)) {
                 pending_timestamps_.pop_back();
-                return WEBRTC_VIDEO_CODEC_ERROR;
+                return FailCode();
             }
             if (need_input_count_ > 0) --need_input_count_;
             const auto wait_budget =
@@ -1474,7 +1719,7 @@ public:
             }
             if (FAILED(hr)) {
                 pending_timestamps_.pop_back();
-                return WEBRTC_VIDEO_CODEC_ERROR;
+                return FailCode();
             }
             DrainSyncOutputsLocked();
         }
@@ -1795,8 +2040,15 @@ private:
         const int cy = static_cast<int>(crop_y_ & ~1u);
         const int plane_w = std::max(w + cx, static_cast<int>(coded_width_));
         const int plane_h = std::max(h + cy, static_cast<int>(coded_height_));
-        auto i420 = ::webrtc::I420Buffer::Create(w, h);
-        if (!i420) return;
+        ::webrtc::scoped_refptr<::webrtc::NV12Buffer> nv12;
+        ::webrtc::scoped_refptr<::webrtc::I420Buffer> i420;
+        if (output_is_nv12_) {
+            nv12 = ::webrtc::NV12Buffer::Create(w, h);
+            if (!nv12) return;
+        } else {
+            i420 = ::webrtc::I420Buffer::Create(w, h);
+            if (!i420) return;
+        }
 
         bool copied = false;
         ComPtr<IMFMediaBuffer> first_buf;
@@ -1822,13 +2074,9 @@ private:
                                  static_cast<size_t>(abs_pitch) * static_cast<size_t>(plane_h + uv_h - 1 - (cy / 2)) +
                                  cx;
                     }
-                    libyuv::NV12ToI420(
-                        y_ptr, eff_stride,
-                        uv_ptr, eff_stride,
-                        i420->MutableDataY(), i420->StrideY(),
-                        i420->MutableDataU(), i420->StrideU(),
-                        i420->MutableDataV(), i420->StrideV(),
-                        w, h);
+                    libyuv::CopyPlane(y_ptr, eff_stride, nv12->MutableDataY(), nv12->StrideY(), w, h);
+                    libyuv::CopyPlane(uv_ptr, eff_stride, nv12->MutableDataUV(), nv12->StrideUV(),
+                                      ((w + 1) / 2) * 2, (h + 1) / 2);
                     copied = true;
                 }
             }
@@ -1875,13 +2123,9 @@ private:
                         uv_ptr = data + y_plane_bytes +
                                  static_cast<size_t>(abs_stride) * static_cast<size_t>(src_uv_h - 1 - (cy / 2)) + cx;
                     }
-                    libyuv::NV12ToI420(
-                        y_ptr, eff_stride,
-                        uv_ptr, eff_stride,
-                        i420->MutableDataY(), i420->StrideY(),
-                        i420->MutableDataU(), i420->StrideU(),
-                        i420->MutableDataV(), i420->StrideV(),
-                        w, h);
+                    libyuv::CopyPlane(y_ptr, eff_stride, nv12->MutableDataY(), nv12->StrideY(), w, h);
+                    libyuv::CopyPlane(uv_ptr, eff_stride, nv12->MutableDataUV(), nv12->StrideUV(),
+                                      ((w + 1) / 2) * 2, (h + 1) / 2);
                     copied = true;
                 }
             } else {
@@ -1922,16 +2166,26 @@ private:
         (void)sample->GetSampleTime(&out_pts_100ns);
         const PendingTimestamp ts = ConsumePendingByPts(pending_timestamps_, out_pts_100ns);
 
+        ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> out_fb =
+            nv12 ? ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer>(nv12)
+                 : ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer>(i420);
+
         ::webrtc::VideoFrame decoded = ::webrtc::VideoFrame::Builder()
-            .set_video_frame_buffer(i420)
+            .set_video_frame_buffer(std::move(out_fb))
             .set_rtp_timestamp(ts.rtp_timestamp)
             .set_ntp_time_ms(ts.ntp_time_ms)
             .build();
         callback_->Decoded(decoded);
     }
 
+    int32_t FailCode() const noexcept {
+        return has_sw_fallback_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ERROR;
+    }
+
     MfCodecKind kind_;
     const MfCodecDescriptor& desc_;
+    bool prefer_hw_codecs_{true};
+    bool has_sw_fallback_{false};
     std::string decoder_name_;
     bool is_hardware_{false};
     mutable std::mutex mutex_;
@@ -2076,11 +2330,13 @@ private:
 
 class WinHardwareVideoDecoderFactory final : public ::webrtc::VideoDecoderFactory {
 public:
-    explicit WinHardwareVideoDecoderFactory(std::unique_ptr<::webrtc::VideoDecoderFactory> builtin)
-        : builtin_(std::move(builtin)) {
-        mf_h264_ = ProbeFirstMft(MfCodecKind::kH264, /*is_encoder=*/false, /*prefer_hw=*/true);
-        mf_h265_ = ProbeFirstMft(MfCodecKind::kH265, /*is_encoder=*/false, /*prefer_hw=*/true);
-        mf_av1_ = ProbeFirstMft(MfCodecKind::kAv1, /*is_encoder=*/false, /*prefer_hw=*/true);
+    WinHardwareVideoDecoderFactory(std::unique_ptr<::webrtc::VideoDecoderFactory> builtin,
+                                   bool prefer_hw_codecs)
+        : builtin_(std::move(builtin)),
+          prefer_hw_codecs_(prefer_hw_codecs) {
+        mf_h264_ = ProbeFirstMft(MfCodecKind::kH264, /*is_encoder=*/false, prefer_hw_codecs_);
+        mf_h265_ = ProbeFirstMft(MfCodecKind::kH265, /*is_encoder=*/false, prefer_hw_codecs_);
+        mf_av1_ = ProbeFirstMft(MfCodecKind::kAv1, /*is_encoder=*/false, prefer_hw_codecs_);
     }
 
     std::vector<::webrtc::SdpVideoFormat> GetSupportedFormats() const override {
@@ -2137,8 +2393,12 @@ public:
         const auto kind = ParseMfCodecKind(format);
         const auto* probe = kind ? ProbeForKind(*kind) : nullptr;
         if (kind && probe && probe->available()) {
-            auto mf = std::make_unique<WinMfVideoDecoder>(*kind);
-            if (auto sw = builtin_->Create(env, format)) {
+            auto sw = builtin_->Create(env, format);
+            if (!prefer_hw_codecs_ && !probe->is_hardware && sw) {
+                return sw;
+            }
+            auto mf = std::make_unique<WinMfVideoDecoder>(*kind, prefer_hw_codecs_, sw != nullptr);
+            if (sw) {
                 return ::webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
                     env, std::move(sw), std::move(mf));
             }
@@ -2163,9 +2423,240 @@ private:
     }
 
     std::unique_ptr<::webrtc::VideoDecoderFactory> builtin_;
+    bool prefer_hw_codecs_{true};
     MftProbeInfo mf_h264_;
     MftProbeInfo mf_h265_;
     MftProbeInfo mf_av1_;
+};
+
+class WinSdkD3D11VideoFrameBuffer final : public WinD3D11NativeFrameBuffer {
+public:
+    WinSdkD3D11VideoFrameBuffer(ComPtr<ID3D11Texture2D> texture,
+                                ComPtr<ID3D11Device> device,
+                                int adapted_w,
+                                int adapted_h,
+                                int crop_w,
+                                int crop_h,
+                                int crop_x,
+                                int crop_y,
+                                void* retain_token = nullptr,
+                                void (*release_fn)(void*) = nullptr,
+                                ::webrtc::scoped_refptr<const VideoFrameBuffer> parent_ref = nullptr)
+        : texture_(std::move(texture)),
+          device_(std::move(device)),
+          adapted_w_(adapted_w),
+          adapted_h_(adapted_h),
+          crop_w_(crop_w),
+          crop_h_(crop_h),
+          crop_x_(crop_x),
+          crop_y_(crop_y),
+          retain_token_(retain_token),
+          release_fn_(release_fn),
+          parent_ref_(std::move(parent_ref)) {}
+
+    Type type() const override { return Type::kNative; }
+    int width() const override { return adapted_w_; }
+    int height() const override { return adapted_h_; }
+    std::string storage_representation() const override { return "rocc_d3d11_texture2d"; }
+
+    ID3D11Texture2D* D3D11Texture() const noexcept override { return texture_.Get(); }
+    ID3D11Device* D3D11Device() const noexcept override { return device_.Get(); }
+    int CropX() const noexcept override { return crop_x_; }
+    int CropY() const noexcept override { return crop_y_; }
+    int CropWidth() const noexcept override { return crop_w_; }
+    int CropHeight() const noexcept override { return crop_h_; }
+
+    ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> CropAndScale(
+        int offset_x,
+        int offset_y,
+        int crop_width,
+        int crop_height,
+        int scaled_width,
+        int scaled_height) override {
+        if (crop_width <= 0 || crop_height <= 0 || scaled_width <= 0 || scaled_height <= 0) {
+            return nullptr;
+        }
+        const int next_x = crop_x_ + (offset_x * crop_w_) / std::max(1, adapted_w_);
+        const int next_y = crop_y_ + (offset_y * crop_h_) / std::max(1, adapted_h_);
+        const int next_cw = std::max(1, (crop_width * crop_w_) / std::max(1, adapted_w_));
+        const int next_ch = std::max(1, (crop_height * crop_h_) / std::max(1, adapted_h_));
+        // Retain self via COM refcounts directly on texture_ / device_.
+        return ::webrtc::make_ref_counted<WinSdkD3D11VideoFrameBuffer>(
+            texture_, device_, scaled_width, scaled_height,
+            next_cw, next_ch, next_x, next_y, nullptr, nullptr,
+            ::webrtc::scoped_refptr<const VideoFrameBuffer>(this));
+    }
+
+    ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> GetMappedFrameBuffer(
+        std::span<Type> types) override {
+        bool wants_nv12 = false;
+        bool wants_i420 = false;
+        for (Type t : types) {
+            if (t == Type::kNV12) wants_nv12 = true;
+            if (t == Type::kI420) wants_i420 = true;
+        }
+        if (wants_nv12) {
+            if (auto nv12 = ReadbackToNV12()) {
+                return nv12;
+            }
+        }
+        if (wants_i420) {
+            return ToI420();
+        }
+        return nullptr;
+    }
+
+    ::webrtc::scoped_refptr<::webrtc::I420BufferInterface> ToI420() override {
+        if (!texture_ || !device_) return nullptr;
+        D3D11_TEXTURE2D_DESC src_desc{};
+        texture_->GetDesc(&src_desc);
+
+        ComPtr<ID3D11DeviceContext> ctx;
+        device_->GetImmediateContext(&ctx);
+        if (!ctx) return nullptr;
+
+        D3D11_TEXTURE2D_DESC stg_desc = src_desc;
+        stg_desc.MipLevels = 1;
+        stg_desc.ArraySize = 1;
+        stg_desc.SampleDesc.Count = 1;
+        stg_desc.SampleDesc.Quality = 0;
+        stg_desc.Usage = D3D11_USAGE_STAGING;
+        stg_desc.BindFlags = 0;
+        stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stg_desc.MiscFlags = 0;
+
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device_->CreateTexture2D(&stg_desc, nullptr, &staging)) || !staging) {
+            return nullptr;
+        }
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), 0, nullptr);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return nullptr;
+        }
+
+        const int cx = std::max(0, std::min(crop_x_, static_cast<int>(src_desc.Width) - 1));
+        const int cy = std::max(0, std::min(crop_y_, static_cast<int>(src_desc.Height) - 1));
+        const int cw = std::max(1, std::min(crop_w_, static_cast<int>(src_desc.Width) - cx));
+        const int ch = std::max(1, std::min(crop_h_, static_cast<int>(src_desc.Height) - cy));
+        const int pitch = static_cast<int>(mapped.RowPitch);
+        const auto* base = static_cast<const uint8_t*>(mapped.pData);
+
+        auto roi_i420 = ::webrtc::I420Buffer::Create(cw, ch);
+        bool ok = false;
+        if (roi_i420) {
+            if (src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                const uint8_t* ptr = base + static_cast<size_t>(cy) * pitch + static_cast<size_t>(cx) * 4u;
+                ok = (libyuv::ARGBToI420(ptr, pitch,
+                                         roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                         roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                         roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                         cw, ch) == 0);
+            } else if (src_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                const uint8_t* ptr = base + static_cast<size_t>(cy) * pitch + static_cast<size_t>(cx) * 4u;
+                ok = (libyuv::ABGRToI420(ptr, pitch,
+                                         roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                         roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                         roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                         cw, ch) == 0);
+            } else if (src_desc.Format == DXGI_FORMAT_NV12) {
+                const int cx_e = cx & ~1;
+                const int cy_e = cy & ~1;
+                const uint8_t* y_ptr = base + static_cast<size_t>(cy_e) * pitch + cx_e;
+                const uint8_t* uv_ptr =
+                    base + (static_cast<size_t>(src_desc.Height) + static_cast<size_t>(cy_e / 2)) * pitch + cx_e;
+                ok = (libyuv::NV12ToI420(y_ptr, pitch, uv_ptr, pitch,
+                                         roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                         roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                         roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                         cw, ch) == 0);
+            }
+        }
+        ctx->Unmap(staging.Get(), 0);
+        if (!ok || !roi_i420) return nullptr;
+        if (cw == adapted_w_ && ch == adapted_h_) {
+            return roi_i420;
+        }
+        auto scaled = ::webrtc::I420Buffer::Create(adapted_w_, adapted_h_);
+        if (!scaled) return nullptr;
+        scaled->ScaleFrom(*roi_i420);
+        return scaled;
+    }
+
+protected:
+    ~WinSdkD3D11VideoFrameBuffer() override {
+        texture_.Reset();
+        device_.Reset();
+        if (release_fn_ && retain_token_) {
+            release_fn_(retain_token_);
+        }
+    }
+
+private:
+    ::webrtc::scoped_refptr<::webrtc::NV12Buffer> ReadbackToNV12() {
+        if (!texture_ || !device_) return nullptr;
+        D3D11_TEXTURE2D_DESC src_desc{};
+        texture_->GetDesc(&src_desc);
+        if (src_desc.Format != DXGI_FORMAT_NV12) return nullptr;
+        ComPtr<ID3D11DeviceContext> ctx;
+        device_->GetImmediateContext(&ctx);
+        if (!ctx) return nullptr;
+
+        D3D11_TEXTURE2D_DESC stg_desc = src_desc;
+        stg_desc.MipLevels = 1;
+        stg_desc.ArraySize = 1;
+        stg_desc.SampleDesc.Count = 1;
+        stg_desc.SampleDesc.Quality = 0;
+        stg_desc.Usage = D3D11_USAGE_STAGING;
+        stg_desc.BindFlags = 0;
+        stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stg_desc.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device_->CreateTexture2D(&stg_desc, nullptr, &staging)) || !staging) {
+            return nullptr;
+        }
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), 0, nullptr);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return nullptr;
+        }
+        const int cx = std::max(0, crop_x_ & ~1);
+        const int cy = std::max(0, crop_y_ & ~1);
+        const int cw = std::max(1, std::min(crop_w_, static_cast<int>(src_desc.Width) - cx));
+        const int ch = std::max(1, std::min(crop_h_, static_cast<int>(src_desc.Height) - cy));
+        const int pitch = static_cast<int>(mapped.RowPitch);
+        const auto* base = static_cast<const uint8_t*>(mapped.pData);
+        const uint8_t* y_ptr = base + static_cast<size_t>(cy) * pitch + cx;
+        const uint8_t* uv_ptr = base + (static_cast<size_t>(src_desc.Height) + static_cast<size_t>(cy / 2)) * pitch + cx;
+        auto out = ::webrtc::NV12Buffer::Create(adapted_w_, adapted_h_);
+        if (out) {
+            if (cw == adapted_w_ && ch == adapted_h_) {
+                libyuv::CopyPlane(y_ptr, pitch, out->MutableDataY(), out->StrideY(), adapted_w_, adapted_h_);
+                libyuv::CopyPlane(uv_ptr, pitch, out->MutableDataUV(), out->StrideUV(),
+                                  ((adapted_w_ + 1) / 2) * 2, (adapted_h_ + 1) / 2);
+            } else {
+                libyuv::NV12Scale(y_ptr, pitch, uv_ptr, pitch, cw, ch,
+                                  out->MutableDataY(), out->StrideY(),
+                                  out->MutableDataUV(), out->StrideUV(),
+                                  adapted_w_, adapted_h_, libyuv::kFilterBox);
+            }
+        }
+        ctx->Unmap(staging.Get(), 0);
+        return out;
+    }
+
+    ComPtr<ID3D11Texture2D> texture_;
+    ComPtr<ID3D11Device> device_;
+    int adapted_w_{0};
+    int adapted_h_{0};
+    int crop_w_{0};
+    int crop_h_{0};
+    int crop_x_{0};
+    int crop_y_{0};
+    void* retain_token_{nullptr};
+    void (*release_fn_)(void*){nullptr};
+    ::webrtc::scoped_refptr<const VideoFrameBuffer> parent_ref_;
 };
 
 }  // namespace
@@ -2176,9 +2667,121 @@ std::unique_ptr<::webrtc::VideoEncoderFactory> CreateWinVideoEncoderFactory(
         ::webrtc::CreateBuiltinVideoEncoderFactory(), prefer_hw_codecs);
 }
 
-std::unique_ptr<::webrtc::VideoDecoderFactory> CreateWinVideoDecoderFactory() {
+std::unique_ptr<::webrtc::VideoDecoderFactory> CreateWinVideoDecoderFactory(
+    bool prefer_hw_codecs) {
     return std::make_unique<WinHardwareVideoDecoderFactory>(
-        ::webrtc::CreateBuiltinVideoDecoderFactory());
+        ::webrtc::CreateBuiltinVideoDecoderFactory(), prefer_hw_codecs);
+}
+
+bool WinInspectAndRetainD3D11Texture(void* d3d11_texture2d,
+                                      void* d3d11_device,
+                                      int* out_width,
+                                      int* out_height,
+                                      int* out_pixel_format,
+                                      void** out_retained_tex,
+                                      void** out_retained_dev) {
+    if (!d3d11_texture2d || !out_width || !out_height || !out_pixel_format ||
+        !out_retained_tex || !out_retained_dev) {
+        return false;
+    }
+    auto* tex = static_cast<ID3D11Texture2D*>(d3d11_texture2d);
+    D3D11_TEXTURE2D_DESC desc{};
+    tex->GetDesc(&desc);
+    if (desc.Width == 0 || desc.Height == 0 || desc.Width > 16384 || desc.Height > 16384) {
+        return false;
+    }
+    int mapped_fmt = -1;
+    if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        mapped_fmt = static_cast<int>(NativePixelFormat::BGRA);
+    } else if (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+        mapped_fmt = static_cast<int>(NativePixelFormat::RGBA);
+    } else if (desc.Format == DXGI_FORMAT_NV12) {
+        mapped_fmt = static_cast<int>(NativePixelFormat::NV12);
+    } else {
+        return false;
+    }
+    ID3D11Device* dev = static_cast<ID3D11Device*>(d3d11_device);
+    if (dev) {
+        dev->AddRef();
+    } else {
+        tex->GetDevice(&dev);
+    }
+    if (!dev) return false;
+    tex->AddRef();
+    *out_width = static_cast<int>(desc.Width);
+    *out_height = static_cast<int>(desc.Height);
+    *out_pixel_format = mapped_fmt;
+    *out_retained_tex = tex;
+    *out_retained_dev = dev;
+    return true;
+}
+
+void WinReleaseD3D11Texture(void* retained_tex, void* retained_dev) {
+    if (retained_tex) {
+        static_cast<ID3D11Texture2D*>(retained_tex)->Release();
+    }
+    if (retained_dev) {
+        static_cast<ID3D11Device*>(retained_dev)->Release();
+    }
+}
+
+::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> WinWrapD3D11Texture(
+    void* d3d11_texture2d,
+    void* d3d11_device,
+    int adapted_width,
+    int adapted_height,
+    int crop_width,
+    int crop_height,
+    int crop_x,
+    int crop_y,
+    void* retain_token,
+    void* (*retain_fn)(void*),
+    void (*release_fn)(void*)) {
+    if (!d3d11_texture2d) return nullptr;
+    auto* tex = static_cast<ID3D11Texture2D*>(d3d11_texture2d);
+    ComPtr<ID3D11Device> dev;
+    if (d3d11_device) {
+        dev = static_cast<ID3D11Device*>(d3d11_device);
+    } else {
+        tex->GetDevice(&dev);
+    }
+    if (!dev) return nullptr;
+    void* pinned = (retain_fn && retain_token) ? retain_fn(retain_token) : nullptr;
+    return ::webrtc::make_ref_counted<WinSdkD3D11VideoFrameBuffer>(
+        ComPtr<ID3D11Texture2D>(tex),
+        std::move(dev),
+        adapted_width,
+        adapted_height,
+        crop_width,
+        crop_height,
+        crop_x,
+        crop_y,
+        pinned,
+        release_fn);
+}
+
+void WinProbeHardwareCodecSupport(bool prefer_hw_codecs,
+                                  bool* h264_enc,
+                                  bool* h264_dec,
+                                  bool* h265_enc,
+                                  bool* h265_dec,
+                                  bool* av1_enc,
+                                  bool* av1_dec,
+                                  std::string& adapter_out) {
+    const auto h264_e = ProbeFirstMft(MfCodecKind::kH264, /*is_encoder=*/true, prefer_hw_codecs);
+    const auto h264_d = ProbeFirstMft(MfCodecKind::kH264, /*is_encoder=*/false, prefer_hw_codecs);
+    const auto h265_e = ProbeFirstMft(MfCodecKind::kH265, /*is_encoder=*/true, prefer_hw_codecs);
+    const auto h265_d = ProbeFirstMft(MfCodecKind::kH265, /*is_encoder=*/false, prefer_hw_codecs);
+    const auto av1_e = ProbeFirstMft(MfCodecKind::kAv1, /*is_encoder=*/true, prefer_hw_codecs);
+    const auto av1_d = ProbeFirstMft(MfCodecKind::kAv1, /*is_encoder=*/false, prefer_hw_codecs);
+    if (h264_enc) *h264_enc = h264_e.is_hardware;
+    if (h264_dec) *h264_dec = h264_d.is_hardware;
+    if (h265_enc) *h265_enc = h265_e.is_hardware;
+    if (h265_dec) *h265_dec = h265_d.is_hardware;
+    if (av1_enc) *av1_enc = av1_e.is_hardware;
+    if (av1_dec) *av1_dec = av1_d.is_hardware;
+    adapter_out = !h264_e.name.empty() ? h264_e.name
+                : (!h264_d.name.empty() ? h264_d.name : "MediaFoundation");
 }
 
 }  // namespace rocc::webrtc::internal

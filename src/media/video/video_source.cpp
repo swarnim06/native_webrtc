@@ -75,11 +75,29 @@ Error VideoSource::PushFrame(const std::shared_ptr<const VideoFrameBuffer>& buff
     if (!buffer || !buffer->IsValid()) {
         return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrameBuffer");
     }
+    char err_buf[512] = {0};
+    if (buffer->native_type() != NativeBufferType::None && buffer->native_handle() != nullptr) {
+        const int code = internal::NativeVideoSource_PushNative(
+            impl_->native_source_,
+            buffer->width(),
+            buffer->height(),
+            static_cast<int>(buffer->format()),
+            static_cast<int>(rotation),
+            timestamp_us,
+            static_cast<int>(buffer->native_type()),
+            buffer->native_handle(),
+            buffer->native_aux_handle(),
+            const_cast<void*>(static_cast<const void*>(&buffer)),
+            &VideoSource::RetainBufferToken,
+            &VideoSource::ReleaseBufferToken,
+            err_buf,
+            sizeof(err_buf));
+        return internal::CodeToError(code, err_buf);
+    }
     const VideoFrameView view = buffer->View(timestamp_us, rotation);
     if (!view.IsValid()) {
         return Error::Make(ErrorCode::InvalidArgument, "Invalid VideoFrameBuffer view");
     }
-    char err_buf[512] = {0};
     const int code = internal::NativeVideoSource_PushView(
         impl_->native_source_,
         view.width,

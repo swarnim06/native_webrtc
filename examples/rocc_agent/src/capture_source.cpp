@@ -60,6 +60,14 @@ void ScreencastTrackSource::OnCapturedFrame(const rocc::webrtc::VideoFrame& fram
     }
 }
 
+void ScreencastTrackSource::OnCapturedFrameBuffer(
+    const std::shared_ptr<const rocc::webrtc::VideoFrameBuffer>& buffer,
+    int64_t timestamp_us) {
+    if (sdk_source_ && buffer) {
+        (void)sdk_source_->PushFrame(buffer, timestamp_us);
+    }
+}
+
 void ScreencastTrackSource::OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) {
     if (sdk_source_) {
         (void)sdk_source_->PushFrame(view);

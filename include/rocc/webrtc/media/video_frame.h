@@ -115,9 +115,24 @@ public:
     [[nodiscard]] VideoFrameView View(int64_t timestamp_us = 0,
                                       VideoRotation rotation = VideoRotation::Rotation0) const noexcept;
 
-    // Optional Phase 4 GPU-backed descriptor hooks (CPU-backed by default).
+    // GPU-native zero-copy constructors (zero OS/D3D11/CoreVideo headers required by consumers).
+    [[nodiscard]] static std::shared_ptr<VideoFrameBuffer> FromCvPixelBuffer(
+        void* cv_pixel_buffer);
+    [[nodiscard]] static std::shared_ptr<VideoFrameBuffer> FromD3D11Texture2D(
+        void* d3d11_texture2d, void* d3d11_device = nullptr);
+    [[nodiscard]] static std::shared_ptr<VideoFrameBuffer> WrapNativeHandle(
+        NativeBufferType type,
+        int width,
+        int height,
+        PixelFormat format,
+        void* native_handle,
+        void (*release_fn)(void* handle, void* ctx) = nullptr,
+        void* release_ctx = nullptr,
+        void* aux_handle = nullptr);
+
     [[nodiscard]] NativeBufferType native_type() const noexcept;
     [[nodiscard]] void* native_handle() const noexcept;
+    [[nodiscard]] void* native_aux_handle() const noexcept;
 
 private:
     friend class VideoFrameBufferPool;

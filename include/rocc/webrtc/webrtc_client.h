@@ -24,6 +24,16 @@
 
 namespace rocc::webrtc {
 
+struct HardwareCodecSupport {
+    bool h264_hw_encode{false};
+    bool h264_hw_decode{false};
+    bool h265_hw_encode{false};
+    bool h265_hw_decode{false};
+    bool av1_hw_encode{false};
+    bool av1_hw_decode{false};
+    std::string adapter_name;
+};
+
 namespace internal {
 struct NativeHandleAccess;
 }  // namespace internal
@@ -80,6 +90,7 @@ public:
         MediaKind kind) const;
     [[nodiscard]] Result<std::vector<RtpCodecCapabilityInfo>> GetReceiverCapabilities(
         MediaKind kind) const;
+    [[nodiscard]] Result<HardwareCodecSupport> GetHardwareCodecSupport() const;
 
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] size_t ActivePeerConnectionCount() const noexcept;

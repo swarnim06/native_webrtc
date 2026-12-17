@@ -294,6 +294,17 @@ ROCC_NATIVE_API int NativeFactory_GetRtpCapabilities(RoccNativeFactory* factory,
                                                      void* ctx,
                                                      char* err_buf,
                                                      size_t err_cap);
+ROCC_NATIVE_API int NativeFactory_GetHardwareCodecSupport(RoccNativeFactory* factory,
+                                                          bool* h264_enc,
+                                                          bool* h264_dec,
+                                                          bool* h265_enc,
+                                                          bool* h265_dec,
+                                                          bool* av1_enc,
+                                                          bool* av1_dec,
+                                                          NativeStringItemFn adapter_cb,
+                                                          void* adapter_ctx,
+                                                          char* err_buf,
+                                                          size_t err_cap);
 
 ROCC_NATIVE_API RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
                                               const NativePcConfig* config,
@@ -426,6 +437,20 @@ ROCC_NATIVE_API int NativeVideoSource_PushView(RoccNativeVideoSource* src,
                                                void (*release_fn)(void*),
                                                char* err_buf,
                                                size_t err_cap);
+ROCC_NATIVE_API int NativeVideoSource_PushNative(RoccNativeVideoSource* src,
+                                                 int width,
+                                                 int height,
+                                                 int pixel_format,
+                                                 int rotation_deg,
+                                                 int64_t timestamp_us,
+                                                 int native_type,
+                                                 void* native_handle,
+                                                 void* native_aux_handle,
+                                                 void* retain_token,
+                                                 void* (*retain_fn)(void*),
+                                                 void (*release_fn)(void*),
+                                                 char* err_buf,
+                                                 size_t err_cap);
 ROCC_NATIVE_API uint64_t NativeVideoSource_DeliveredFrames(RoccNativeVideoSource* src);
 ROCC_NATIVE_API uint64_t NativeVideoSource_DroppedFrames(RoccNativeVideoSource* src);
 ROCC_NATIVE_API ::webrtc::VideoTrackSourceInterface* NativeVideoSource_Raw(
@@ -566,7 +591,22 @@ ROCC_NATIVE_API int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver*
 ROCC_NATIVE_API ::webrtc::RtpTransceiverInterface* NativeTransceiver_Raw(
     RoccNativeTransceiver* tx);
 
-// VideoFrame conversion (SIMD via libyuv)
+// VideoFrame conversion (SIMD via libyuv) & native GPU surface inspection
+ROCC_NATIVE_API bool NativeVideoBuffer_InspectCvPixelBuffer(void* cv_pixel_buffer,
+                                                            int* out_width,
+                                                            int* out_height,
+                                                            int* out_pixel_format,
+                                                            void** out_retained_handle);
+ROCC_NATIVE_API void NativeVideoBuffer_ReleaseCvPixelBuffer(void* handle);
+ROCC_NATIVE_API bool NativeVideoBuffer_InspectD3D11Texture(void* d3d11_texture2d,
+                                                           void* d3d11_device,
+                                                           int* out_width,
+                                                           int* out_height,
+                                                           int* out_pixel_format,
+                                                           void** out_retained_tex,
+                                                           void** out_retained_dev);
+ROCC_NATIVE_API void NativeVideoBuffer_ReleaseD3D11Texture(void* retained_tex,
+                                                           void* retained_dev);
 ROCC_NATIVE_API bool NativeVideoFrame_ConvertToBgra(int pixel_format,
                                                     int width,
                                                     int height,

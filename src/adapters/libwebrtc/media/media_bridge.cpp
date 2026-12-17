@@ -26,6 +26,8 @@
 
 #ifdef __APPLE__
 #include "platform/macos/mac_codec_factory.h"
+#elif defined(_WIN32)
+#include "platform/windows/win_codec_factory.h"
 #endif
 
 #include <algorithm>
@@ -804,6 +806,135 @@ public:
 
         ::webrtc::VideoFrame out_frame = ::webrtc::VideoFrame::Builder()
                                              .set_video_frame_buffer(out_buf)
+                                             .set_timestamp_us(ts_us)
+                                             .set_rotation(ToNativeRotation(rotation_deg))
+                                             .build();
+        delivered_frames_.fetch_add(1, std::memory_order_relaxed);
+        OnFrame(out_frame);
+        return Error::Ok();
+    }
+
+    Error PushNative(int width,
+                     int height,
+                     int pixel_format,
+                     int rotation_deg,
+                     int64_t timestamp_us,
+                     int native_type,
+                     void* native_handle,
+                     void* native_aux_handle,
+                     void* retain_token,
+                     void* (*retain_fn)(void*),
+                     void (*release_fn)(void*)) {
+        constexpr int kMaxInt = (std::numeric_limits<int>::max)();
+        if (width <= 0 || height <= 0 || width > kMaxInt - 1 || height > kMaxInt - 1 ||
+            !native_handle) {
+            return Error::Make(ErrorCode::InvalidArgument, "Invalid native VideoFrame dimensions or handle");
+        }
+        const int64_t ts_us = (timestamp_us > 0) ? timestamp_us : ::webrtc::TimeMicros();
+
+        int adapted_w = 0;
+        int adapted_h = 0;
+        int crop_w = 0;
+        int crop_h = 0;
+        int crop_x = 0;
+        int crop_y = 0;
+        if (!AdaptFrame(width,
+                        height,
+                        ts_us,
+                        &adapted_w,
+                        &adapted_h,
+                        &crop_w,
+                        &crop_h,
+                        &crop_x,
+                        &crop_y)) {
+            dropped_frames_.fetch_add(1, std::memory_order_relaxed);
+            OnFrameDropped();
+            return Error::Ok();
+        }
+        if (adapted_w <= 0 || adapted_h <= 0 || crop_w <= 0 || crop_h <= 0) {
+            return Error::Make(ErrorCode::InternalError, "Invalid adapted frame dimensions");
+        }
+
+        const int x_even = std::max(0, crop_x & ~1);
+        const int y_even = std::max(0, crop_y & ~1);
+        const int safe_crop_w = std::min(crop_w, width - x_even);
+        const int safe_crop_h = std::min(crop_h, height - y_even);
+        if (safe_crop_w <= 0 || safe_crop_h <= 0) {
+            return Error::Make(ErrorCode::InternalError, "Invalid adapted crop region");
+        }
+
+        ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> out_buf;
+#ifdef __APPLE__
+        (void)native_aux_handle;
+        (void)retain_token;
+        (void)retain_fn;
+        (void)release_fn;
+        if (native_type == 1 /* CvPixelBuffer */) {
+            out_buf = MacWrapCvPixelBuffer(
+                native_handle, adapted_w, adapted_h, safe_crop_w, safe_crop_h, x_even, y_even);
+            if (!out_buf) {
+                if (pixel_format == static_cast<int>(PixelFormat::NV12)) {
+                    auto nv12 = PooledNV12Buffer::Create(frame_pool_, width, height);
+                    if (nv12 && MacReadCvPixelBufferPlanes(
+                                    native_handle,
+                                    nv12->MutableDataY(),
+                                    nv12->StrideY(),
+                                    nv12->MutableDataUV(),
+                                    nv12->StrideUV(),
+                                    nullptr,
+                                    0,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr)) {
+                        return PushView(width, height, pixel_format, rotation_deg, ts_us,
+                                        nv12->DataY(), nv12->DataUV(), nullptr,
+                                        nv12->StrideY(), nv12->StrideUV(), 0, 0,
+                                        nullptr, nullptr, nullptr);
+                    }
+                } else {
+                    std::vector<uint8_t> bgra(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+                    const int bgra_stride = width * 4;
+                    if (MacReadCvPixelBufferPlanes(
+                            native_handle,
+                            nullptr, 0, nullptr, 0,
+                            bgra.data(), bgra_stride, nullptr, nullptr, nullptr)) {
+                        return PushView(width, height, pixel_format, rotation_deg, ts_us,
+                                        bgra.data(), nullptr, nullptr, bgra_stride, 0, 0, bgra.size(),
+                                        nullptr, nullptr, nullptr);
+                    }
+                }
+            }
+        }
+#elif defined(_WIN32)
+        (void)pixel_format;
+        if (native_type == 2 /* D3D11Texture2D */) {
+            out_buf = WinWrapD3D11Texture(
+                native_handle,
+                native_aux_handle,
+                adapted_w,
+                adapted_h,
+                safe_crop_w,
+                safe_crop_h,
+                x_even,
+                y_even,
+                retain_token,
+                retain_fn,
+                release_fn);
+        }
+#else
+        (void)pixel_format;
+        (void)native_type;
+        (void)native_aux_handle;
+        (void)retain_token;
+        (void)retain_fn;
+        (void)release_fn;
+#endif
+        if (!out_buf) {
+            return Error::Make(ErrorCode::Unsupported, "Unsupported native GPU VideoFrameBuffer handle");
+        }
+
+        ::webrtc::VideoFrame out_frame = ::webrtc::VideoFrame::Builder()
+                                             .set_video_frame_buffer(std::move(out_buf))
                                              .set_timestamp_us(ts_us)
                                              .set_rotation(ToNativeRotation(rotation_deg))
                                              .build();
@@ -2463,6 +2594,43 @@ int NativeVideoSource_PushView(RoccNativeVideoSource* src,
     return 0;
 }
 
+int NativeVideoSource_PushNative(RoccNativeVideoSource* src,
+                                 int width,
+                                 int height,
+                                 int pixel_format,
+                                 int rotation_deg,
+                                 int64_t timestamp_us,
+                                 int native_type,
+                                 void* native_handle,
+                                 void* native_aux_handle,
+                                 void* retain_token,
+                                 void* (*retain_fn)(void*),
+                                 void (*release_fn)(void*),
+                                 char* err_buf,
+                                 size_t err_cap) {
+    auto s = CopyVideoSourceRef(src);
+    if (!s) {
+        WriteNativeErr(err_buf, err_cap, "VideoSource is closed or null");
+        return static_cast<int>(ErrorCode::InvalidState);
+    }
+    Error err = s->PushNative(width,
+                              height,
+                              pixel_format,
+                              rotation_deg,
+                              timestamp_us,
+                              native_type,
+                              native_handle,
+                              native_aux_handle,
+                              retain_token,
+                              retain_fn,
+                              release_fn);
+    if (!err.ok()) {
+        WriteNativeErr(err_buf, err_cap, err.message);
+        return static_cast<int>(err.code);
+    }
+    return 0;
+}
+
 uint64_t NativeVideoSource_DeliveredFrames(RoccNativeVideoSource* src) {
     auto s = CopyVideoSourceRef(src);
     return s ? s->DeliveredFrames() : 0;
@@ -3404,6 +3572,69 @@ bool NativeVideoFrame_ConvertToI420(int pixel_format,
         }
     }
     return false;
+}
+
+bool NativeVideoBuffer_InspectCvPixelBuffer(void* cv_pixel_buffer,
+                                            int* out_width,
+                                            int* out_height,
+                                            int* out_pixel_format,
+                                            void** out_retained_handle) {
+#ifdef __APPLE__
+    return MacInspectAndRetainCvPixelBuffer(
+        cv_pixel_buffer, out_width, out_height, out_pixel_format, out_retained_handle);
+#else
+    (void)cv_pixel_buffer;
+    (void)out_width;
+    (void)out_height;
+    (void)out_pixel_format;
+    (void)out_retained_handle;
+    return false;
+#endif
+}
+
+void NativeVideoBuffer_ReleaseCvPixelBuffer(void* handle) {
+#ifdef __APPLE__
+    MacReleaseCvPixelBuffer(handle, nullptr);
+#else
+    (void)handle;
+#endif
+}
+
+bool NativeVideoBuffer_InspectD3D11Texture(void* d3d11_texture2d,
+                                           void* d3d11_device,
+                                           int* out_width,
+                                           int* out_height,
+                                           int* out_pixel_format,
+                                           void** out_retained_tex,
+                                           void** out_retained_dev) {
+#ifdef _WIN32
+    return WinInspectAndRetainD3D11Texture(
+        d3d11_texture2d,
+        d3d11_device,
+        out_width,
+        out_height,
+        out_pixel_format,
+        out_retained_tex,
+        out_retained_dev);
+#else
+    (void)d3d11_texture2d;
+    (void)d3d11_device;
+    (void)out_width;
+    (void)out_height;
+    (void)out_pixel_format;
+    (void)out_retained_tex;
+    (void)out_retained_dev;
+    return false;
+#endif
+}
+
+void NativeVideoBuffer_ReleaseD3D11Texture(void* retained_tex, void* retained_dev) {
+#ifdef _WIN32
+    WinReleaseD3D11Texture(retained_tex, retained_dev);
+#else
+    (void)retained_tex;
+    (void)retained_dev;
+#endif
 }
 
 }  // namespace rocc::webrtc::internal

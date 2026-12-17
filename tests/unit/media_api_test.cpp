@@ -586,4 +586,84 @@ TEST(MediaApiTest, GetStatsSummaryAndDiagnosticsInvokeCallbackEvenWhenClosed) {
     client->Shutdown();
 }
 
+TEST(MediaApiTest, GetHardwareCodecSupportReportsAdapterAndRespectsFlag) {
+    auto uninit = WebRtcClient::Create(WebRtcClientConfig{});
+    EXPECT_FALSE(uninit->GetHardwareCodecSupport().ok());
+
+    WebRtcClientConfig hw_cfg;
+    hw_cfg.log.min_level = LogLevel::None;
+    hw_cfg.prefer_hardware_codecs = true;
+    auto hw_client = WebRtcClient::Create(hw_cfg);
+    ASSERT_TRUE(hw_client->Initialize().ok());
+    auto hw_res = hw_client->GetHardwareCodecSupport();
+    ASSERT_TRUE(hw_res.ok()) << hw_res.error().message;
+    EXPECT_FALSE(hw_res.value().adapter_name.empty());
+#ifdef __APPLE__
+    EXPECT_TRUE(hw_res.value().h264_hw_encode);
+    EXPECT_TRUE(hw_res.value().h264_hw_decode);
+#endif
+    hw_client->Shutdown();
+
+    WebRtcClientConfig sw_cfg;
+    sw_cfg.log.min_level = LogLevel::None;
+    sw_cfg.prefer_hardware_codecs = false;
+    auto sw_client = WebRtcClient::Create(sw_cfg);
+    ASSERT_TRUE(sw_client->Initialize().ok());
+    auto sw_res = sw_client->GetHardwareCodecSupport();
+    ASSERT_TRUE(sw_res.ok()) << sw_res.error().message;
+    EXPECT_FALSE(sw_res.value().h264_hw_encode);
+    EXPECT_FALSE(sw_res.value().h265_hw_encode);
+    EXPECT_FALSE(sw_res.value().av1_hw_encode);
+    sw_client->Shutdown();
+}
+
+TEST(MediaApiTest, VideoFrameBufferNativeHandleLifecycleAndInvalidInputs) {
+    EXPECT_EQ(VideoFrameBuffer::FromCvPixelBuffer(nullptr), nullptr);
+    EXPECT_EQ(VideoFrameBuffer::FromD3D11Texture2D(nullptr), nullptr);
+
+    int released_count = 0;
+    auto deleter = [](void*, void* ctx) {
+        if (ctx) ++(*static_cast<int*>(ctx));
+    };
+
+    int sentinel = 42;
+    // Invalid type or zero dims must release handle cleanly and return nullptr.
+    EXPECT_EQ(VideoFrameBuffer::WrapNativeHandle(
+                  NativeBufferType::None, 640, 360, PixelFormat::NV12, &sentinel, deleter, &released_count),
+              nullptr);
+    EXPECT_EQ(released_count, 1);
+
+    EXPECT_EQ(VideoFrameBuffer::WrapNativeHandle(
+                  NativeBufferType::DmaBuf, 0, 360, PixelFormat::NV12, &sentinel, deleter, &released_count),
+              nullptr);
+    EXPECT_EQ(released_count, 2);
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+    auto vsrc = client->CreateVideoSource({.is_screencast = true}).value();
+    auto vtrack = client->CreateVideoTrack("native-v0", vsrc).value();
+    auto vsink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(vsink);
+
+    {
+        int aux = 99;
+        auto buf = VideoFrameBuffer::WrapNativeHandle(
+            NativeBufferType::DmaBuf, 640, 360, PixelFormat::NV12, &sentinel, deleter, &released_count, &aux);
+        ASSERT_NE(buf, nullptr);
+        EXPECT_TRUE(buf->IsValid());
+        EXPECT_EQ(buf->width(), 640);
+        EXPECT_EQ(buf->height(), 360);
+        EXPECT_EQ(buf->native_type(), NativeBufferType::DmaBuf);
+        EXPECT_EQ(buf->native_handle(), &sentinel);
+        EXPECT_EQ(buf->native_aux_handle(), &aux);
+        // Synthetic unsupported native handle fails gracefully without crashing.
+        EXPECT_EQ(vsrc->PushFrame(buf, 1000).code, ErrorCode::Unsupported);
+    }
+    vtrack->ClearSinks();
+    EXPECT_EQ(released_count, 3);
+    client->Shutdown();
+}
+
 }  // namespace
