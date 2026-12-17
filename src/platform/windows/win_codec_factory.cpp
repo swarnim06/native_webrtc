@@ -1528,6 +1528,10 @@ private:
         input_stream_id_ = 0;
         output_stream_id_ = 0;
         need_input_count_ = 0;
+        coded_width_ = 0;
+        coded_height_ = 0;
+        crop_x_ = 0;
+        crop_y_ = 0;
         out_width_ = 0;
         out_height_ = 0;
         out_stride_ = 0;
@@ -1563,17 +1567,48 @@ private:
             if (subtype == MFVideoFormat_NV12 || subtype == MFVideoFormat_IYUV) {
                 if (SUCCEEDED(transform_->SetOutputType(output_stream_id_, avail.Get(), 0))) {
                     output_is_nv12_ = (subtype == MFVideoFormat_NV12);
+                    ComPtr<IMFMediaType> cur_type;
+                    IMFMediaType* meta_type =
+                        (SUCCEEDED(transform_->GetOutputCurrentType(output_stream_id_, &cur_type)) && cur_type)
+                            ? cur_type.Get()
+                            : avail.Get();
                     UINT32 w = 0;
                     UINT32 h = 0;
-                    if (SUCCEEDED(::MFGetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                    if (SUCCEEDED(::MFGetAttributeSize(meta_type, MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+                        coded_width_ = w;
+                        coded_height_ = h;
                         out_width_ = w;
                         out_height_ = h;
+                        crop_x_ = 0;
+                        crop_y_ = 0;
+                        MFVideoArea area{};
+                        UINT32 blob_size = 0;
+                        if ((SUCCEEDED(meta_type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                                          reinterpret_cast<UINT8*>(&area),
+                                                          sizeof(area),
+                                                          &blob_size)) ||
+                             SUCCEEDED(meta_type->GetBlob(MF_MT_GEOMETRIC_APERTURE,
+                                                          reinterpret_cast<UINT8*>(&area),
+                                                          sizeof(area),
+                                                          &blob_size))) &&
+                            blob_size == sizeof(area) &&
+                            area.Area.cx > 0 && area.Area.cy > 0) {
+                            const int ox = std::max<int>(0, area.OffsetX.value);
+                            const int oy = std::max<int>(0, area.OffsetY.value);
+                            if (static_cast<uint32_t>(ox + area.Area.cx) <= w &&
+                                static_cast<uint32_t>(oy + area.Area.cy) <= h) {
+                                crop_x_ = static_cast<uint32_t>(ox);
+                                crop_y_ = static_cast<uint32_t>(oy);
+                                out_width_ = static_cast<uint32_t>(area.Area.cx);
+                                out_height_ = static_cast<uint32_t>(area.Area.cy);
+                            }
+                        }
                     }
                     UINT32 raw_stride = 0;
-                    if (SUCCEEDED(avail->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
+                    if (SUCCEEDED(meta_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
                         out_stride_ = static_cast<int32_t>(raw_stride);
                     } else {
-                        out_stride_ = static_cast<int32_t>(out_width_);
+                        out_stride_ = static_cast<int32_t>(coded_width_ > 0 ? coded_width_ : out_width_);
                     }
                     return true;
                 }
@@ -1661,6 +1696,10 @@ private:
             }
             if (!configured_in) return false;
         }
+        coded_width_ = init_w;
+        coded_height_ = init_h;
+        crop_x_ = 0;
+        crop_y_ = 0;
         out_width_ = init_w;
         out_height_ = init_h;
         out_stride_ = static_cast<int32_t>(init_w);
@@ -1711,7 +1750,9 @@ private:
             out_buf.dwStreamID = output_stream_id_;
             if (!mft_allocates) {
                 if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
-                const DWORD fallback_sz = std::max<DWORD>(1, out_width_ * out_height_ * 3 / 2);
+                const DWORD buf_w = std::max<DWORD>(coded_width_, out_width_);
+                const DWORD buf_h = std::max<DWORD>(coded_height_, out_height_);
+                const DWORD fallback_sz = std::max<DWORD>(1, buf_w * buf_h * 3 / 2);
                 const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, fallback_sz);
                 ComPtr<IMFMediaBuffer> mem;
                 if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
@@ -1750,6 +1791,10 @@ private:
 
         const int w = static_cast<int>(out_width_);
         const int h = static_cast<int>(out_height_);
+        const int cx = static_cast<int>(crop_x_ & ~1u);
+        const int cy = static_cast<int>(crop_y_ & ~1u);
+        const int plane_w = std::max(w + cx, static_cast<int>(coded_width_));
+        const int plane_h = std::max(h + cy, static_cast<int>(coded_height_));
         auto i420 = ::webrtc::I420Buffer::Create(w, h);
         if (!i420) return;
 
@@ -1762,15 +1807,20 @@ private:
             SUCCEEDED(first_buf.As(&buf2d)) && buf2d &&
             SUCCEEDED(buf2d->Lock2D(&locked_data, &pitch_2d)) && locked_data) {
             const int abs_pitch = std::abs(static_cast<int>(pitch_2d));
-            if (abs_pitch >= w) {
+            if (abs_pitch >= plane_w) {
                 if (output_is_nv12_) {
-                    const uint8_t* y_ptr = locked_data;
-                    const uint8_t* uv_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(h);
+                    const uint8_t* y_ptr = locked_data + static_cast<size_t>(cy) * static_cast<size_t>(abs_pitch) + cx;
+                    const uint8_t* uv_ptr =
+                        locked_data +
+                        (static_cast<size_t>(plane_h) + static_cast<size_t>(cy / 2)) * static_cast<size_t>(abs_pitch) +
+                        cx;
                     const int eff_stride = static_cast<int>(pitch_2d);
                     if (pitch_2d < 0) {
-                        y_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(h - 1);
-                        const int uv_h = (h + 1) / 2;
-                        uv_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(h + uv_h - 1);
+                        y_ptr = locked_data + static_cast<size_t>(abs_pitch) * static_cast<size_t>(plane_h - 1 - cy) + cx;
+                        const int uv_h = (plane_h + 1) / 2;
+                        uv_ptr = locked_data +
+                                 static_cast<size_t>(abs_pitch) * static_cast<size_t>(plane_h + uv_h - 1 - (cy / 2)) +
+                                 cx;
                     }
                     libyuv::NV12ToI420(
                         y_ptr, eff_stride,
@@ -1796,25 +1846,34 @@ private:
                 return;
             }
 
-            const int raw_stride = (out_stride_ != 0) ? static_cast<int>(out_stride_) : w;
-            const int abs_stride = std::max(w, std::abs(raw_stride));
-            if (output_is_nv12_) {
-                const int uv_h = (h + 1) / 2;
+            const int raw_stride = (out_stride_ != 0) ? static_cast<int>(out_stride_) : plane_w;
+            const int abs_stride = std::max(plane_w, std::abs(raw_stride));
+            size_t slice_h = static_cast<size_t>(plane_h);
+            if (static_cast<int>(slice_h) == h) {
                 const int aligned_h = (h + 15) & ~15;
-                size_t slice_h = static_cast<size_t>(h);
                 if (aligned_h > h &&
                     cur_len == static_cast<size_t>(abs_stride) * static_cast<size_t>(aligned_h) * 3 / 2) {
                     slice_h = static_cast<size_t>(aligned_h);
                 }
+            } else if (cur_len < static_cast<size_t>(abs_stride) * (slice_h + (slice_h + 1) / 2) &&
+                       cur_len >= static_cast<size_t>(abs_stride) * (static_cast<size_t>(h) + static_cast<size_t>((h + 1) / 2))) {
+                slice_h = static_cast<size_t>(h);
+            }
+
+            if (output_is_nv12_) {
                 const size_t y_plane_bytes = static_cast<size_t>(abs_stride) * slice_h;
-                const size_t min_uv_bytes = static_cast<size_t>(abs_stride) * static_cast<size_t>(uv_h);
+                const size_t uv_rows_needed = static_cast<size_t>((cy / 2) + ((h + 1) / 2));
+                const size_t min_uv_bytes = static_cast<size_t>(abs_stride) * uv_rows_needed;
                 if (cur_len >= y_plane_bytes + min_uv_bytes) {
-                    const uint8_t* y_ptr = data;
-                    const uint8_t* uv_ptr = data + y_plane_bytes;
+                    const uint8_t* y_ptr = data + static_cast<size_t>(cy) * static_cast<size_t>(abs_stride) + cx;
+                    const uint8_t* uv_ptr =
+                        data + y_plane_bytes + static_cast<size_t>(cy / 2) * static_cast<size_t>(abs_stride) + cx;
                     const int eff_stride = (raw_stride < 0) ? -abs_stride : abs_stride;
                     if (raw_stride < 0) {
-                        y_ptr = data + static_cast<size_t>(abs_stride) * static_cast<size_t>(h - 1);
-                        uv_ptr = data + y_plane_bytes + static_cast<size_t>(abs_stride) * static_cast<size_t>(uv_h - 1);
+                        const int src_uv_h = static_cast<int>((slice_h + 1) / 2);
+                        y_ptr = data + static_cast<size_t>(abs_stride) * (slice_h - 1 - static_cast<size_t>(cy)) + cx;
+                        uv_ptr = data + y_plane_bytes +
+                                 static_cast<size_t>(abs_stride) * static_cast<size_t>(src_uv_h - 1 - (cy / 2)) + cx;
                     }
                     libyuv::NV12ToI420(
                         y_ptr, eff_stride,
@@ -1828,21 +1887,26 @@ private:
             } else {
                 const int uv_w = (w + 1) / 2;
                 const int uv_h = (h + 1) / 2;
-                const int uv_stride = std::max(uv_w, abs_stride / 2);
-                const size_t y_plane_bytes = static_cast<size_t>(abs_stride) * static_cast<size_t>(h);
-                const size_t uv_plane_bytes = static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h);
+                const int src_uv_h = static_cast<int>((slice_h + 1) / 2);
+                const int uv_stride = std::max((plane_w + 1) / 2, abs_stride / 2);
+                const size_t y_plane_bytes = static_cast<size_t>(abs_stride) * slice_h;
+                const size_t uv_plane_bytes = static_cast<size_t>(uv_stride) * static_cast<size_t>(src_uv_h);
                 if (cur_len >= y_plane_bytes + uv_plane_bytes * 2) {
                     const int y_eff = (raw_stride < 0) ? -abs_stride : abs_stride;
                     const int uv_eff = (raw_stride < 0) ? -uv_stride : uv_stride;
                     const uint8_t* y_ptr = (raw_stride < 0)
-                        ? (data + static_cast<size_t>(abs_stride) * static_cast<size_t>(h - 1))
-                        : data;
+                        ? (data + static_cast<size_t>(abs_stride) * (slice_h - 1 - static_cast<size_t>(cy)) + cx)
+                        : (data + static_cast<size_t>(cy) * static_cast<size_t>(abs_stride) + cx);
                     const uint8_t* u_ptr = (raw_stride < 0)
-                        ? (data + y_plane_bytes + static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h - 1))
-                        : (data + y_plane_bytes);
+                        ? (data + y_plane_bytes +
+                           static_cast<size_t>(uv_stride) * static_cast<size_t>(src_uv_h - 1 - (cy / 2)) + (cx / 2))
+                        : (data + y_plane_bytes +
+                           static_cast<size_t>(cy / 2) * static_cast<size_t>(uv_stride) + (cx / 2));
                     const uint8_t* v_ptr = (raw_stride < 0)
-                        ? (data + y_plane_bytes + uv_plane_bytes + static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_h - 1))
-                        : (data + y_plane_bytes + uv_plane_bytes);
+                        ? (data + y_plane_bytes + uv_plane_bytes +
+                           static_cast<size_t>(uv_stride) * static_cast<size_t>(src_uv_h - 1 - (cy / 2)) + (cx / 2))
+                        : (data + y_plane_bytes + uv_plane_bytes +
+                           static_cast<size_t>(cy / 2) * static_cast<size_t>(uv_stride) + (cx / 2));
                     libyuv::CopyPlane(y_ptr, y_eff, i420->MutableDataY(), i420->StrideY(), w, h);
                     libyuv::CopyPlane(u_ptr, uv_eff, i420->MutableDataU(), i420->StrideU(), uv_w, uv_h);
                     libyuv::CopyPlane(v_ptr, uv_eff, i420->MutableDataV(), i420->StrideV(), uv_w, uv_h);
@@ -1879,6 +1943,10 @@ private:
     DWORD input_stream_id_{0};
     DWORD output_stream_id_{0};
     size_t need_input_count_{0};
+    uint32_t coded_width_{0};
+    uint32_t coded_height_{0};
+    uint32_t crop_x_{0};
+    uint32_t crop_y_{0};
     uint32_t out_width_{0};
     uint32_t out_height_{0};
     int32_t out_stride_{0};
