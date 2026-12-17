@@ -240,6 +240,63 @@ void TestUrlAndSdpValidation() {
     EXPECT_TRUE(parsed.has_value());
     if (parsed.has_value()) {
         EXPECT_EQ(parsed->type, std::string("offer"));
+        EXPECT_EQ(parsed->session_role, rocc::RoccSessionRole::Unified);
+    }
+}
+
+void TestSplitSessionRoleWireCompatibility() {
+    using namespace rocc;
+    EXPECT_EQ(SessionRoleToString(RoccSessionRole::Unified), std::string("unified"));
+    EXPECT_EQ(SessionRoleToString(RoccSessionRole::Console), std::string("console"));
+    EXPECT_EQ(SessionRoleToString(RoccSessionRole::Call), std::string("call"));
+    EXPECT_EQ(ParseSessionRole("CONSOLE"), RoccSessionRole::Console);
+    EXPECT_EQ(ParseSessionRole("Call"), RoccSessionRole::Call);
+    EXPECT_EQ(ParseSessionRole(""), RoccSessionRole::Unified);
+    EXPECT_EQ(MakeSessionKey("tech-1", RoccSessionRole::Unified), std::string("tech-1"));
+    EXPECT_EQ(MakeSessionKey("tech-1", RoccSessionRole::Console), std::string("tech-1#console"));
+    EXPECT_EQ(MakeSessionKey("tech-1", RoccSessionRole::Call), std::string("tech-1#call"));
+
+    // Legacy unified messages omit sessionRole for full backward compatibility.
+    SdpMessagePayload unified;
+    unified.type = "offer";
+    unified.sdp = "v=0\r\n";
+    unified.receiver_id = "tech-1";
+    unified.sender = {"eu-1", "EU"};
+    const auto unified_json = nlohmann::json::parse(BuildSdpMessage(unified));
+    EXPECT_TRUE(!unified_json.at("payload").contains("sessionRole"));
+
+    // Split Console & Call messages preserve explicit role across SDP + ICE round-trips.
+    SdpMessagePayload console_sdp = unified;
+    console_sdp.session_role = RoccSessionRole::Console;
+    const auto parsed_console = ParseSdpMessage(nlohmann::json::parse(BuildSdpMessage(console_sdp)));
+    EXPECT_TRUE(parsed_console.has_value());
+    if (parsed_console.has_value()) {
+        EXPECT_EQ(parsed_console->session_role, RoccSessionRole::Console);
+    }
+
+    IceMessagePayload call_ice;
+    call_ice.receiver_id = "tech-1";
+    call_ice.sender = {"eu-1", "EU"};
+    call_ice.ice_candidate = {"candidate:1 1 udp 1 127.0.0.1 9 typ host", "audio", 0, ""};
+    call_ice.session_role = RoccSessionRole::Call;
+    const auto parsed_call_ice = ParseIceMessage(nlohmann::json::parse(BuildIceMessage(call_ice)));
+    EXPECT_TRUE(parsed_call_ice.has_value());
+    if (parsed_call_ice.has_value()) {
+        EXPECT_EQ(parsed_call_ice->session_role, RoccSessionRole::Call);
+    }
+
+    // Fallback: infer role from track attributes when top-level sessionRole is absent.
+    nlohmann::json attr_sdp = {
+        {"type", "SDP"},
+        {"payload",
+         {{"type", "offer"},
+          {"sdp", "v=0\r\n"},
+          {"sender", {{"id", "eu-1"}}},
+          {"tracks", {{{"kind", "audio"}, {"trackId", "a0"}, {"attributes", {{"roccRole", "call"}}}}}}}}};
+    const auto inferred = ParseSdpMessage(attr_sdp);
+    EXPECT_TRUE(inferred.has_value());
+    if (inferred.has_value()) {
+        EXPECT_EQ(inferred->session_role, RoccSessionRole::Call);
     }
 }
 
@@ -251,6 +308,7 @@ int main() {
     TestSecretRedactionAndBitrateLadder();
     TestPerfectNegotiationState();
     TestUrlAndSdpValidation();
+    TestSplitSessionRoleWireCompatibility();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All ROCC protocol & Perfect Negotiation unit tests passed." << std::endl;

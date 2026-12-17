@@ -44,6 +44,11 @@ inline bool ExceedsMaxWsFrame(const std::string& serialized) {
     return serialized.size() > kMaxWsTextFrameBytes;
 }
 
+// Session role / key helpers for ROCC 6-PC (Console + Call) topology.
+std::string SessionRoleToString(RoccSessionRole role);
+RoccSessionRole ParseSessionRole(const std::string& role);
+std::string MakeSessionKey(const std::string& participant_id, RoccSessionRole role);
+
 // W3C Perfect Negotiation role: polite when local userId < remote userId.
 bool IsPoliteParticipant(const std::string& my_user_id, const std::string& remote_user_id);
 

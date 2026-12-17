@@ -99,6 +99,9 @@ void PrintUsage(const char* argv0) {
         << "  --turn-user <user>      Extra TURN username\n"
         << "  --turn-pass <pass>      Extra TURN credential\n"
         << "  --force-relay           Force ICE relay (TURN only)\n"
+        << "  --split-sessions        Use separate Console + Call PeerConnections per peer (ROCC 6-PC mode)\n"
+        << "  --call-video            Include local camera on Call PeerConnection (with --split-sessions)\n"
+        << "  --call-camera <index>   Camera index for Call PeerConnection (default: 0)\n"
         << "  --headless              Run without UI window\n"
         << "  --help                  Show this help message\n";
 }
@@ -220,6 +223,15 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
             if (const char* v = need_val(arg)) { opts.rtc_config.turn_pass = v; } else return false;
         } else if (arg == "--force-relay") {
             opts.rtc_config.force_relay = true;
+        } else if (arg == "--split-sessions") {
+            opts.rtc_config.split_sessions = true;
+        } else if (arg == "--call-video") {
+            opts.rtc_config.enable_call_video = true;
+        } else if (arg == "--call-camera") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.enable_call_video = true;
+                opts.rtc_config.call_camera_index = static_cast<size_t>(std::stoul(v));
+            } else return false;
         } else {
             std::cerr << "Unknown option: " << arg << std::endl;
             PrintUsage(argv[0]);
@@ -438,6 +450,27 @@ int main(int argc, char* argv[]) {
                     const int bps = std::stoi(line.substr(8));
                     c->SetLiveMaxBitrate(bps);
                 } catch (...) {}
+            } else if (line.rfind("console-bitrate:", 0) == 0) {
+                try {
+                    c->SetLiveMaxBitrate(std::stoi(line.substr(16)), rocc::RoccSessionRole::Console);
+                } catch (...) {}
+            } else if (line.rfind("call-bitrate:", 0) == 0) {
+                try {
+                    c->SetLiveMaxBitrate(std::stoi(line.substr(13)), rocc::RoccSessionRole::Call);
+                } catch (...) {}
+            } else if (line.rfind("mute-rx:", 0) == 0) {
+                c->SetParticipantAudioMuted(line.substr(8), true);
+            } else if (line.rfind("unmute-rx:", 0) == 0) {
+                c->SetParticipantAudioMuted(line.substr(10), false);
+            } else if (line.rfind("restart-ice:", 0) == 0) {
+                const std::string spec = line.substr(12);
+                const auto colon = spec.find(':');
+                if (colon == std::string::npos) {
+                    c->RestartIce(spec);
+                } else {
+                    c->RestartIce(spec.substr(0, colon),
+                                  rocc::ParseSessionRole(spec.substr(colon + 1)));
+                }
             }
         }
     }).detach();

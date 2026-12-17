@@ -56,6 +56,7 @@ private:
 
 struct PeerSessionStats {
     std::string participant_id;
+    rocc::RoccSessionRole role{rocc::RoccSessionRole::Unified};
     std::uint64_t bytes_sent{0};
     std::uint32_t frames_encoded{0};
     double frames_per_second{0.0};
@@ -100,7 +101,8 @@ public:
                 std::string my_unique_name,
                 rocc::ParticipantInfo remote_participant,
                 rocc::VideoStreamConfig stream_config,
-                Callbacks callbacks);
+                Callbacks callbacks,
+                rocc::RoccSessionRole role = rocc::RoccSessionRole::Unified);
     ~PeerSession();
 
     bool Initialize(rocc::webrtc::WebRtcClient& sdk_client,
@@ -112,6 +114,8 @@ public:
 
     bool ReplaceVideoTrack(const std::shared_ptr<rocc::webrtc::VideoTrack>& new_track);
     bool UpdateMaxBitrate(int max_bitrate_bps);
+    bool SetRemoteAudioMuted(bool muted);
+    bool RestartIce();
 
     void HandleRemoteSdp(const rocc::SdpMessagePayload& sdp);
     void HandleRemoteIceCandidate(const rocc::IceCandidateInfo& candidate);
@@ -121,6 +125,8 @@ public:
 
     const std::string& participant_id() const { return remote_participant_.id; }
     const std::string& participant_name() const { return remote_participant_.unique_name; }
+    rocc::RoccSessionRole role() const noexcept { return role_; }
+    std::string session_key() const;
     bool is_polite() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         return negotiation_.polite();
@@ -139,10 +145,13 @@ private:
     std::vector<rocc::TrackMetadata> BuildLocalTracksMetadata() const;
     void SendLocalDescription(const std::string& type, const std::string& sdp_str);
 
+    std::string SessionTag() const;
+
     const std::string my_user_id_;
     const std::string my_unique_name_;
     const rocc::ParticipantInfo remote_participant_;
     const rocc::VideoStreamConfig stream_config_;
+    const rocc::RoccSessionRole role_{rocc::RoccSessionRole::Unified};
     Callbacks callbacks_;
 
     mutable std::mutex state_mutex_;

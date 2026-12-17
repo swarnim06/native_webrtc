@@ -440,6 +440,95 @@ BenchStats RunActivePcVideoSubmit(WebRtcClient& client, bool use_gpu_cvpixel, in
 }
 #endif
 
+BenchStats RunSixPcRoccFanoutBenchmark(WebRtcClient& client,
+                                        int console_w,
+                                        int console_h,
+                                        int call_w,
+                                        int call_h,
+                                        int warmup,
+                                        int iters) {
+    (void)client.SetUseExternalAudioInput(true);
+    auto console_src = client.CreateVideoSource({.is_screencast = true}).value();
+    auto console_track = client.CreateVideoTrack("bench-6pc-console-v", console_src).value();
+    auto call_vsrc = client.CreateVideoSource({.is_screencast = false}).value();
+    auto call_vtrack = client.CreateVideoTrack("bench-6pc-call-v", call_vsrc).value();
+    auto call_asrc = client.CreateAudioSource({.echo_cancellation = false,
+                                                .input_mode = AudioInputMode::ExternalPcm}).value();
+    auto call_atrack = client.CreateAudioTrack("bench-6pc-call-a", call_asrc).value();
+
+    std::vector<std::shared_ptr<PeerConnection>> pcs;
+    pcs.reserve(6);
+    for (int i = 0; i < 3; ++i) {
+        auto c_pc = client.CreatePeerConnection(PeerConnectionConfig{}).value();
+        (void)c_pc->CreateDataChannel("km");
+        (void)c_pc->AddTrack(console_track, {"rocc_console_stream"});
+        std::promise<Result<SessionDescription>> op;
+        auto of = op.get_future();
+        c_pc->CreateOffer([&](Result<SessionDescription> r) { op.set_value(std::move(r)); });
+        auto offer = of.get();
+        if (offer.ok()) {
+            std::promise<Error> sp;
+            auto sf = sp.get_future();
+            c_pc->SetLocalDescription(offer.value(), [&](Error e) { sp.set_value(std::move(e)); });
+            (void)sf.get();
+        }
+        pcs.push_back(std::move(c_pc));
+
+        auto a_pc = client.CreatePeerConnection(PeerConnectionConfig{}).value();
+        (void)a_pc->AddTrack(call_vtrack, {"rocc_call_stream"});
+        (void)a_pc->AddTrack(call_atrack, {"rocc_call_stream"});
+        std::promise<Result<SessionDescription>> op2;
+        auto of2 = op2.get_future();
+        a_pc->CreateOffer([&](Result<SessionDescription> r) { op2.set_value(std::move(r)); });
+        auto offer2 = of2.get();
+        if (offer2.ok()) {
+            std::promise<Error> sp2;
+            auto sf2 = sp2.get_future();
+            a_pc->SetLocalDescription(offer2.value(), [&](Error e) { sp2.set_value(std::move(e)); });
+            (void)sf2.get();
+        }
+        pcs.push_back(std::move(a_pc));
+    }
+
+    auto console_buf = VideoFrameBuffer::CreateNV12(console_w, console_h);
+    std::memset(console_buf->MutablePlaneY(), 0x4C, console_buf->DataSize());
+    auto call_buf = VideoFrameBuffer::CreateI420(call_w, call_h);
+    std::memset(call_buf->MutablePlaneY(), 0x62, call_buf->DataSize());
+    std::vector<int16_t> pcm(480, 1000);
+
+    for (int i = 0; i < warmup; ++i) {
+        const int64_t ts = static_cast<int64_t>(i + 1) * 16667;
+        (void)console_src->PushFrame(console_buf, ts);
+        (void)call_vsrc->PushFrame(call_buf, ts);
+        (void)call_asrc->PushPcm16(pcm.data(), 48000, 1, 480);
+    }
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(iters));
+    g_alloc_calls.store(0, std::memory_order_relaxed);
+    g_alloc_bytes.store(0, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_release);
+
+    for (int i = 0; i < iters; ++i) {
+        const int64_t ts = static_cast<int64_t>(warmup + i + 1) * 16667;
+        const auto t0 = Clock::now();
+        (void)console_src->PushFrame(console_buf, ts);
+        (void)call_vsrc->PushFrame(call_buf, ts);
+        (void)call_asrc->PushPcm16(pcm.data(), 48000, 1, 480);
+        const auto t1 = Clock::now();
+        samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    g_count_allocs.store(false, std::memory_order_release);
+    for (auto& pc : pcs) {
+        if (pc) pc->Close();
+    }
+    return ComputeStats(samples,
+                        g_alloc_calls.load(std::memory_order_relaxed),
+                        g_alloc_bytes.load(std::memory_order_relaxed),
+                        iters);
+}
+
 }  // namespace
 
 int main() {
@@ -506,6 +595,9 @@ int main() {
     std::cout << "\n-- Audio ExternalPcm (unaligned 441 samples @ 48kHz) --\n";
     PrintRow("48kHz stereo unaligned (no PC)", RunAudioUnalignedPush(*client, 1000, false));
     PrintRow("48kHz stereo unaligned (active PC)", RunAudioUnalignedPush(*client, 1000, true));
+
+    std::cout << "\n-- 6-PC ROCC Topology (3 Console 1080p + 3 Call 480p+Audio SharedBuf) --\n";
+    PrintRow("6-PC tick (console+call+audio)", RunSixPcRoccFanoutBenchmark(*client, 1920, 1080, 640, 480, 5, 40));
 
     client->Shutdown();
     return 0;

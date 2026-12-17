@@ -75,12 +75,19 @@ struct AuthResponsePayload {
     std::vector<ParticipantInfo> participants;
 };
 
+enum class RoccSessionRole {
+    Unified = 0, // Legacy / browser single-PC mode (no explicit role header)
+    Console = 1, // Dedicated ROCC console screen stream + KM/heartbeat DataChannels
+    Call = 2,    // Dedicated ROCC bidirectional A/V call PeerConnection
+};
+
 struct SdpMessagePayload {
     std::string type;         // "offer" or "answer"
     std::string sdp;
     std::string receiver_id;
     ParticipantInfo sender;
     std::vector<TrackMetadata> tracks;
+    RoccSessionRole session_role{RoccSessionRole::Unified};
 };
 
 struct IceCandidateInfo {
@@ -94,6 +101,7 @@ struct IceMessagePayload {
     std::string receiver_id;
     ParticipantInfo sender;
     IceCandidateInfo ice_candidate;
+    RoccSessionRole session_role{RoccSessionRole::Unified};
 };
 
 struct DisconnectPayload {

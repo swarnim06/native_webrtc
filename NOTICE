@@ -1,0 +1,12 @@
+ROCC Native C++ WebRTC SDK (rocc-webrtc-sdk)
+Third-Party Software Notices and Attributions
+
+This distribution includes or links against third-party software components,
+including Google libwebrtc (M157 / M155 via shiguredo/webrtc-build, BSD-3-Clause
+and embedded Abseil/BoringSSL/libyuv/Opus/libvpx/libaom/dav1d notices),
+Boost (BSL-1.0, used in examples/rocc_agent), nlohmann/json (MIT, used in
+examples/rocc_agent), OpenSSL (Apache-2.0, Linux example), and GoogleTest
+(BSD-3-Clause, test suite).
+
+See THIRD_PARTY_NOTICES.md and webrtc-NOTICE (installed alongside this file in
+share/doc/rocc-webrtc-sdk/) for complete license details and upstream notices.

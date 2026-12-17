@@ -99,7 +99,7 @@ public:
         auto self = session_.lock();
         if (!self || self->closed_) return;
         if (new_state == rocc::webrtc::IceConnectionState::Failed) {
-            std::cerr << "[Peer:" << self->remote_participant_.id
+            std::cerr << "[Peer:" << self->SessionTag()
                       << "] ICE connection failed; triggering ICE restart" << std::endl;
             std::shared_ptr<rocc::webrtc::PeerConnection> pc;
             {
@@ -115,7 +115,7 @@ public:
     void OnConnectionStateChanged(rocc::webrtc::PeerConnectionState new_state) override {
         auto self = session_.lock();
         if (!self || self->closed_) return;
-        std::cout << "[Peer:" << self->remote_participant_.id << "] PeerConnection state -> "
+        std::cout << "[Peer:" << self->SessionTag() << "] PeerConnection state -> "
                   << rocc::webrtc::ToString(new_state) << std::endl;
     }
 
@@ -135,6 +135,7 @@ public:
         payload.ice_candidate.candidate = candidate.candidate;
         payload.ice_candidate.sdp_mid = candidate.sdp_mid;
         payload.ice_candidate.sdp_mline_index = candidate.sdp_mline_index;
+        payload.session_role = self->role_;
         self->callbacks_.on_send_ice(payload);
     }
 
@@ -142,7 +143,7 @@ public:
         auto self = session_.lock();
         if (!self || self->closed_) return;
 
-        std::cout << "[Peer:" << self->remote_participant_.id << "] Remote track arrived: kind="
+        std::cout << "[Peer:" << self->SessionTag() << "] Remote track arrived: kind="
                   << (info.kind == rocc::webrtc::MediaKind::Audio ? "audio" : "video")
                   << " id=" << info.track_id << std::endl;
 
@@ -199,13 +200,26 @@ PeerSession::PeerSession(std::string my_user_id,
                          std::string my_unique_name,
                          rocc::ParticipantInfo remote_participant,
                          rocc::VideoStreamConfig stream_config,
-                         Callbacks callbacks)
+                         Callbacks callbacks,
+                         rocc::RoccSessionRole role)
     : my_user_id_(std::move(my_user_id)),
       my_unique_name_(std::move(my_unique_name)),
       remote_participant_(std::move(remote_participant)),
       stream_config_(std::move(stream_config)),
+      role_(role),
       callbacks_(std::move(callbacks)),
       negotiation_(rocc::IsPoliteParticipant(my_user_id_, remote_participant_.id)) {}
+
+std::string PeerSession::session_key() const {
+    return rocc::MakeSessionKey(remote_participant_.id, role_);
+}
+
+std::string PeerSession::SessionTag() const {
+    if (role_ == rocc::RoccSessionRole::Unified) {
+        return remote_participant_.id;
+    }
+    return remote_participant_.id + ":" + rocc::SessionRoleToString(role_);
+}
 
 PeerSession::~PeerSession() {
     Close();
@@ -218,7 +232,7 @@ bool PeerSession::Initialize(
     const std::vector<rocc::IceServerConfig>& ice_servers,
     bool force_relay,
     bool initiate_offer) {
-    if (!local_video_track) {
+    if (role_ != rocc::RoccSessionRole::Call && !local_video_track) {
         return false;
     }
 
@@ -244,7 +258,7 @@ bool PeerSession::Initialize(
     }
     auto pc_res = sdk_client.CreatePeerConnection(pc_cfg, obs);
     if (!pc_res.ok()) {
-        std::cerr << "[Peer:" << remote_participant_.id << "] CreatePeerConnection failed: "
+        std::cerr << "[Peer:" << SessionTag() << "] CreatePeerConnection failed: "
                   << pc_res.error().message << std::endl;
         return false;
     }
@@ -258,33 +272,44 @@ bool PeerSession::Initialize(
         pc_ = pc;
     }
 
-    std::cout << "[Peer:" << remote_participant_.id << "] Initialized PeerConnection (polite="
+    std::cout << "[Peer:" << SessionTag() << "] Initialized PeerConnection (polite="
               << (negotiation_.polite() ? "true" : "false")
               << ", name='" << remote_participant_.unique_name << "')" << std::endl;
 
-    // Pre-negotiated ROCC heartbeat DataChannel (id=0, negotiated=true, ordered=true).
-    auto dc_err = pc->CreateDataChannel(
-        "heartbeat",
-        rocc::webrtc::DataChannelConfig{.ordered = true, .negotiated = true, .id = 0});
-    if (!dc_err.ok()) {
-        std::cerr << "[Peer:" << remote_participant_.id << "] Failed to create heartbeat DataChannel: "
-                  << dc_err.message << std::endl;
+    const std::string stream_id =
+        (role_ == rocc::RoccSessionRole::Call) ? "rocc_call_stream" : "rocc_console_stream";
+
+    // Console & legacy unified PCs own the pre-negotiated ROCC heartbeat DataChannel (id=0).
+    if (role_ != rocc::RoccSessionRole::Call) {
+        auto dc_err = pc->CreateDataChannel(
+            "heartbeat",
+            rocc::webrtc::DataChannelConfig{.ordered = true, .negotiated = true, .id = 0});
+        if (!dc_err.ok()) {
+            std::cerr << "[Peer:" << SessionTag() << "] Failed to create heartbeat DataChannel: "
+                      << dc_err.message << std::endl;
+        }
     }
 
-    auto sender_res = pc->AddTrack(local_video_track, {"rocc_console_stream"});
-    if (!sender_res.ok()) {
-        std::cerr << "[Peer:" << remote_participant_.id << "] AddTrack failed: "
-                  << sender_res.error().message << std::endl;
-        return false;
+    std::shared_ptr<rocc::webrtc::RtpSender> vsender;
+    if (local_video_track) {
+        auto sender_res = pc->AddTrack(local_video_track, {stream_id});
+        if (!sender_res.ok()) {
+            std::cerr << "[Peer:" << SessionTag() << "] AddTrack(video) failed: "
+                      << sender_res.error().message << std::endl;
+            if (role_ != rocc::RoccSessionRole::Call) {
+                return false;
+            }
+        } else {
+            vsender = sender_res.value();
+            ConfigureVideoTransceiver(vsender);
+        }
     }
-    auto vsender = sender_res.value();
-    ConfigureVideoTransceiver(vsender);
 
     std::shared_ptr<rocc::webrtc::RtpSender> asender;
-    if (local_audio_track) {
-        auto audio_res = pc->AddTrack(local_audio_track, {"rocc_console_stream"});
+    if (role_ != rocc::RoccSessionRole::Console && local_audio_track) {
+        auto audio_res = pc->AddTrack(local_audio_track, {stream_id});
         if (!audio_res.ok()) {
-            std::cerr << "[Peer:" << remote_participant_.id << "] Audio AddTrack warning: "
+            std::cerr << "[Peer:" << SessionTag() << "] Audio AddTrack warning: "
                       << audio_res.error().message << std::endl;
         } else {
             asender = audio_res.value();
@@ -342,7 +367,41 @@ bool PeerSession::UpdateMaxBitrate(int max_bitrate_bps) {
     const auto err = sender->SetEncodingConfig(
         enc, rocc::webrtc::DegradationPreference::MaintainResolution);
     if (!err.ok()) {
-        std::cerr << "[Peer:" << remote_participant_.id << "] SetEncodingConfig failed: "
+        std::cerr << "[Peer:" << SessionTag() << "] SetEncodingConfig failed: "
+                  << err.message << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool PeerSession::SetRemoteAudioMuted(bool muted) {
+    if (closed_) return false;
+    std::vector<std::shared_ptr<rocc::webrtc::AudioTrack>> tracks;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        tracks = remote_audio_tracks_;
+    }
+    bool any = false;
+    for (const auto& t : tracks) {
+        if (t) {
+            (void)t->SetEnabled(!muted);
+            any = true;
+        }
+    }
+    return any;
+}
+
+bool PeerSession::RestartIce() {
+    if (closed_) return false;
+    std::shared_ptr<rocc::webrtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        pc = pc_;
+    }
+    if (!pc) return false;
+    const auto err = pc->RestartIce();
+    if (!err.ok()) {
+        std::cerr << "[Peer:" << SessionTag() << "] RestartIce failed: "
                   << err.message << std::endl;
         return false;
     }
@@ -640,6 +699,9 @@ std::vector<rocc::TrackMetadata> PeerSession::BuildLocalTracksMetadata() const {
         if (auto mid = transceiver->Mid()) {
             meta.mid = *mid;
         }
+        if (role_ != rocc::RoccSessionRole::Unified) {
+            meta.attributes["sessionRole"] = rocc::SessionRoleToString(role_);
+        }
         tracks.push_back(std::move(meta));
     }
     return tracks;
@@ -654,6 +716,7 @@ void PeerSession::SendLocalDescription(const std::string& type, const std::strin
     payload.receiver_id = remote_participant_.id;
     payload.sender = {my_user_id_, my_unique_name_};
     payload.tracks = BuildLocalTracksMetadata();
+    payload.session_role = role_;
     callbacks_.on_send_sdp(payload);
 }
 
@@ -685,6 +748,7 @@ void PeerSession::CollectStats() {
 
         PeerSessionStats out;
         out.participant_id = self->participant_id();
+        out.role = self->role();
         out.bytes_sent = stats.bytes_sent;
         out.frames_encoded = stats.frames_encoded;
         out.frames_per_second = stats.frames_per_second;

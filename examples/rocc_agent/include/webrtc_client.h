@@ -21,6 +21,20 @@ class VideoRenderer;
 
 struct WebRtcClientConfig {
     rocc::VideoStreamConfig stream;
+    rocc::VideoStreamConfig call_stream{
+        .codec = "H264",
+        .width = 640,
+        .height = 480,
+        .fps = 30,
+        .max_bitrate_bps = 1500000,
+        .min_bitrate_bps = 150000,
+        .track_name = "Call Camera",
+        .is_screencast = false,
+        .stats_interval_sec = 5,
+    };
+    bool split_sessions{false}; // Enable dual Console + Call PCs per participant (up to 6 PCs)
+    bool enable_call_video{false};
+    size_t call_camera_index{0};
     bool use_synthetic_capture{false};
     bool use_screen_capture{false};
     bool enable_audio_track{false};
@@ -86,16 +100,22 @@ public:
     // Runtime Milestone 2 SDK media controls
     bool SetVideoEnabled(bool enabled);
     bool SetAudioEnabled(bool enabled);
+    bool SetParticipantAudioMuted(const std::string& participant_id, bool muted);
     bool SetAudioInputDevice(const std::string& device_id_or_index);
     bool SetAudioOutputDevice(const std::string& device_id_or_index);
     bool UseAudioToneInput();
     bool SwitchVideoSource(const std::string& mode, size_t index = 0);
-    bool SetLiveMaxBitrate(int max_bitrate_bps);
+    bool SetLiveMaxBitrate(int max_bitrate_bps,
+                           rocc::RoccSessionRole role_filter = rocc::RoccSessionRole::Unified);
+    bool RestartIce(const std::string& participant_id,
+                    rocc::RoccSessionRole role = rocc::RoccSessionRole::Unified);
 
 private:
     std::shared_ptr<ScreencastTrackSource> CreateVideoCapturePipeline(const std::string& mode,
-                                                                      size_t index);
+                                                                      size_t index,
+                                                                      const rocc::VideoStreamConfig& stream_cfg);
     std::shared_ptr<PeerSession> GetOrCreateSession(const rocc::ParticipantInfo& remote,
+                                                    rocc::RoccSessionRole role,
                                                     bool initiate_offer);
     std::vector<rocc::IceServerConfig> BuildIceServers() const;
     void AudioToneLoop();
@@ -112,6 +132,8 @@ private:
     mutable std::mutex media_mutex_;
     std::shared_ptr<ScreencastTrackSource> video_source_;
     std::shared_ptr<rocc::webrtc::VideoTrack> local_video_track_;
+    std::shared_ptr<ScreencastTrackSource> call_video_source_;
+    std::shared_ptr<rocc::webrtc::VideoTrack> local_call_video_track_;
     std::shared_ptr<rocc::webrtc::AudioSource> audio_source_;
     std::shared_ptr<rocc::webrtc::AudioTrack> local_audio_track_;
 

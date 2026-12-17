@@ -62,11 +62,12 @@ void WebRtcClient::SetKmEventSink(std::shared_ptr<IKmEventSink> sink) {
 
 std::shared_ptr<ScreencastTrackSource> WebRtcClient::CreateVideoCapturePipeline(
     const std::string& mode,
-    size_t index) {
+    size_t index,
+    const rocc::VideoStreamConfig& stream_cfg) {
     if (!sdk_client_) return nullptr;
 
     const bool is_screencast = (mode == "screen") || (mode == "synthetic") ||
-                               (mode.empty() && config_.stream.is_screencast);
+                               (mode.empty() && stream_cfg.is_screencast);
     auto vsrc_res = sdk_client_->CreateVideoSource(
         rocc::webrtc::VideoSourceConfig{
             .is_screencast = is_screencast,
@@ -100,16 +101,16 @@ std::shared_ptr<ScreencastTrackSource> WebRtcClient::CreateVideoCapturePipeline(
     }
 
     if (!src->AttachBackend(std::move(backend),
-                            config_.stream.width,
-                            config_.stream.height,
-                            config_.stream.fps)) {
+                            stream_cfg.width,
+                            stream_cfg.height,
+                            stream_cfg.fps)) {
         if (mode != "synthetic") {
             std::cerr << "[WebRTC] Hardware capture failed; falling back to SyntheticPattern backend."
                       << std::endl;
             if (!src->AttachBackend(std::make_unique<SyntheticPatternCaptureBackend>(),
-                                    config_.stream.width,
-                                    config_.stream.height,
-                                    config_.stream.fps)) {
+                                    stream_cfg.width,
+                                    stream_cfg.height,
+                                    stream_cfg.fps)) {
                 std::cerr << "[WebRTC] Fallback synthetic capture also failed!" << std::endl;
                 return nullptr;
             }
@@ -153,7 +154,7 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
     const size_t initial_idx =
         config_.use_screen_capture ? config_.screen_display_index : config_.capture_device_index;
 
-    video_source_ = CreateVideoCapturePipeline(initial_mode, initial_idx);
+    video_source_ = CreateVideoCapturePipeline(initial_mode, initial_idx, config_.stream);
     if (!video_source_) {
         return false;
     }
@@ -170,6 +171,23 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
     (void)local_video_track_->SetEnabled(true);
     if (local_renderer_) {
         local_video_track_->AddSink(local_renderer_);
+    }
+
+    if (config_.split_sessions && config_.enable_call_video) {
+        call_video_source_ = CreateVideoCapturePipeline(
+            config_.use_synthetic_capture ? "synthetic" : "device",
+            config_.call_camera_index,
+            config_.call_stream);
+        if (call_video_source_) {
+            auto call_track_res = sdk_client_->CreateVideoTrack(
+                "rocc-call-video-" + GenerateUuidV4(),
+                call_video_source_->SdkSource());
+            if (call_track_res.ok()) {
+                local_call_video_track_ = call_track_res.value();
+                (void)local_call_video_track_->SetContentHint(rocc::webrtc::VideoContentHint::Fluid);
+                (void)local_call_video_track_->SetEnabled(true);
+            }
+        }
     }
 
     if (!config_.speaker_device.empty()) {
@@ -233,6 +251,7 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
 
     std::cout << "[WebRTC] SDK v" << rocc::webrtc::GetVersionString()
               << " (" << rocc::webrtc::GetLibWebRtcVersionString() << ") initialized."
+              << " mode=" << (config_.split_sessions ? "split-6pc(console+call)" : "unified")
               << " trackId=" << track_id
               << " (" << config_.stream.width << "x" << config_.stream.height
               << "@" << config_.stream.fps << "fps codec=" << config_.stream.codec
@@ -274,10 +293,15 @@ void WebRtcClient::Shutdown() {
             video_source_->StopBackend();
             video_source_.reset();
         }
+        if (call_video_source_) {
+            call_video_source_->StopBackend();
+            call_video_source_.reset();
+        }
         if (local_video_track_ && local_renderer_) {
             local_video_track_->RemoveSink(local_renderer_);
         }
         local_video_track_.reset();
+        local_call_video_track_.reset();
         local_audio_track_.reset();
         audio_source_.reset();
     }
@@ -327,11 +351,13 @@ std::vector<rocc::IceServerConfig> WebRtcClient::BuildIceServers() const {
 }
 
 std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::ParticipantInfo& remote,
+                                                              rocc::RoccSessionRole role,
                                                               bool initiate_offer) {
     if (!initialized_ || !sdk_client_ || remote.id.empty()) {
         return nullptr;
     }
 
+    const std::string session_key = rocc::MakeSessionKey(remote.id, role);
     std::string my_uid;
     std::string my_uname;
     {
@@ -339,7 +365,7 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
         if (remote.id == config_.my_user_id) {
             return nullptr;
         }
-        auto it = sessions_.find(remote.id);
+        auto it = sessions_.find(session_key);
         if (it != sessions_.end()) {
             return it->second;
         }
@@ -366,7 +392,10 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
         }
     };
     cb.on_stats = [](const PeerSessionStats& stats) {
-        std::cout << "[Stats:" << stats.participant_id << "]"
+        const std::string role_tag = (stats.role == rocc::RoccSessionRole::Unified)
+                                         ? ""
+                                         : (":" + rocc::SessionRoleToString(stats.role));
+        std::cout << "[Stats:" << stats.participant_id << role_tag << "]"
                   << " res=" << stats.frame_width << "x" << stats.frame_height
                   << " fps=" << std::fixed << std::setprecision(1) << stats.frames_per_second
                   << " enc=" << stats.frames_encoded
@@ -392,20 +421,30 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
             };
     }
 
+    const rocc::VideoStreamConfig& stream_cfg =
+        (role == rocc::RoccSessionRole::Call) ? config_.call_stream : config_.stream;
     auto session = std::make_shared<PeerSession>(
         std::move(my_uid),
         std::move(my_uname),
         remote,
-        config_.stream,
-        std::move(cb));
+        stream_cfg,
+        std::move(cb),
+        role);
 
     auto ice_servers = BuildIceServers();
     std::shared_ptr<rocc::webrtc::VideoTrack> video_track;
     std::shared_ptr<rocc::webrtc::AudioTrack> audio_track;
     {
         std::lock_guard<std::mutex> lock(media_mutex_);
-        video_track = local_video_track_;
-        audio_track = local_audio_track_;
+        if (role == rocc::RoccSessionRole::Console) {
+            video_track = local_video_track_;
+        } else if (role == rocc::RoccSessionRole::Call) {
+            video_track = local_call_video_track_;
+            audio_track = local_audio_track_;
+        } else {
+            video_track = local_video_track_;
+            audio_track = local_audio_track_;
+        }
     }
     if (!session->Initialize(*sdk_client_, video_track, audio_track, ice_servers,
                              config_.force_relay, initiate_offer)) {
@@ -414,7 +453,7 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
 
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
-        auto [it, inserted] = sessions_.emplace(remote.id, session);
+        auto [it, inserted] = sessions_.emplace(session_key, session);
         if (!inserted) {
             session->Close();
             return it->second;
@@ -440,7 +479,8 @@ void WebRtcClient::OnRoccAuthenticated(const rocc::AuthResponsePayload& auth) {
         rocc_ice_servers_ = auth.ice_servers;
 
         for (auto it = sessions_.begin(); it != sessions_.end();) {
-            if (current_participant_ids.find(it->first) == current_participant_ids.end()) {
+            const std::string pid = it->second ? it->second->participant_id() : it->first;
+            if (current_participant_ids.find(pid) == current_participant_ids.end()) {
                 stale_sessions.push_back(it->second);
                 it = sessions_.erase(it);
             } else {
@@ -464,19 +504,30 @@ void WebRtcClient::OnRoccAuthenticated(const rocc::AuthResponsePayload& auth) {
     std::cout << "[WebRTC] Authenticated as userId=" << uid_snapshot
               << ", sessionId=" << auth.session_id
               << ", room participants=" << pending_participants.size()
-              << ", iceServers=" << auth.ice_servers.size() << std::endl;
+              << ", iceServers=" << auth.ice_servers.size()
+              << ", splitSessions=" << (config_.split_sessions ? "true" : "false")
+              << std::endl;
 
     for (const auto& remote : pending_participants) {
         if (remote.id != uid_snapshot) {
-            GetOrCreateSession(remote, /*initiate_offer=*/true);
+            if (config_.split_sessions) {
+                GetOrCreateSession(remote, rocc::RoccSessionRole::Console, /*initiate_offer=*/true);
+                GetOrCreateSession(remote, rocc::RoccSessionRole::Call, /*initiate_offer=*/true);
+            } else {
+                GetOrCreateSession(remote, rocc::RoccSessionRole::Unified, /*initiate_offer=*/true);
+            }
         }
     }
 }
 
 void WebRtcClient::OnRoccSdp(const rocc::SdpMessagePayload& sdp) {
     if (!initialized_) return;
+    rocc::RoccSessionRole role = sdp.session_role;
+    if (role == rocc::RoccSessionRole::Unified && config_.split_sessions) {
+        role = rocc::RoccSessionRole::Console;
+    }
     const bool should_initiate_offer = (sdp.type != "offer");
-    auto session = GetOrCreateSession(sdp.sender, should_initiate_offer);
+    auto session = GetOrCreateSession(sdp.sender, role, should_initiate_offer);
     if (session) {
         session->HandleRemoteSdp(sdp);
     }
@@ -484,32 +535,46 @@ void WebRtcClient::OnRoccSdp(const rocc::SdpMessagePayload& sdp) {
 
 void WebRtcClient::OnRoccIce(const rocc::IceMessagePayload& ice) {
     if (!initialized_) return;
-    auto session = GetOrCreateSession(ice.sender, /*initiate_offer=*/false);
+    rocc::RoccSessionRole role = ice.session_role;
+    if (role == rocc::RoccSessionRole::Unified && config_.split_sessions) {
+        role = rocc::RoccSessionRole::Console;
+    }
+    auto session = GetOrCreateSession(ice.sender, role, /*initiate_offer=*/false);
     if (session) {
         session->HandleRemoteIceCandidate(ice.ice_candidate);
     }
 }
 
 void WebRtcClient::OnParticipantDisconnected(const std::string& participant_id) {
-    std::shared_ptr<PeerSession> session;
+    std::vector<std::shared_ptr<PeerSession>> to_close;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
-        auto it = sessions_.find(participant_id);
-        if (it != sessions_.end()) {
-            session = std::move(it->second);
-            sessions_.erase(it);
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (it->second && it->second->participant_id() == participant_id) {
+                to_close.push_back(std::move(it->second));
+                it = sessions_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
-    if (session) {
-        std::cout << "[WebRTC] Participant disconnected; closing session "
-                  << participant_id << std::endl;
-        session->Close();
+    for (auto& session : to_close) {
+        if (session) {
+            std::cout << "[WebRTC] Participant disconnected; closing session "
+                      << session->session_key() << std::endl;
+            session->Close();
+        }
     }
 }
 
 void WebRtcClient::StartCall() {
     rocc::ParticipantInfo legacy{"legacy-peer", "LegacyPeer"};
-    GetOrCreateSession(legacy, /*initiate_offer=*/true);
+    if (config_.split_sessions) {
+        GetOrCreateSession(legacy, rocc::RoccSessionRole::Console, /*initiate_offer=*/true);
+        GetOrCreateSession(legacy, rocc::RoccSessionRole::Call, /*initiate_offer=*/true);
+    } else {
+        GetOrCreateSession(legacy, rocc::RoccSessionRole::Unified, /*initiate_offer=*/true);
+    }
 }
 
 void WebRtcClient::OnRemoteSdp(const std::string& type, const std::string& sdp) {
@@ -648,9 +713,31 @@ bool WebRtcClient::UseAudioToneInput() {
     return true;
 }
 
+bool WebRtcClient::SetParticipantAudioMuted(const std::string& participant_id, bool muted) {
+    std::vector<std::shared_ptr<PeerSession>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        for (const auto& [key, s] : sessions_) {
+            if (s && s->participant_id() == participant_id) {
+                snapshot.push_back(s);
+            }
+        }
+    }
+    bool any = false;
+    for (const auto& s : snapshot) {
+        if (s && s->SetRemoteAudioMuted(muted)) {
+            any = true;
+        }
+    }
+    std::cout << "[MediaControl] Remote audio for participant '" << participant_id << "' -> "
+              << (muted ? "muted" : "unmuted") << (any ? "" : " (no active remote audio track)")
+              << std::endl;
+    return any;
+}
+
 bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
     if (!initialized_ || !sdk_client_) return false;
-    auto new_src = CreateVideoCapturePipeline(mode, index);
+    auto new_src = CreateVideoCapturePipeline(mode, index, config_.stream);
     if (!new_src) return false;
 
     const std::string track_id = "rocc-video-" + GenerateUuidV4();
@@ -671,7 +758,11 @@ bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
     std::vector<std::shared_ptr<PeerSession>> snapshot;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
-        for (const auto& [id, s] : sessions_) snapshot.push_back(s);
+        for (const auto& [id, s] : sessions_) {
+            if (s && s->role() != rocc::RoccSessionRole::Call) {
+                snapshot.push_back(s);
+            }
+        }
     }
     for (const auto& s : snapshot) {
         if (s) (void)s->ReplaceVideoTrack(new_track);
@@ -694,19 +785,38 @@ bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
     return true;
 }
 
-bool WebRtcClient::SetLiveMaxBitrate(int max_bitrate_bps) {
+bool WebRtcClient::SetLiveMaxBitrate(int max_bitrate_bps, rocc::RoccSessionRole role_filter) {
     if (!initialized_) return false;
     std::vector<std::shared_ptr<PeerSession>> snapshot;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
-        for (const auto& [id, s] : sessions_) snapshot.push_back(s);
+        for (const auto& [id, s] : sessions_) {
+            if (s && (role_filter == rocc::RoccSessionRole::Unified || s->role() == role_filter)) {
+                snapshot.push_back(s);
+            }
+        }
     }
     for (const auto& s : snapshot) {
         if (s) (void)s->UpdateMaxBitrate(max_bitrate_bps);
     }
     std::cout << "[MediaControl] Live updated max bitrate -> " << max_bitrate_bps
-              << " bps via RtpSender::SetEncodingConfig()" << std::endl;
+              << " bps (role=" << rocc::SessionRoleToString(role_filter)
+              << ") via RtpSender::SetEncodingConfig()" << std::endl;
     return true;
+}
+
+bool WebRtcClient::RestartIce(const std::string& participant_id, rocc::RoccSessionRole role) {
+    if (!initialized_) return false;
+    std::shared_ptr<PeerSession> target;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const std::string key = rocc::MakeSessionKey(participant_id, role);
+        auto it = sessions_.find(key);
+        if (it != sessions_.end()) {
+            target = it->second;
+        }
+    }
+    return target ? target->RestartIce() : false;
 }
 
 void WebRtcClient::StatsLoop() {

@@ -42,6 +42,29 @@ nlohmann::json SerializeParticipant(const ParticipantInfo& p) {
     };
 }
 
+std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+RoccSessionRole InferRoleFromTracks(const std::vector<TrackMetadata>& tracks) {
+    for (const auto& t : tracks) {
+        auto it = t.attributes.find("sessionRole");
+        if (it == t.attributes.end()) {
+            it = t.attributes.find("roccRole");
+        }
+        if (it != t.attributes.end()) {
+            const RoccSessionRole parsed = ParseSessionRole(it->second);
+            if (parsed != RoccSessionRole::Unified) {
+                return parsed;
+            }
+        }
+    }
+    return RoccSessionRole::Unified;
+}
+
 } // namespace
 
 std::optional<std::string> DecodeBase64Url(const std::string& input) {
@@ -273,6 +296,9 @@ std::string BuildSdpMessage(const SdpMessagePayload& payload) {
         {"sender", SerializeParticipant(payload.sender)},
         {"tracks", SerializeTracks(payload.tracks)}
     };
+    if (payload.session_role != RoccSessionRole::Unified) {
+        p["sessionRole"] = SessionRoleToString(payload.session_role);
+    }
     nlohmann::json msg = {
         {"type", "SDP"},
         {"version", kProtocolVersion},
@@ -295,6 +321,9 @@ std::string BuildIceMessage(const IceMessagePayload& payload) {
         {"sender", SerializeParticipant(payload.sender)},
         {"iceCandidate", std::move(cand)}
     };
+    if (payload.session_role != RoccSessionRole::Unified) {
+        p["sessionRole"] = SessionRoleToString(payload.session_role);
+    }
     nlohmann::json msg = {
         {"type", "ICE"},
         {"version", kProtocolVersion},
@@ -393,6 +422,14 @@ std::optional<SdpMessagePayload> ParseSdpMessage(const nlohmann::json& msg) {
     if (p.contains("tracks")) {
         out.tracks = ParseTracks(p.at("tracks"));
     }
+    std::string role_str = SafeGetString(p, "sessionRole");
+    if (role_str.empty()) {
+        role_str = SafeGetString(p, "role");
+    }
+    out.session_role = ParseSessionRole(role_str);
+    if (out.session_role == RoccSessionRole::Unified && !out.tracks.empty()) {
+        out.session_role = InferRoleFromTracks(out.tracks);
+    }
     constexpr size_t kMaxSdpPayloadBytes = 1024 * 1024;
     if ((out.type != "offer" && out.type != "answer" && out.type != "pranswer" &&
          out.type != "rollback") ||
@@ -422,6 +459,11 @@ std::optional<IceMessagePayload> ParseIceMessage(const nlohmann::json& msg) {
     if (c.contains("sdpMLineIndex") && c.at("sdpMLineIndex").is_number_integer()) {
         out.ice_candidate.sdp_mline_index = c.at("sdpMLineIndex").get<int>();
     }
+    std::string role_str = SafeGetString(p, "sessionRole");
+    if (role_str.empty()) {
+        role_str = SafeGetString(p, "role");
+    }
+    out.session_role = ParseSessionRole(role_str);
     if (out.sender.id.empty()) {
         return std::nullopt;
     }
@@ -438,6 +480,36 @@ std::optional<DisconnectPayload> ParseDisconnectMessage(const nlohmann::json& ms
         return std::nullopt;
     }
     return out;
+}
+
+std::string SessionRoleToString(RoccSessionRole role) {
+    switch (role) {
+        case RoccSessionRole::Console:
+            return "console";
+        case RoccSessionRole::Call:
+            return "call";
+        case RoccSessionRole::Unified:
+        default:
+            return "unified";
+    }
+}
+
+RoccSessionRole ParseSessionRole(const std::string& role) {
+    const std::string lower = ToLowerAscii(role);
+    if (lower == "console") {
+        return RoccSessionRole::Console;
+    }
+    if (lower == "call") {
+        return RoccSessionRole::Call;
+    }
+    return RoccSessionRole::Unified;
+}
+
+std::string MakeSessionKey(const std::string& participant_id, RoccSessionRole role) {
+    if (role == RoccSessionRole::Unified || participant_id.empty()) {
+        return participant_id;
+    }
+    return participant_id + "#" + SessionRoleToString(role);
 }
 
 bool IsPoliteParticipant(const std::string& my_user_id, const std::string& remote_user_id) {

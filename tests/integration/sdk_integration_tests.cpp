@@ -15,6 +15,11 @@
 
 #ifdef __APPLE__
 #include <CoreVideo/CoreVideo.h>
+#include <mach/mach.h>
+#endif
+
+#if defined(__linux__)
+#include <cstdio>
 #endif
 
 #ifdef _WIN32
@@ -1559,5 +1564,334 @@ TEST(SdkIntegrationTest, D3D11Texture2DLoopbackEncodesAndFallsBackSafely) {
     client->Shutdown();
 }
 #endif  // _WIN32
+
+namespace {
+
+uint64_t GetProcessRssBytes() {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(info.resident_size);
+    }
+#elif defined(__linux__)
+    std::FILE* fp = std::fopen("/proc/self/statm", "r");
+    if (fp) {
+        long size_pages = 0;
+        long rss_pages = 0;
+        if (std::fscanf(fp, "%ld %ld", &size_pages, &rss_pages) == 2 && rss_pages > 0) {
+            std::fclose(fp);
+            return static_cast<uint64_t>(rss_pages) * 4096ull;
+        }
+        std::fclose(fp);
+    }
+#endif
+    return 0;
+}
+
+class AudioFrameCounter final : public AudioSink {
+public:
+    void OnAudioData(const int16_t*, int, size_t, size_t) override {
+        callbacks_.fetch_add(1, std::memory_order_relaxed);
+    }
+    int Count() const { return callbacks_.load(std::memory_order_relaxed); }
+
+private:
+    std::atomic<int> callbacks_{0};
+};
+
+}  // namespace
+
+TEST(SdkIntegrationTest, SixPeerConnectionRoccFullTopologyCoexistence) {
+    // SDK-019: 1 EU WebRtcClient hosting 6 active ROCC PeerConnections simultaneously:
+    //   3 Console PCs (shared video buffer + KM DataChannel + independent bitrate/ICE restart)
+    //   3 Call PCs    (bidirectional audio + shared call video + independent SetConfiguration)
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto console_src = client->CreateVideoSource({.is_screencast = true}).value();
+    auto console_track = client->CreateVideoTrack("eu-console-v0", console_src).value();
+    auto call_vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto call_vtrack = client->CreateVideoTrack("eu-call-v0", call_vsrc).value();
+    AudioSourceConfig call_acfg;
+    call_acfg.input_mode = AudioInputMode::ExternalPcm;
+    call_acfg.echo_cancellation = false;
+    call_acfg.auto_gain_control = false;
+    call_acfg.noise_suppression = false;
+    auto call_asrc = client->CreateAudioSource(call_acfg).value();
+    auto call_atrack = client->CreateAudioTrack("eu-call-a0", call_asrc).value();
+    AudioSourceConfig remote_acfg;
+    remote_acfg.input_mode = AudioInputMode::ExternalPcm;
+    remote_acfg.echo_cancellation = false;
+    auto remote_back_asrc = client->CreateAudioSource(remote_acfg).value();
+    auto remote_back_atrack = client->CreateAudioTrack("tech-call-back-a0", remote_back_asrc).value();
+
+    constexpr int kNumTechs = 3;
+    struct PcPair {
+        std::shared_ptr<PeerConnection> local;
+        std::shared_ptr<LoopbackObserver> local_obs;
+        std::shared_ptr<PeerConnection> remote;
+        std::shared_ptr<LoopbackObserver> remote_obs;
+        std::shared_ptr<DecodedVideoRecorder> remote_vsink;
+        std::shared_ptr<RtpSender> video_sender;
+    };
+
+    std::vector<PcPair> console_pcs(kNumTechs);
+    std::vector<PcPair> call_pcs(kNumTechs);
+    auto eu_rx_audio_sink = std::make_shared<AudioFrameCounter>();
+
+    for (int i = 0; i < kNumTechs; ++i) {
+        auto& c = console_pcs[i];
+        c.local_obs = std::make_shared<LoopbackObserver>();
+        c.remote_obs = std::make_shared<LoopbackObserver>();
+        c.remote_vsink = std::make_shared<DecodedVideoRecorder>();
+        c.remote_obs->AttachRemoteVideoSink(c.remote_vsink);
+        c.local = client->CreatePeerConnection(PeerConnectionConfig{}, c.local_obs).value();
+        c.remote = client->CreatePeerConnection(PeerConnectionConfig{}, c.remote_obs).value();
+        c.local_obs->SetRemotePeer(c.remote);
+        c.remote_obs->SetRemotePeer(c.local);
+        ASSERT_TRUE(c.local->CreateDataChannel("km").ok());
+        ASSERT_TRUE(c.local->CreateDataChannel("interop").ok());
+        auto s_res = c.local->AddTrack(console_track, {"rocc_console_stream"});
+        ASSERT_TRUE(s_res.ok());
+        c.video_sender = s_res.value();
+
+        auto& a = call_pcs[i];
+        a.local_obs = std::make_shared<LoopbackObserver>();
+        a.remote_obs = std::make_shared<LoopbackObserver>();
+        a.remote_vsink = std::make_shared<DecodedVideoRecorder>();
+        a.remote_obs->AttachRemoteVideoSink(a.remote_vsink);
+        a.local = client->CreatePeerConnection(PeerConnectionConfig{}, a.local_obs).value();
+        a.remote = client->CreatePeerConnection(PeerConnectionConfig{}, a.remote_obs).value();
+        a.local_obs->SetRemotePeer(a.remote);
+        a.remote_obs->SetRemotePeer(a.local);
+        auto cv_res = a.local->AddTrack(call_vtrack, {"rocc_call_stream"});
+        ASSERT_TRUE(cv_res.ok());
+        a.video_sender = cv_res.value();
+        ASSERT_TRUE(a.local->AddTrack(call_atrack, {"rocc_call_stream"}).ok());
+        if (i == 0) {
+            ASSERT_TRUE(a.remote->AddTrack(remote_back_atrack, {"rocc_tech_call"}).ok());
+        }
+    }
+
+    EXPECT_EQ(client->ActivePeerConnectionCount(), 12u);
+
+    for (int i = 0; i < kNumTechs; ++i) {
+        RunOfferAnswerExchange(console_pcs[i].local, console_pcs[i].local_obs,
+                               console_pcs[i].remote, console_pcs[i].remote_obs);
+        RunOfferAnswerExchange(call_pcs[i].local, call_pcs[i].local_obs,
+                               call_pcs[i].remote, call_pcs[i].remote_obs);
+    }
+
+    for (int i = 0; i < kNumTechs; ++i) {
+        ASSERT_TRUE(console_pcs[i].local_obs->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(console_pcs[i].remote_obs->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(console_pcs[i].remote_obs->WaitRemoteTracks(1, std::chrono::seconds(5)));
+        ASSERT_TRUE(console_pcs[i].remote_obs->WaitDataChannelOpen(std::chrono::seconds(5)));
+
+        ASSERT_TRUE(call_pcs[i].local_obs->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(call_pcs[i].remote_obs->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(call_pcs[i].remote_obs->WaitRemoteTracks(2, std::chrono::seconds(5)));
+    }
+    ASSERT_TRUE(call_pcs[0].local_obs->WaitRemoteTracks(1, std::chrono::seconds(5)));
+    for (const auto& info : call_pcs[0].local_obs->RemoteTracks()) {
+        if (info.audio_track) {
+            info.audio_track->AddSink(eu_rx_audio_sink);
+        }
+    }
+
+    auto console_buf = VideoFrameBuffer::CreateNV12(320, 180);
+    auto call_buf = VideoFrameBuffer::CreateI420(320, 180);
+    ASSERT_NE(console_buf, nullptr);
+    ASSERT_NE(call_buf, nullptr);
+    std::memset(console_buf->MutablePlaneY(), 0x55, console_buf->DataSize());
+    std::memset(call_buf->MutablePlaneY(), 0x6A, call_buf->DataSize());
+    std::vector<int16_t> pcm(480, 1200);
+
+    for (int i = 0; i < kNumTechs; ++i) {
+        ASSERT_TRUE(console_pcs[i].local->SendData("interop", "km-move-" + std::to_string(i)).ok());
+    }
+
+    for (int f = 1; f <= 35; ++f) {
+        const int64_t ts = static_cast<int64_t>(f) * 33'333;
+        ASSERT_TRUE(console_src->PushFrame(console_buf, ts).ok());
+        ASSERT_TRUE(call_vsrc->PushFrame(call_buf, ts).ok());
+        ASSERT_TRUE(call_asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+        ASSERT_TRUE(remote_back_asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    for (int i = 0; i < kNumTechs; ++i) {
+        EXPECT_GE(console_pcs[i].remote_vsink->Count(), 2) << "console " << i;
+        EXPECT_GE(call_pcs[i].remote_vsink->Count(), 2) << "call " << i;
+        EXPECT_TRUE(console_pcs[i].remote_obs->WaitMessage(
+            "interop:km-move-" + std::to_string(i), std::chrono::seconds(3)));
+    }
+
+    // Independent per-PC bitrate policy, SetConfiguration, and ICE restart on one Console PC
+    // without disrupting the other 5 PeerConnections.
+    RtpEncodingConfig low_enc;
+    low_enc.max_bitrate_bps = 250'000;
+    low_enc.min_bitrate_bps = 60'000;
+    low_enc.max_framerate = 15.0;
+    ASSERT_TRUE(console_pcs[1].video_sender->SetEncodingConfig(
+        low_enc, DegradationPreference::MaintainFramerate).ok());
+
+    PeerConnectionConfig updated_cfg;
+    updated_cfg.ice_servers = {IceServer{{"stun:stun.l.google.com:19302"}, "", ""}};
+    ASSERT_TRUE(call_pcs[2].local->SetConfiguration(updated_cfg).ok());
+
+    const int before_restart_frames = console_pcs[0].remote_vsink->Count();
+    ASSERT_TRUE(console_pcs[0].local->RestartIce().ok());
+    RunOfferAnswerExchange(console_pcs[0].local, console_pcs[0].local_obs,
+                           console_pcs[0].remote, console_pcs[0].remote_obs);
+    ASSERT_TRUE(console_pcs[0].local_obs->WaitConnected(std::chrono::seconds(10)));
+
+    for (int f = 36; f <= 55; ++f) {
+        const int64_t ts = static_cast<int64_t>(f) * 33'333;
+        ASSERT_TRUE(console_src->PushFrame(console_buf, ts).ok());
+        ASSERT_TRUE(call_vsrc->PushFrame(call_buf, ts).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_GT(console_pcs[0].remote_vsink->Count(), before_restart_frames);
+
+    // Tear down one Technologist independently and verify remaining count.
+    console_pcs[2].local->Close();
+    console_pcs[2].remote->Close();
+    call_pcs[2].local->Close();
+    call_pcs[2].remote->Close();
+    EXPECT_EQ(client->ActivePeerConnectionCount(), 8u);
+
+    client->Shutdown();
+}
+
+TEST(SdkIntegrationTest, SixPeerConnectionBoundedEnduranceSoak) {
+    // SDK-019: Bounded soak + RSS stability + concurrent stats/DataChannel churn across 6 PCs.
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto console_src = client->CreateVideoSource({.is_screencast = true}).value();
+    auto console_track = client->CreateVideoTrack("soak-console-v0", console_src).value();
+    auto call_vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto call_vtrack = client->CreateVideoTrack("soak-call-v0", call_vsrc).value();
+    AudioSourceConfig soak_acfg;
+    soak_acfg.input_mode = AudioInputMode::ExternalPcm;
+    soak_acfg.echo_cancellation = false;
+    auto call_asrc = client->CreateAudioSource(soak_acfg).value();
+    auto call_atrack = client->CreateAudioTrack("soak-call-a0", call_asrc).value();
+
+    constexpr int kPairs = 3;
+    std::vector<std::shared_ptr<PeerConnection>> eu_pcs;
+    std::vector<std::shared_ptr<PeerConnection>> remote_pcs;
+    std::vector<std::shared_ptr<LoopbackObserver>> eu_obs;
+    std::vector<std::shared_ptr<LoopbackObserver>> rem_obs;
+    std::vector<std::shared_ptr<DecodedVideoRecorder>> sinks;
+
+    for (int i = 0; i < kPairs; ++i) {
+        auto lo = std::make_shared<LoopbackObserver>();
+        auto ro = std::make_shared<LoopbackObserver>();
+        auto sk = std::make_shared<DecodedVideoRecorder>();
+        ro->AttachRemoteVideoSink(sk);
+        auto lp = client->CreatePeerConnection(PeerConnectionConfig{}, lo).value();
+        auto rp = client->CreatePeerConnection(PeerConnectionConfig{}, ro).value();
+        lo->SetRemotePeer(rp);
+        ro->SetRemotePeer(lp);
+        ASSERT_TRUE(lp->CreateDataChannel("km").ok());
+        ASSERT_TRUE(lp->AddTrack(console_track, {"soak_console"}).ok());
+        RunOfferAnswerExchange(lp, lo, rp, ro);
+        eu_pcs.push_back(lp);
+        remote_pcs.push_back(rp);
+        eu_obs.push_back(lo);
+        rem_obs.push_back(ro);
+        sinks.push_back(sk);
+    }
+    for (int i = 0; i < kPairs; ++i) {
+        auto lo = std::make_shared<LoopbackObserver>();
+        auto ro = std::make_shared<LoopbackObserver>();
+        auto sk = std::make_shared<DecodedVideoRecorder>();
+        ro->AttachRemoteVideoSink(sk);
+        auto lp = client->CreatePeerConnection(PeerConnectionConfig{}, lo).value();
+        auto rp = client->CreatePeerConnection(PeerConnectionConfig{}, ro).value();
+        lo->SetRemotePeer(rp);
+        ro->SetRemotePeer(lp);
+        ASSERT_TRUE(lp->AddTrack(call_vtrack, {"soak_call"}).ok());
+        ASSERT_TRUE(lp->AddTrack(call_atrack, {"soak_call"}).ok());
+        RunOfferAnswerExchange(lp, lo, rp, ro);
+        eu_pcs.push_back(lp);
+        remote_pcs.push_back(rp);
+        eu_obs.push_back(lo);
+        rem_obs.push_back(ro);
+        sinks.push_back(sk);
+    }
+
+    for (size_t i = 0; i < eu_obs.size(); ++i) {
+        ASSERT_TRUE(eu_obs[i]->WaitConnected(std::chrono::seconds(10)));
+        ASSERT_TRUE(rem_obs[i]->WaitConnected(std::chrono::seconds(10)));
+    }
+
+    auto c_buf = VideoFrameBuffer::CreateNV12(320, 180);
+    auto a_buf = VideoFrameBuffer::CreateI420(320, 180);
+    ASSERT_NE(c_buf, nullptr);
+    ASSERT_NE(a_buf, nullptr);
+    std::memset(c_buf->MutablePlaneY(), 0x4E, c_buf->DataSize());
+    std::memset(a_buf->MutablePlaneY(), 0x61, a_buf->DataSize());
+    std::vector<int16_t> pcm(480, 900);
+
+    // Warmup phase.
+    for (int step = 1; step <= 20; ++step) {
+        const int64_t ts = static_cast<int64_t>(step) * 33'333;
+        (void)console_src->PushFrame(c_buf, ts);
+        (void)call_vsrc->PushFrame(a_buf, ts);
+        (void)call_asrc->PushPcm16(pcm.data(), 48000, 1, 480);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const uint64_t rss_after_warmup = GetProcessRssBytes();
+    std::vector<int> post_warmup_counts(sinks.size());
+    for (size_t i = 0; i < sinks.size(); ++i) {
+        post_warmup_counts[i] = sinks[i]->Count();
+    }
+
+    std::atomic<int> diag_callbacks{0};
+    for (int step = 21; step <= 110; ++step) {
+        const int64_t ts = static_cast<int64_t>(step) * 33'333;
+        ASSERT_TRUE(console_src->PushFrame(c_buf, ts).ok());
+        ASSERT_TRUE(call_vsrc->PushFrame(a_buf, ts).ok());
+        ASSERT_TRUE(call_asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+        for (int i = 0; i < kPairs; ++i) {
+            (void)eu_pcs[i]->SendData("km", "{\"seq\":" + std::to_string(step) + "}");
+        }
+        if ((step % 30) == 0) {
+            for (const auto& pc : eu_pcs) {
+                pc->GetDiagnostics([&diag_callbacks](const DiagnosticsSnapshot&) {
+                    diag_callbacks.fetch_add(1, std::memory_order_relaxed);
+                });
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    // Flush final async diagnostics and verify all 6 streams progressed.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (size_t i = 0; i < sinks.size(); ++i) {
+        EXPECT_GT(sinks[i]->Count(), post_warmup_counts[i]) << "sink " << i;
+    }
+    EXPECT_GE(diag_callbacks.load(std::memory_order_relaxed), 12);
+
+#if !defined(__SANITIZE_ADDRESS__)
+    const uint64_t rss_end = GetProcessRssBytes();
+    if (rss_after_warmup > 0 && rss_end > rss_after_warmup) {
+        const uint64_t growth_bytes = rss_end - rss_after_warmup;
+        EXPECT_LT(growth_bytes, 64ull * 1024ull * 1024ull);
+    }
+#endif
+
+    client->Shutdown();
+}
 
 }  // namespace
