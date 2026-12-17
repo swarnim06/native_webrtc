@@ -2429,7 +2429,7 @@ private:
     MftProbeInfo mf_av1_;
 };
 
-class WinSdkD3D11VideoFrameBuffer final : public WinD3D11NativeFrameBuffer {
+class WinSdkD3D11VideoFrameBuffer : public WinD3D11NativeFrameBuffer {
 public:
     WinSdkD3D11VideoFrameBuffer(ComPtr<ID3D11Texture2D> texture,
                                 ComPtr<ID3D11Device> device,
