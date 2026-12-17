@@ -108,12 +108,12 @@ if (-not (Test-Path $toolchainFile)) {
 # 2. Download precompiled WebRTC SDK if missing or mismatched version
 $webrtcLib = Join-Path $projectRoot "third_party\webrtc\lib\webrtc.lib"
 $versionsFile = Join-Path $projectRoot "third_party\webrtc\VERSIONS"
-$versionMatches = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=157\.8103\.4\.0$" -Quiet)
+$versionMatches = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=155\.8059\.1\.0$" -Quiet)
 if ($ForceWebRtcDownload -or (-not (Test-Path $webrtcLib)) -or (-not $versionMatches)) {
-    Write-Host "--> Setting up precompiled WebRTC SDK (m157.8103.4.0)..." -ForegroundColor Yellow
+    Write-Host "--> Setting up precompiled WebRTC SDK (m155.8059.1.0)..." -ForegroundColor Yellow
     & (Join-Path $scriptDir "setup_webrtc.ps1")
 } else {
-    Write-Host "--> Found existing WebRTC SDK (m157.8103.4.0) at $webrtcLib (skipping download)." -ForegroundColor Green
+    Write-Host "--> Found existing WebRTC SDK (m155.8059.1.0) at $webrtcLib (skipping download)." -ForegroundColor Green
 }
 
 # 3. Auto-detect Visual Studio generator if not specified

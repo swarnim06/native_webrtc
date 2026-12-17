@@ -8,7 +8,7 @@ $projectRoot = Split-Path -Parent $scriptDir
 $targetDir = Join-Path $projectRoot "third_party\webrtc"
 $thirdPartyDir = Join-Path $projectRoot "third_party"
 
-$webrtcRelease = "m157.8103.4.0"
+$webrtcRelease = "m155.8059.1.0"
 $archiveName = "webrtc.windows_x86_64.zip"
 $downloadUrl = "https://github.com/shiguredo-webrtc-build/webrtc-build/releases/download/$webrtcRelease/$archiveName"
 

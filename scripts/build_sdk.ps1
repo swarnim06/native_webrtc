@@ -41,7 +41,7 @@ if (-not (Get-Command "cmake" -ErrorAction SilentlyContinue)) {
 }
 
 $versionsFile = Join-Path $rootDir "third_party\webrtc\VERSIONS"
-$expectedVersion = "WEBRTC_BUILD_VERSION=157.8103.4.0"
+$expectedVersion = "WEBRTC_BUILD_VERSION=155.8059.1.0"
 $hadExpectedVersion = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^$([regex]::Escape($expectedVersion))$" -Quiet)
 
 & (Join-Path $scriptDir "sync_webrtc.ps1") -Force:$ForceWebRtcDownload

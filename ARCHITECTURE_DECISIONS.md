@@ -67,3 +67,11 @@ This document records significant technical decisions discovered or established 
 - **Context:** Prebuilt Windows `libwebrtc.lib` uses `/MT` (`LIBCMT`), whereas downstream MSVC applications typically link `/MD` (`MSVCRT`). Linking `/MT` `rocc_webrtc_static` directly into `/MD` test/example targets caused `LNK2038` mismatches.
 - **Decision:** When `ROCC_BUILD_SHARED=ON`, Windows tests, examples, and `rocc-webrtc-sdkConfig.cmake.in` (`find_package(rocc-webrtc-sdk)` without `ROCC_WEBRTC_ROOT`) link `rocc::webrtc_shared` (`/MD` DLL encapsulating `/MT` `libwebrtc.lib`), avoiding propagating `LibWebRTC::LibWebRTC` as a required transitive dependency of installed shared consumers. When only static builds are configured on MSVC, tests align `CMAKE_MSVC_RUNTIME_LIBRARY` and `gtest_force_shared_crt` to `/MT`. `setup_windows.ps1` uses `x64-windows` (`/MD`) triplet consistent with `NativeWebRtcClient`.
 - **Consequences:** Downstream shared consumers need only SDK headers + import library/DLL without needing `libwebrtc` headers or matching `/MT`.
+
+---
+
+## ADR-008: Pin Windows Prebuilt `libwebrtc` to `M155.8059.1.0` While Retaining `M157.8103.4.0` on macOS/Linux
+
+- **Context:** Live Windows EC2 compilation on MSVC 2022 (`cl.exe` `14.44.35207`) confirmed that `shiguredo/webrtc-build` `m157.8103.4.0` (`webrtc.windows_x86_64.zip`) compiles `webrtc.lib` with `clang-cl` and Chromium's bundled `libc++` (`std::__Cr`), causing 20 `LNK2019` unresolved externals when linked against MSVC STL in `rocc_webrtc_native.dll` (`ADR 0001`).
+- **Decision:** Keep Windows x64 pinned to `M155.8059.1.0` (built with `use_custom_libcxx=false`, MSVC STL compatible) across `scripts/sync_webrtc.ps1`, `scripts/build_sdk.ps1`, `examples/rocc_agent/tools/setup_webrtc.ps1`, `examples/rocc_agent/tools/setup_windows.ps1`, and `src/core/webrtc_version.cpp`, while retaining `M157.8103.4.0` on macOS/Linux.
+- **Consequences:** Both `rocc_webrtc_static.lib` (`/MT`) and `rocc_webrtc_native.dll` + `rocc_webrtc.dll` (`/MD`) compile and link cleanly with standard Visual Studio `cl.exe` without requiring `clang-cl`.

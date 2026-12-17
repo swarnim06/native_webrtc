@@ -26,7 +26,7 @@ ctest --preset linux-x64-release
 ```
 
 ```powershell
-# Windows x64: download prebuilt webrtc.windows_x86_64.zip (m157.8103.4.0) into third_party\webrtc and build + test
+# Windows x64: download prebuilt webrtc.windows_x86_64.zip (m155.8059.1.0, MSVC STL compatible) into third_party\webrtc and build + test
 .\scripts\build_sdk.ps1
 
 # Or step by step:
