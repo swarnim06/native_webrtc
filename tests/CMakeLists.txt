@@ -54,7 +54,9 @@ if(DEFINED _rocc_unit_sdk_target)
         unit/config_validation_test.cpp
         unit/sdp_ice_conversion_test.cpp
         unit/media_api_test.cpp
+        unit/factory_registry_test.cpp
     )
+    target_include_directories(rocc_sdk_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(rocc_sdk_unit_tests PRIVATE
         ${_rocc_unit_sdk_target}
         GTest::gtest_main
@@ -157,7 +159,7 @@ if(ROCC_BUILD_BENCHMARKS AND DEFINED _rocc_unit_sdk_target)
     if(APPLE)
         target_link_libraries(rocc_media_benchmark PRIVATE "-framework CoreFoundation" "-framework CoreVideo" "-framework IOSurface")
     elseif(WIN32)
-        target_link_libraries(rocc_media_benchmark PRIVATE d3d11.lib dxgi.lib)
+        target_link_libraries(rocc_media_benchmark PRIVATE d3d11.lib dxgi.lib psapi.lib)
     endif()
     rocc_apply_compiler_options(rocc_media_benchmark)
     rocc_apply_sanitizers(rocc_media_benchmark)
@@ -169,6 +171,32 @@ if(ROCC_BUILD_BENCHMARKS AND DEFINED _rocc_unit_sdk_target)
             rocc_copy_windows_runtime_dlls(rocc_media_benchmark)
         else()
             set_target_properties(rocc_media_benchmark PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+            )
+        endif()
+    endif()
+
+    add_executable(rocc_6pc_soak
+        perf/rocc_6pc_soak.cpp
+    )
+    target_link_libraries(rocc_6pc_soak PRIVATE
+        ${_rocc_bench_sdk_target}
+    )
+    if(APPLE)
+        target_link_libraries(rocc_6pc_soak PRIVATE "-framework CoreFoundation" "-framework CoreVideo" "-framework IOSurface")
+    elseif(WIN32)
+        target_link_libraries(rocc_6pc_soak PRIVATE d3d11.lib dxgi.lib psapi.lib)
+    endif()
+    rocc_apply_compiler_options(rocc_6pc_soak)
+    rocc_apply_sanitizers(rocc_6pc_soak)
+    if(WIN32)
+        if(_rocc_bench_dynamic_crt)
+            set_target_properties(rocc_6pc_soak PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+            )
+            rocc_copy_windows_runtime_dlls(rocc_6pc_soak)
+        else()
+            set_target_properties(rocc_6pc_soak PROPERTIES
                 MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
             )
         endif()

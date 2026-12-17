@@ -36,7 +36,31 @@ cmake --build --preset windows-x64-release
 ctest --preset windows-x64-release
 ```
 
-## 2. Building Examples Independently
+## 2. Pinned `libwebrtc` Version Matrix & Toolchain ABI Notes
+
+| Platform | Pinned Release (`shiguredo/webrtc-build`) | Rationale & Notes |
+|---|---|---|
+| macOS (`arm64`) | `m157.8103.4.0` | Latest verified Apple Silicon VideoToolbox / CoreAudio build (`libwebrtc.a`, release mode `RTC_DCHECK_IS_ON=0`). |
+| Linux (`x86_64`) | `m157.8103.4.0` | Ubuntu 22.04 libstdc++/libc++ prebuilt static archive. |
+| Windows (`x64`) | `m155.8059.1.0` | Pinned for Windows MSVC `/MT` STL & `IceCandidate`/`CreatePeerConnectionFactory` symbol compatibility with VS 2022 (`17.x`) + Windows SDK `10.0.26100.0`. |
+
+### Sanitizer Builds (macOS / Linux)
+Use `-DROCC_SANITIZER_MODE` on non-MSVC targets:
+```bash
+# ASan + UBSan (default when -DROCC_ENABLE_SANITIZERS=ON)
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DROCC_SANITIZER_MODE=ASAN_UBSAN
+
+# ThreadSanitizer (concurrency tests)
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DROCC_SANITIZER_MODE=TSAN
+```
+
+### macOS Chromium `libc++` (`__Cr`) ABI Isolation
+On macOS, `shiguredo/webrtc-build` `libwebrtc.a` is compiled with Chromium's internal `std::__Cr` libc++ ABI and `NDEBUG=1` rather than Apple's default libc++. To keep consumers completely insulated:
+- `src/platform/common/abi_compat.h` and `src/platform/macos/abi_string_compat.cpp` are applied **strictly** to adapter translation units (`ROCC_WEBRTC_ADAPTER_SOURCES`) via `-include`, and are never exposed in `include/rocc/webrtc/`.
+- Tested toolchain: AppleClang 21 (`Xcode` / Command Line Tools), Apple Silicon (`arm64`), across `Release`, `Debug (-O0)`, `ASAN_UBSAN`, and `TSAN`.
+- Any upgrade of `EXPECTED_VERSION` in `scripts/sync_webrtc.sh` / `scripts/sync_webrtc.ps1` must be validated across `ConfigValidationTest` (empty + multi-URL ICE servers), `SetConfiguration`, `RoccSharedSmokeTest`, and downstream `find_package(rocc-webrtc-sdk)` consumers.
+
+## 3. Building Examples Independently
 - **Milestone 1 Browser Interop (`examples/browser_interop`)**:
   ```bash
   cmake -B build -S . -DROCC_BUILD_EXAMPLES=ON

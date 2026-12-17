@@ -1,5 +1,6 @@
 #pragma once
 
+#include "adapters/libwebrtc/factory_resource_registry.h"
 #include "adapters/libwebrtc/native_bridge.h"
 
 #include "api/audio/audio_device.h"
@@ -14,7 +15,6 @@
 #include "rtc_base/thread.h"
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -25,83 +25,6 @@
 namespace rocc::webrtc::internal {
 
 class NativeObserverBridge;
-
-struct FactoryResourceRegistry {
-    struct Entry {
-        void (*release_fn)(void*){nullptr};
-        bool in_flight{false};
-    };
-
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool alive{true};
-    std::unordered_map<void*, Entry> entries;
-
-    void Register(void* key, void (*release_fn)(void*)) {
-        if (!key || !release_fn) return;
-        std::unique_lock<std::mutex> lock(mutex);
-        if (!alive) {
-            lock.unlock();
-            release_fn(key);
-            return;
-        }
-        entries[key] = Entry{release_fn, false};
-    }
-
-    template <typename HandleT>
-    void DestroyHandle(HandleT* handle, void (*release_fn)(void*)) {
-        if (!handle) return;
-        bool need_release = false;
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            while (true) {
-                auto it = entries.find(handle);
-                if (it == entries.end()) {
-                    // Either never registered or already released by ReleaseAllBeforeThreadShutdown.
-                    need_release = alive;
-                    break;
-                }
-                if (!it->second.in_flight) {
-                    entries.erase(it);
-                    need_release = true;
-                    break;
-                }
-                cv.wait(lock);
-            }
-        }
-        if (need_release && release_fn) {
-            release_fn(handle);
-        }
-        delete handle;
-    }
-
-    void ReleaseAllBeforeThreadShutdown() {
-        std::unique_lock<std::mutex> lock(mutex);
-        alive = false;
-        while (!entries.empty()) {
-            auto it = entries.begin();
-            while (it != entries.end() && it->second.in_flight) {
-                ++it;
-            }
-            if (it == entries.end()) {
-                cv.wait(lock);
-                continue;
-            }
-            void* key = it->first;
-            void (*fn)(void*) = it->second.release_fn;
-            it->second.in_flight = true;
-            lock.unlock();
-            // Invoke releasers outside mutex to avoid ABBA deadlock when releasers
-            // synchronize with libwebrtc threads that may concurrently register/destroy handles.
-            if (fn) {
-                fn(key);
-            }
-            lock.lock();
-            entries.erase(key);
-            cv.notify_all();
-        }
-    }
-};
 
 inline void WriteNativeErr(char* buf, size_t cap, const std::string& msg) {
     if (!buf || cap == 0) return;

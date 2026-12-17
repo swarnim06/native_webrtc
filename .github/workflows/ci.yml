@@ -1,0 +1,190 @@
+name: Native WebRTC SDK CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-version-pins:
+    name: Verify Dependency Version Pins
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check sync script pins match README and build guide
+        run: |
+          grep -q 'EXPECTED_VERSION="157.8103.4.0"' scripts/sync_webrtc.sh
+          grep -q '\$expectedBuildVersion = "155.8059.1.0"' scripts/sync_webrtc.ps1
+          grep -q '157.8103.4.0' README.md
+          grep -q '155.8059.1.0' README.md
+          grep -q '157.8103.4.0' docs/build_guide.md
+          grep -q '155.8059.1.0' docs/build_guide.md
+
+  macos-arm64:
+    name: macOS ARM64 (${{ matrix.config.name }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: "Release", build_type: "Release", sanitizer: "NONE", run_integration: "true", run_install: "true" }
+          - { name: "Debug", build_type: "Debug", sanitizer: "NONE", run_integration: "true", run_install: "false" }
+          - { name: "ASan+UBSan", build_type: "Debug", sanitizer: "ASAN_UBSAN", run_integration: "true", run_install: "false" }
+          - { name: "TSan-Concurrency", build_type: "Debug", sanitizer: "TSAN", run_integration: "tsan-unit-and-conc", run_install: "false" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: brew install cmake googletest boost nlohmann-json
+      - name: Fetch pinned libwebrtc (m157.8103.4.0)
+        run: ./scripts/sync_webrtc.sh
+      - name: Configure and build SDK
+        run: |
+          cmake -S . -B build-ci \
+            -DCMAKE_BUILD_TYPE=${{ matrix.config.build_type }} \
+            -DROCC_SANITIZER_MODE=${{ matrix.config.sanitizer }} \
+            -DROCC_BUILD_STATIC=ON \
+            -DROCC_BUILD_SHARED=ON \
+            -DROCC_BUILD_TESTS=ON
+          cmake --build build-ci -j
+      - name: Run SDK tests
+        run: |
+          if [ "${{ matrix.config.run_integration }}" = "tsan-unit-and-conc" ]; then
+            ./build-ci/tests/rocc_sdk_unit_tests
+            ./build-ci/tests/rocc_sdk_integration_tests --gtest_filter="SdkIntegrationTest.Concurrent*"
+          else
+            ctest --test-dir build-ci --output-on-failure
+          fi
+      - name: Verify CMake install and standalone downstream consumer
+        if: matrix.config.run_install == 'true'
+        run: |
+          cmake --install build-ci --prefix "${{ runner.temp }}/rocc-sdk-install"
+          mkdir -p "${{ runner.temp }}/consumer"
+          cat > "${{ runner.temp }}/consumer/CMakeLists.txt" << 'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          project(consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          find_package(rocc-webrtc-sdk CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE rocc::webrtc_shared)
+          EOF
+          cat > "${{ runner.temp }}/consumer/main.cpp" << 'EOF'
+          #include <rocc/webrtc/webrtc.h>
+          int main() { return rocc::webrtc::GetVersionString().empty() ? 1 : 0; }
+          EOF
+          cmake -S "${{ runner.temp }}/consumer" -B "${{ runner.temp }}/consumer-build" \
+            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/rocc-sdk-install"
+          cmake --build "${{ runner.temp }}/consumer-build"
+          "${{ runner.temp }}/consumer-build/app"
+      - name: Build rocc_agent and run RoccUnitTests
+        if: matrix.config.name == 'Release'
+        run: |
+          cmake -S examples/rocc_agent -B build-agent -DENABLE_UI=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-agent -j --target NativeWebRtcClient RoccUnitTests
+          ./build-agent/RoccUnitTests
+
+  linux-x64:
+    name: Linux x64 (${{ matrix.config.name }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: "Release", build_type: "Release", sanitizer: "NONE" }
+          - { name: "Debug", build_type: "Debug", sanitizer: "NONE" }
+          - { name: "ASan+UBSan", build_type: "Debug", sanitizer: "ASAN_UBSAN" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential libgtest-dev libboost-system-dev nlohmann-json3-dev libssl-dev
+      - name: Fetch pinned libwebrtc (m157.8103.4.0)
+        run: ./scripts/sync_webrtc.sh
+      - name: Configure and build SDK
+        run: |
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.config.build_type }} \
+            -DROCC_SANITIZER_MODE=${{ matrix.config.sanitizer }} \
+            -DROCC_BUILD_STATIC=ON \
+            -DROCC_BUILD_SHARED=ON \
+            -DROCC_BUILD_TESTS=ON
+          cmake --build build-ci -j
+      - name: Run unit, smoke, and software-codec integration tests
+        # Note: Hosted Linux runners lack physical audio/GPU hardware devices.
+        run: |
+          ./build-ci/tests/rocc_sdk_unit_tests
+          ./build-ci/tests/rocc_shared_smoke_test
+          ./build-ci/tests/rocc_sdk_integration_tests --gtest_filter="-*VideoToolbox*:*D3D11*"
+      - name: Verify CMake install and standalone downstream consumer
+        if: matrix.config.name == 'Release'
+        run: |
+          cmake --install build-ci --prefix "${{ runner.temp }}/rocc-sdk-install"
+          mkdir -p "${{ runner.temp }}/consumer"
+          cat > "${{ runner.temp }}/consumer/CMakeLists.txt" << 'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          project(consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          find_package(rocc-webrtc-sdk CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE rocc::webrtc_shared)
+          EOF
+          cat > "${{ runner.temp }}/consumer/main.cpp" << 'EOF'
+          #include <rocc/webrtc/webrtc.h>
+          int main() { return rocc::webrtc::GetVersionString().empty() ? 1 : 0; }
+          EOF
+          cmake -S "${{ runner.temp }}/consumer" -B "${{ runner.temp }}/consumer-build" \
+            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/rocc-sdk-install"
+          cmake --build "${{ runner.temp }}/consumer-build"
+          LD_LIBRARY_PATH="${{ runner.temp }}/rocc-sdk-install/lib" "${{ runner.temp }}/consumer-build/app"
+
+  windows-x64:
+    name: Windows x64 (Release)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned libwebrtc (m155.8059.1.0)
+        shell: pwsh
+        run: .\scripts\sync_webrtc.ps1
+      - name: Configure, build, and run tests
+        shell: pwsh
+        run: |
+          cmake --preset windows-x64-release
+          cmake --build --preset windows-x64-release --config Release
+          ctest --preset windows-x64-release -C Release --output-on-failure
+      - name: Verify CMake install and standalone downstream consumer
+        shell: pwsh
+        run: |
+          cmake --install build/windows-x64-release --config Release --prefix "${{ runner.temp }}\rocc-sdk-install"
+          $consumerDir = "${{ runner.temp }}\consumer"
+          New-Item -ItemType Directory -Force -Path $consumerDir | Out-Null
+          @"
+          cmake_minimum_required(VERSION 3.21)
+          project(consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          find_package(rocc-webrtc-sdk CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE rocc::webrtc_shared)
+          "@ | Set-Content "$consumerDir\CMakeLists.txt"
+          @"
+          #include <rocc/webrtc/webrtc.h>
+          int main() { return rocc::webrtc::GetVersionString().empty() ? 1 : 0; }
+          "@ | Set-Content "$consumerDir\main.cpp"
+          cmake -S $consumerDir -B "$consumerDir\build" -A x64 -DCMAKE_PREFIX_PATH="${{ runner.temp }}\rocc-sdk-install"
+          cmake --build "$consumerDir\build" --config Release
+          Copy-Item "${{ runner.temp }}\rocc-sdk-install\bin\*.dll" "$consumerDir\build\Release\"
+          & "$consumerDir\build\Release\app.exe"
+      - name: Build rocc_agent (headless) and run RoccUnitTests
+        shell: pwsh
+        run: |
+          vcpkg install boost-system:x64-windows nlohmann-json:x64-windows
+          $vcpkgToolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT "scripts\buildsystems\vcpkg.cmake"
+          cmake -S examples/rocc_agent -B build-agent -A x64 -DENABLE_UI=OFF `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgToolchain"
+          cmake --build build-agent --config Release --target NativeWebRtcClient RoccUnitTests
+          .\build-agent\Release\RoccUnitTests.exe

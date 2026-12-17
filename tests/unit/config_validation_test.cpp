@@ -106,6 +106,12 @@ TEST(ConfigValidationTest, AcceptsMultipleStunAndTurnServersWithMultipleUrls) {
         auto res = client->CreatePeerConnection(multi_ice, observer);
         ASSERT_TRUE(res.ok()) << res.error().message;
         EXPECT_EQ(client->ActivePeerConnectionCount(), 1u);
+
+        // Also validate SetConfiguration across Chromium std::vector boundary (empty <-> multi-URL).
+        PeerConnectionConfig updated_empty;
+        ASSERT_TRUE(res.value()->SetConfiguration(updated_empty).ok());
+        ASSERT_TRUE(res.value()->SetConfiguration(multi_ice).ok());
+
         res.value()->Close();
     }
 

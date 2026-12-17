@@ -17,6 +17,17 @@
 
 #ifdef __APPLE__
 #include <CoreVideo/CoreVideo.h>
+#include <mach/mach.h>
+#include <sys/resource.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__linux__)
+#include <cstdio>
+#include <sys/resource.h>
 #endif
 
 namespace {
@@ -529,6 +540,319 @@ BenchStats RunSixPcRoccFanoutBenchmark(WebRtcClient& client,
                         iters);
 }
 
+uint64_t GetProcessRssBytes() {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(info.resident_size);
+    }
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<uint64_t>(pmc.WorkingSetSize);
+    }
+#elif defined(__linux__)
+    std::FILE* fp = std::fopen("/proc/self/statm", "r");
+    if (fp) {
+        long sz = 0, rss = 0;
+        if (std::fscanf(fp, "%ld %ld", &sz, &rss) == 2 && rss > 0) {
+            std::fclose(fp);
+            return static_cast<uint64_t>(rss) * 4096ull;
+        }
+        std::fclose(fp);
+    }
+#endif
+    return 0;
+}
+
+double GetProcessCpuSeconds() {
+#if defined(__APPLE__) || defined(__linux__)
+    rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return static_cast<double>(ru.ru_utime.tv_sec) +
+               static_cast<double>(ru.ru_utime.tv_usec) * 1e-6 +
+               static_cast<double>(ru.ru_stime.tv_sec) +
+               static_cast<double>(ru.ru_stime.tv_usec) * 1e-6;
+    }
+#elif defined(_WIN32)
+    FILETIME creation{}, exit_t{}, kernel{}, user{};
+    if (GetProcessTimes(GetCurrentProcess(), &creation, &exit_t, &kernel, &user)) {
+        auto to_sec = [](const FILETIME& ft) -> double {
+            ULARGE_INTEGER u{};
+            u.LowPart = ft.dwLowDateTime;
+            u.HighPart = ft.dwHighDateTime;
+            return static_cast<double>(u.QuadPart) * 1e-7;
+        };
+        return to_sec(kernel) + to_sec(user);
+    }
+#endif
+    return 0.0;
+}
+
+void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
+                                    int console_w,
+                                    int console_h,
+                                    int console_fps,
+                                    int call_w,
+                                    int call_h,
+                                    int duration_ms) {
+    struct BenchObs final : public PeerConnectionObserver {
+        std::weak_ptr<PeerConnection> remote;
+        std::shared_ptr<NullSink> vsink;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool connected{false};
+        bool dc_open{false};
+        std::atomic<uint64_t> dc_rx_msgs{0};
+        std::atomic<uint64_t> dc_rx_bytes{0};
+        std::vector<RemoteTrackInfo> retained_tracks;
+
+        void OnIceCandidate(const IceCandidate& c) override {
+            if (auto r = remote.lock()) (void)r->AddIceCandidate(c);
+        }
+        void OnConnectionStateChanged(PeerConnectionState s) override {
+            std::lock_guard<std::mutex> lock(mu);
+            if (s == PeerConnectionState::Connected) connected = true;
+            cv.notify_all();
+        }
+        void OnDataChannelStateChanged(const std::string& label, bool is_open) override {
+            if (label == "km" && is_open) {
+                std::lock_guard<std::mutex> lock(mu);
+                dc_open = true;
+                cv.notify_all();
+            }
+        }
+        void OnDataChannelMessage(const std::string&, const std::string& msg) override {
+            dc_rx_msgs.fetch_add(1, std::memory_order_relaxed);
+            dc_rx_bytes.fetch_add(msg.size(), std::memory_order_relaxed);
+        }
+        void OnTrack(const RemoteTrackInfo& info) override {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                retained_tracks.push_back(info);
+            }
+            if (info.video_track && vsink) info.video_track->AddSink(vsink);
+        }
+        bool WaitConnected() {
+            std::unique_lock<std::mutex> lock(mu);
+            return cv.wait_for(lock, std::chrono::seconds(10), [&] { return connected; });
+        }
+    };
+
+    struct Pair {
+        std::shared_ptr<PeerConnection> tx;
+        std::shared_ptr<PeerConnection> rx;
+        std::shared_ptr<BenchObs> tx_obs;
+        std::shared_ptr<BenchObs> rx_obs;
+        std::shared_ptr<NullSink> rx_vsink;
+        std::shared_ptr<RtpSender> vsender;
+    };
+
+    auto negotiate = [](Pair& p) {
+        std::promise<Result<SessionDescription>> op;
+        auto of = op.get_future();
+        p.tx->CreateOffer([&](Result<SessionDescription> r) { op.set_value(std::move(r)); });
+        auto offer = of.get();
+        if (!offer.ok()) return;
+        {
+            std::promise<Error> e1, e2;
+            auto f1 = e1.get_future(), f2 = e2.get_future();
+            p.tx->SetLocalDescription(offer.value(), [&](Error e) { e1.set_value(std::move(e)); });
+            p.rx->SetRemoteDescription(offer.value(), [&](Error e) { e2.set_value(std::move(e)); });
+            (void)f1.get();
+            (void)f2.get();
+        }
+        std::promise<Result<SessionDescription>> ap;
+        auto af = ap.get_future();
+        p.rx->CreateAnswer([&](Result<SessionDescription> r) { ap.set_value(std::move(r)); });
+        auto ans = af.get();
+        if (!ans.ok()) return;
+        {
+            std::promise<Error> e1, e2;
+            auto f1 = e1.get_future(), f2 = e2.get_future();
+            p.rx->SetLocalDescription(ans.value(), [&](Error e) { e1.set_value(std::move(e)); });
+            p.tx->SetRemoteDescription(ans.value(), [&](Error e) { e2.set_value(std::move(e)); });
+            (void)f1.get();
+            (void)f2.get();
+        }
+    };
+
+    (void)client.SetUseExternalAudioInput(true);
+    auto console_src = client.CreateVideoSource({.is_screencast = true}).value();
+    auto console_track = client.CreateVideoTrack("conn-6pc-console-v", console_src).value();
+    auto call_vsrc = client.CreateVideoSource({.is_screencast = false}).value();
+    auto call_vtrack = client.CreateVideoTrack("conn-6pc-call-v", call_vsrc).value();
+    auto call_asrc = client.CreateAudioSource({.echo_cancellation = false,
+                                                .input_mode = AudioInputMode::ExternalPcm}).value();
+    auto call_atrack = client.CreateAudioTrack("conn-6pc-call-a", call_asrc).value();
+
+    std::vector<Pair> console_pairs(3);
+    std::vector<Pair> call_pairs(3);
+    for (int i = 0; i < 3; ++i) {
+        auto& c = console_pairs[i];
+        c.tx_obs = std::make_shared<BenchObs>();
+        c.rx_obs = std::make_shared<BenchObs>();
+        c.rx_vsink = std::make_shared<NullSink>();
+        c.rx_obs->vsink = c.rx_vsink;
+        c.tx = client.CreatePeerConnection(PeerConnectionConfig{}, c.tx_obs).value();
+        c.rx = client.CreatePeerConnection(PeerConnectionConfig{}, c.rx_obs).value();
+        c.tx_obs->remote = c.rx;
+        c.rx_obs->remote = c.tx;
+        (void)c.tx->CreateDataChannel("km");
+        c.vsender = c.tx->AddTrack(console_track, {"rocc_console_stream"}).value();
+        for (const auto& tx : c.tx->GetTransceivers()) {
+            if (tx && tx->Kind() == MediaKind::Video) (void)tx->SetCodecPreferences({"H264"});
+        }
+        RtpEncodingConfig c_enc;
+        c_enc.max_bitrate_bps = (i == 1) ? 500'000 : 4'000'000;
+        c_enc.min_bitrate_bps = 150'000;
+        c_enc.max_framerate = static_cast<double>(console_fps);
+        (void)c.vsender->SetEncodingConfig(c_enc, DegradationPreference::MaintainResolution);
+        negotiate(c);
+
+        auto& a = call_pairs[i];
+        a.tx_obs = std::make_shared<BenchObs>();
+        a.rx_obs = std::make_shared<BenchObs>();
+        a.rx_vsink = std::make_shared<NullSink>();
+        a.rx_obs->vsink = a.rx_vsink;
+        a.tx = client.CreatePeerConnection(PeerConnectionConfig{}, a.tx_obs).value();
+        a.rx = client.CreatePeerConnection(PeerConnectionConfig{}, a.rx_obs).value();
+        a.tx_obs->remote = a.rx;
+        a.rx_obs->remote = a.tx;
+        a.vsender = a.tx->AddTrack(call_vtrack, {"rocc_call_stream"}).value();
+        (void)a.tx->AddTrack(call_atrack, {"rocc_call_stream"});
+        for (const auto& tx : a.tx->GetTransceivers()) {
+            if (tx && tx->Kind() == MediaKind::Video) (void)tx->SetCodecPreferences({"H264"});
+        }
+        RtpEncodingConfig a_enc;
+        a_enc.max_bitrate_bps = 1'500'000;
+        a_enc.max_framerate = 30.0;
+        (void)a.vsender->SetEncodingConfig(a_enc, DegradationPreference::Balanced);
+        negotiate(a);
+    }
+
+    bool all_connected = true;
+    for (int i = 0; i < 3; ++i) {
+        all_connected &= console_pairs[i].tx_obs->WaitConnected();
+        all_connected &= console_pairs[i].rx_obs->WaitConnected();
+        all_connected &= call_pairs[i].tx_obs->WaitConnected();
+        all_connected &= call_pairs[i].rx_obs->WaitConnected();
+    }
+
+    auto console_buf = VideoFrameBuffer::CreateNV12(console_w, console_h);
+    std::memset(console_buf->MutablePlaneY(), 0x52, console_buf->DataSize());
+    auto call_buf = VideoFrameBuffer::CreateI420(call_w, call_h);
+    std::memset(call_buf->MutablePlaneY(), 0x67, call_buf->DataSize());
+    std::vector<int16_t> pcm(480, 900);
+
+    // Warm up 5 ticks so encoders allocate initial state.
+    for (int i = 1; i <= 5; ++i) {
+        const int64_t ts = static_cast<int64_t>(i) * 33'333;
+        (void)console_src->PushFrame(console_buf, ts);
+        (void)call_vsrc->PushFrame(call_buf, ts);
+        (void)call_asrc->PushPcm16(pcm.data(), 48000, 1, 480);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    const uint64_t rss_start = GetProcessRssBytes();
+    const double cpu_start = GetProcessCpuSeconds();
+    const auto wall_start = Clock::now();
+    const int frame_period_us = 1'000'000 / (std::max)(1, console_fps);
+    const int total_ticks = (std::max)(10, (duration_ms * (std::max)(1, console_fps)) / 1000);
+
+    std::vector<double> tick_samples;
+    tick_samples.reserve(static_cast<size_t>(total_ticks));
+    g_alloc_calls.store(0, std::memory_order_relaxed);
+    g_alloc_bytes.store(0, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_release);
+
+    for (int i = 0; i < total_ticks; ++i) {
+        const int64_t ts = static_cast<int64_t>(6 + i) * frame_period_us;
+        const auto t0 = Clock::now();
+        (void)console_src->PushFrame(console_buf, ts);
+        (void)call_vsrc->PushFrame(call_buf, ts);
+        for (int a = 0; a < 3; ++a) {
+            (void)call_asrc->PushPcm16(pcm.data(), 48000, 1, 480);
+        }
+        for (int c = 0; c < 3; ++c) {
+            (void)console_pairs[c].tx->SendData("km", "{\"x\":10,\"y\":20}");
+        }
+        const auto t1 = Clock::now();
+        tick_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        std::this_thread::sleep_for(std::chrono::microseconds(frame_period_us));
+    }
+    g_count_allocs.store(false, std::memory_order_release);
+
+    const double wall_sec = std::chrono::duration<double>(Clock::now() - wall_start).count();
+    const double cpu_sec = GetProcessCpuSeconds() - cpu_start;
+    const double cpu_pct = wall_sec > 0.0 ? (cpu_sec / wall_sec) * 100.0 : 0.0;
+    const uint64_t rss_end = GetProcessRssBytes();
+    const BenchStats tick_stats = ComputeStats(
+        tick_samples,
+        g_alloc_calls.load(std::memory_order_relaxed),
+        g_alloc_bytes.load(std::memory_order_relaxed),
+        total_ticks);
+
+    std::cout << "Connected=" << (all_connected ? "YES" : "NO")
+              << " wall=" << std::fixed << std::setprecision(2) << wall_sec << "s"
+              << " cpuTime=" << cpu_sec << "s (" << std::setprecision(1) << cpu_pct << "% 1-core)"
+              << " rss=" << (rss_end / (1024 * 1024)) << "MiB"
+              << " (delta=" << (static_cast<int64_t>(rss_end) - static_cast<int64_t>(rss_start)) / 1024
+              << "KiB)\n";
+    PrintRow("6-PC connected tick", tick_stats);
+
+    auto print_pc_diag = [](const char* label, Pair& p) {
+        std::promise<DiagnosticsSnapshot> dp;
+        auto df = dp.get_future();
+        p.tx->GetDiagnostics([&](const DiagnosticsSnapshot& d) { dp.set_value(d); });
+        if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return;
+        const auto d = df.get();
+        uint32_t enc_frames = 0;
+        uint64_t tx_bytes = 0;
+        double target_bps = 0.0;
+        double fps = 0.0;
+        std::string impl = "?";
+        bool hw = false;
+        if (!d.outbound_video.empty()) {
+            const auto& v = d.outbound_video[0];
+            enc_frames = v.frames_encoded;
+            tx_bytes = v.bytes_sent;
+            target_bps = v.target_bitrate_bps;
+            fps = v.frames_per_second;
+            impl = v.encoder_implementation.empty() ? "?" : v.encoder_implementation;
+            hw = v.is_hardware_encoder;
+        }
+        uint64_t audio_bytes = d.audio.bytes_sent;
+        double rtt_ms = d.transport.current_rtt_ms;
+        std::cout << "  " << std::left << std::setw(11) << label
+                  << " enc=" << std::setw(4) << enc_frames
+                  << " dec=" << std::setw(4) << p.rx_vsink->frames.load()
+                  << " fps=" << std::setw(5) << std::fixed << std::setprecision(1) << fps
+                  << " txB=" << std::setw(8) << tx_bytes
+                  << " targetKbps=" << std::setw(6) << static_cast<long>(target_bps / 1000.0)
+                  << " audB=" << std::setw(6) << audio_bytes
+                  << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
+                  << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
+                  << " impl=" << impl << " hw=" << (hw ? 1 : 0) << "\n";
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        print_pc_diag(("Console-" + std::to_string(i)).c_str(), console_pairs[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        print_pc_diag(("Call-" + std::to_string(i)).c_str(), call_pairs[i]);
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        console_pairs[i].tx->Close();
+        console_pairs[i].rx->Close();
+        call_pairs[i].tx->Close();
+        call_pairs[i].rx->Close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -596,8 +920,11 @@ int main() {
     PrintRow("48kHz stereo unaligned (no PC)", RunAudioUnalignedPush(*client, 1000, false));
     PrintRow("48kHz stereo unaligned (active PC)", RunAudioUnalignedPush(*client, 1000, true));
 
-    std::cout << "\n-- 6-PC ROCC Topology (3 Console 1080p + 3 Call 480p+Audio SharedBuf) --\n";
-    PrintRow("6-PC tick (console+call+audio)", RunSixPcRoccFanoutBenchmark(*client, 1920, 1080, 640, 480, 5, 40));
+    std::cout << "\n-- 6-PC Source Submit Only (no remote ICE transport) --\n";
+    PrintRow("6-PC submit (console+call+audio)", RunSixPcRoccFanoutBenchmark(*client, 1920, 1080, 640, 480, 5, 40));
+
+    std::cout << "\n-- 6-PC Connected ROCC Transport (3 Console 1080p@30 [PC1=500kbps] + 3 Call 480p+Audio + DC) --\n";
+    RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500);
 
     client->Shutdown();
     return 0;

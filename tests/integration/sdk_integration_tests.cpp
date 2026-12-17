@@ -883,6 +883,191 @@ TEST(SdkIntegrationTest, ConcurrentAudioPushTrackDestroyAndDeviceModeSwitch) {
     client->Shutdown();
 }
 
+TEST(SdkIntegrationTest, ConcurrentMultiProducerAudioPushReentrancyAndImmediateDestroy) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto asrc = client->CreateAudioSource({.echo_cancellation = false}).value();
+    std::vector<int16_t> pcm(480 * 2, 700);
+
+    // Part A: Re-entrant ClearSinks() from one producer while a second producer is inside OnAudioData.
+    {
+        class ReentrantMultiProducerSink final : public AudioSink {
+        public:
+            std::mutex mu;
+            std::condition_variable cv;
+            int active_inside{0};
+            bool reentrant_done{false};
+            bool allow_first_exit{false};
+            std::atomic<int> post_removal_calls{0};
+            std::weak_ptr<AudioTrack> track_ref;
+
+            void OnAudioData(const int16_t*, int, size_t, size_t) override {
+                int my_order = 0;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    my_order = ++active_inside;
+                    cv.notify_all();
+                }
+                if (my_order == 1) {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv.wait_for(lock, std::chrono::seconds(5), [&] { return allow_first_exit; });
+                } else if (my_order == 2) {
+                    if (auto t = track_ref.lock()) {
+                        t->ClearSinks();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        reentrant_done = true;
+                        cv.notify_all();
+                    }
+                } else {
+                    post_removal_calls.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        auto track = client->CreateAudioTrack("multi-prod-reentrant", asrc).value();
+        auto sink = std::make_shared<ReentrantMultiProducerSink>();
+        sink->track_ref = track;
+        track->AddSink(sink);
+
+        std::thread p1([&]() { (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480); });
+        {
+            std::unique_lock<std::mutex> lock(sink->mu);
+            ASSERT_TRUE(sink->cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return sink->active_inside >= 1;
+            }));
+        }
+
+        // Producer 2 dispatches concurrently and calls ClearSinks() re-entrantly while Producer 1
+        // is still inside OnAudioData(). ClearSinks() must NOT deadlock on self_tid AND must
+        // wait until Producer 1 completes before returning.
+        std::thread p2([&]() { (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480); });
+        {
+            std::unique_lock<std::mutex> lock(sink->mu);
+            ASSERT_TRUE(sink->cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return sink->active_inside >= 2;
+            }));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        {
+            std::lock_guard<std::mutex> lock(sink->mu);
+            EXPECT_FALSE(sink->reentrant_done);
+            sink->allow_first_exit = true;
+            sink->cv.notify_all();
+        }
+        p1.join();
+        p2.join();
+        EXPECT_TRUE(sink->reentrant_done);
+        EXPECT_EQ(sink->post_removal_calls.load(), 0);
+        track.reset();
+        std::weak_ptr<ReentrantMultiProducerSink> weak_sink = sink;
+        sink.reset();
+        EXPECT_TRUE(weak_sink.expired());
+    }
+
+    // Part B: External ClearSinks() waits for two concurrent producers and allows immediate destroy.
+    {
+        class GatedSink final : public AudioSink {
+        public:
+            std::mutex mu;
+            std::condition_variable cv;
+            int active{0};
+            bool release{false};
+
+            void OnAudioData(const int16_t*, int, size_t, size_t) override {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    ++active;
+                    cv.notify_all();
+                }
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            }
+        };
+
+        auto track = client->CreateAudioTrack("multi-prod-external", asrc).value();
+        auto sink = std::make_shared<GatedSink>();
+        track->AddSink(sink);
+
+        std::thread p1([&]() { (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480); });
+        std::thread p2([&]() { (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480); });
+        {
+            std::unique_lock<std::mutex> lock(sink->mu);
+            ASSERT_TRUE(sink->cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return sink->active == 2;
+            }));
+        }
+
+        std::atomic<bool> cleared{false};
+        std::thread remover([&]() {
+            track->ClearSinks();
+            cleared.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        EXPECT_FALSE(cleared.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lock(sink->mu);
+            sink->release = true;
+            sink->cv.notify_all();
+        }
+        p1.join();
+        p2.join();
+        remover.join();
+        EXPECT_TRUE(cleared.load(std::memory_order_acquire));
+        std::weak_ptr<GatedSink> weak_sink = sink;
+        sink.reset();
+        EXPECT_TRUE(weak_sink.expired());
+    }
+
+    // Part C: 3 concurrent producers + volume scaling + rapid RemoveSink/destroy churn.
+    {
+        class AtomicSink final : public AudioSink {
+        public:
+            void OnAudioData(const int16_t*, int, size_t, size_t) override {
+                calls.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::atomic<int> calls{0};
+        };
+
+        (void)asrc->SetVolume(0.5);
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> producers;
+        for (int p = 0; p < 3; ++p) {
+            producers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480);
+                    std::this_thread::yield();
+                }
+            });
+        }
+
+        for (int i = 0; i < 40; ++i) {
+            auto track = client->CreateAudioTrack("mp-" + std::to_string(i), asrc).value();
+            auto s1 = std::make_shared<AtomicSink>();
+            auto s2 = std::make_shared<AtomicSink>();
+            track->AddSink(s1);
+            track->AddSink(s2);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            track->RemoveSink(s1);
+            s1.reset();
+            track->ClearSinks();
+            s2.reset();
+        }
+
+        stop.store(true, std::memory_order_release);
+        for (auto& t : producers) t.join();
+        (void)asrc->SetVolume(1.0);
+    }
+
+    client->Shutdown();
+}
+
 TEST(SdkIntegrationTest, ThreeConsolePeerConnectionsAdaptIndependentlyWithSharedBuffer) {
     WebRtcClientConfig cfg;
     cfg.log.min_level = LogLevel::None;
@@ -1883,12 +2068,25 @@ TEST(SdkIntegrationTest, SixPeerConnectionBoundedEnduranceSoak) {
     }
     EXPECT_GE(diag_callbacks.load(std::memory_order_relaxed), 12);
 
-#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#    define ROCC_SANITIZER_ACTIVE 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#  ifndef ROCC_SANITIZER_ACTIVE
+#    define ROCC_SANITIZER_ACTIVE 1
+#  endif
+#endif
+
+#ifndef ROCC_SANITIZER_ACTIVE
     const uint64_t rss_end = GetProcessRssBytes();
     if (rss_after_warmup > 0 && rss_end > rss_after_warmup) {
         const uint64_t growth_bytes = rss_end - rss_after_warmup;
         EXPECT_LT(growth_bytes, 64ull * 1024ull * 1024ull);
     }
+#else
+    (void)rss_after_warmup;
 #endif
 
     client->Shutdown();

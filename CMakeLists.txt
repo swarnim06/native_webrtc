@@ -12,6 +12,7 @@ option(ROCC_BUILD_SHARED "Build shared rocc_webrtc_shared library" ON)
 option(ROCC_BUILD_TESTS "Build GoogleTest unit and integration suite" ON)
 option(ROCC_BUILD_EXAMPLES "Build example applications (including examples/rocc_agent)" OFF)
 option(ROCC_ENABLE_SANITIZERS "Enable ASan/UBSan on non-MSVC targets" OFF)
+set(ROCC_SANITIZER_MODE "" CACHE STRING "Sanitizer mode on non-MSVC targets (NONE, ASAN_UBSAN, ASAN, UBSAN, TSAN)")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 

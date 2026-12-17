@@ -1,6 +1,12 @@
 # ROCC Native C++ WebRTC SDK (`rocc-webrtc-sdk`)
 
-A lightweight, cross-platform C++20 WebRTC SDK built as a thin PImpl abstraction over Google's prebuilt `libwebrtc` (`M157.8103.4.0`), targeting Windows x64, Linux x64, and macOS (Apple Silicon).
+A lightweight, cross-platform C++20 WebRTC SDK built as a thin PImpl abstraction over Google's prebuilt `libwebrtc` (`M157.8103.4.0` on macOS/Linux; `M155.8059.1.0` on Windows x64), targeting Windows x64, Linux x64, and macOS (Apple Silicon).
+
+| Platform | Architecture | Pinned `libwebrtc` (`shiguredo/webrtc-build`) | Sync Script |
+|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `m157.8103.4.0` (`webrtc.macos_arm64.tar.gz`) | `scripts/sync_webrtc.sh` |
+| Linux | `x86_64` (Ubuntu 22.04+) | `m157.8103.4.0` (`webrtc.ubuntu-22.04_x86_64.tar.gz`) | `scripts/sync_webrtc.sh` |
+| Windows | `x64` (MSVC / VS 2022) | `m155.8059.1.0` (`webrtc.windows_x86_64.zip`) | `scripts/sync_webrtc.ps1` |
 
 The core SDK builds **static (`rocc::webrtc_static`)** and **shared (`rocc::webrtc_shared`)** libraries with zero signaling/WebSocket/UI coupling. Complete consumer applications live separately under [`examples/`](examples/) so they can be built and tested independently (`ROCC_BUILD_EXAMPLES=OFF` by default).
 
@@ -112,4 +118,5 @@ node examples/rocc_agent/tools/rocc_dev_server.mjs
 - [`docs/threading_model.md`](docs/threading_model.md)
 - [`docs/lifecycle.md`](docs/lifecycle.md)
 - [`docs/build_guide.md`](docs/build_guide.md)
+- [`docs/performance_baseline.md`](docs/performance_baseline.md)
 - [`docs/adr/0001-cpp20-and-prebuilt-libwebrtc.md`](docs/adr/0001-cpp20-and-prebuilt-libwebrtc.md)

@@ -31,6 +31,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
@@ -1747,6 +1748,8 @@ public:
         return true;
     }
 
+    std::mutex& TransportSerializationMutex() noexcept { return accum_mutex_; }
+
 protected:
     ~SdkAudioDeviceModule() override = default;
 
@@ -1894,12 +1897,11 @@ private:
         if (!platform_adm_->RecordingIsInitialized()) {
             PreparePlatformRecordingLocked();
         }
+        platform_recording_active_.store(true, std::memory_order_release);
         const int32_t rc = platform_adm_->StartRecording();
         if (rc != 0) {
             platform_recording_active_.store(false, std::memory_order_release);
             std::fprintf(stderr, "[SdkADM] platform_adm_->StartRecording() failed rc=%d\n", rc);
-        } else {
-            platform_recording_active_.store(true, std::memory_order_release);
         }
     }
 
@@ -1975,6 +1977,13 @@ private:
 
         ::webrtc::AudioTransport* transport = audio_transport_.load(std::memory_order_acquire);
         if (!transport) return 0;
+
+        // Serialize AudioTransport::RecordedDataIsAvailable() against PushRecordedPcm16() without
+        // blocking the CoreAudio/WASAPI real-time callback thread.
+        std::unique_lock<std::mutex> acc_lock(accum_mutex_, std::try_to_lock);
+        if (!acc_lock.owns_lock()) {
+            return 0;
+        }
 
         const void* deliver_samples = audioSamples;
         const size_t total_samples = nSamples * nChannels;
@@ -2084,23 +2093,89 @@ public:
     bool remote() const override { return false; }
     const ::webrtc::AudioOptions options() const override { return options_; }
 
-    void AddSink(::webrtc::AudioTrackSinkInterface* sink) override {
+    void MarkUserSink(::webrtc::AudioTrackSinkInterface* sink, bool is_user) {
         if (!sink) return;
         std::lock_guard<std::mutex> lock(sink_mutex_);
-        if (std::find(sinks_.begin(), sinks_.end(), sink) == sinks_.end()) {
-            sinks_.push_back(sink);
+        if (is_user) {
+            if (std::find(user_sinks_.begin(), user_sinks_.end(), sink) == user_sinks_.end()) {
+                user_sinks_.push_back(sink);
+            }
+            for (const auto& entry : sinks_) {
+                if (entry->sink == sink) entry->is_user_sink = true;
+            }
+        } else {
+            user_sinks_.erase(std::remove(user_sinks_.begin(), user_sinks_.end(), sink),
+                              user_sinks_.end());
         }
     }
 
+    void AddSink(::webrtc::AudioTrackSinkInterface* sink) override {
+        if (!sink) return;
+        std::lock_guard<std::mutex> lock(sink_mutex_);
+        for (const auto& entry : sinks_) {
+            if (entry->active && entry->sink == sink) {
+                return;
+            }
+        }
+        auto entry = std::make_shared<SinkEntry>();
+        entry->sink = sink;
+        entry->active = true;
+        entry->is_user_sink =
+            (std::find(user_sinks_.begin(), user_sinks_.end(), sink) != user_sinks_.end());
+        sinks_.push_back(std::move(entry));
+    }
+
     void RemoveSink(::webrtc::AudioTrackSinkInterface* sink) override {
-        std::unique_lock<std::mutex> lock(sink_mutex_);
-        sinks_.erase(std::remove(sinks_.begin(), sinks_.end(), sink), sinks_.end());
-        // Wait for any cross-thread PushPcm16 callback dispatch to finish before the
-        // caller destroys the sink bridge (skip if re-entered on the dispatching thread).
+        if (!sink) return;
         const auto self_tid = std::this_thread::get_id();
-        sink_cv_.wait(lock, [this, self_tid] {
-            return active_dispatches_ == 0 || dispatch_thread_ == self_tid;
-        });
+        std::unique_lock<std::mutex> lock(sink_mutex_);
+        for (const auto& entry : sinks_) {
+            if (entry->sink == sink) {
+                entry->active = false;
+            }
+        }
+        sink_cv_.wait(lock, [&]() { return !HasOtherNonExemptThreadLocked(sink, self_tid); });
+        PruneIdleInactiveLocked();
+    }
+
+    void PrepareProxyRemoveSink(::webrtc::AudioTrackSinkInterface* sink, std::thread::id caller_tid) {
+        if (!sink) return;
+        std::unique_lock<std::mutex> lock(sink_mutex_);
+        for (const auto& entry : sinks_) {
+            if (entry->sink == sink) {
+                entry->active = false;
+                if (std::find(entry->proxy_exempt_threads.begin(),
+                              entry->proxy_exempt_threads.end(),
+                              caller_tid) == entry->proxy_exempt_threads.end()) {
+                    entry->proxy_exempt_threads.push_back(caller_tid);
+                }
+            }
+        }
+        sink_cv_.wait(lock, [&]() { return !HasOtherNonExemptThreadLocked(sink, caller_tid); });
+    }
+
+    void FinishProxyRemoveSink(::webrtc::AudioTrackSinkInterface* sink, std::thread::id caller_tid) {
+        if (!sink) return;
+        std::lock_guard<std::mutex> lock(sink_mutex_);
+        for (const auto& entry : sinks_) {
+            if (entry->sink == sink) {
+                auto& ex = entry->proxy_exempt_threads;
+                ex.erase(std::remove(ex.begin(), ex.end(), caller_tid), ex.end());
+            }
+        }
+        PruneIdleInactiveLocked();
+        sink_cv_.notify_all();
+    }
+
+    bool HasActiveDispatchesFor(::webrtc::AudioTrackSinkInterface* sink) const {
+        if (!sink) return false;
+        std::lock_guard<std::mutex> lock(sink_mutex_);
+        for (const auto& entry : sinks_) {
+            if (entry->sink == sink && !entry->active_threads.empty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void DetachAdm() {
@@ -2129,58 +2204,101 @@ public:
         }
         const int16_t* dispatch_samples = samples;
         const double vol = volume_.load(std::memory_order_acquire);
-        std::unique_lock<std::mutex> gain_lock(gain_mutex_, std::defer_lock);
+        std::vector<int16_t> scaled_buf;
         if (vol != 1.0) {
-            gain_lock.lock();
             const size_t total = frames_per_channel * channels;
-            if (gain_scratch_.size() < total) {
-                gain_scratch_.resize(total);
-            }
+            scaled_buf.resize(total);
             if (vol == 0.0) {
-                std::fill_n(gain_scratch_.data(), total, static_cast<int16_t>(0));
+                std::fill_n(scaled_buf.data(), total, static_cast<int16_t>(0));
             } else {
                 for (size_t i = 0; i < total; ++i) {
                     const double scaled = static_cast<double>(samples[i]) * vol;
-                    gain_scratch_[i] = static_cast<int16_t>(
+                    scaled_buf[i] = static_cast<int16_t>(
                         (std::max)(-32768.0, (std::min)(32767.0, scaled)));
                 }
             }
-            dispatch_samples = gain_scratch_.data();
+            dispatch_samples = scaled_buf.data();
         }
 
-        std::vector<::webrtc::AudioTrackSinkInterface*> snapshot;
+        // Fast zero-allocation snapshot for common <=4 sinks while holding sink_mutex_
+        // only to collect entries and track active per-sink dispatching threads.
+        std::array<std::shared_ptr<SinkEntry>, 4> inline_entries;
+        size_t inline_count = 0;
+        std::vector<std::shared_ptr<SinkEntry>> overflow_entries;
         {
             std::lock_guard<std::mutex> lock(sink_mutex_);
-            snapshot = sinks_;
-            if (!snapshot.empty()) {
-                ++active_dispatches_;
-                dispatch_thread_ = std::this_thread::get_id();
-            }
-        }
-        bool delivered = !snapshot.empty();
-        if (!snapshot.empty()) {
-            struct DispatchGuard {
-                std::mutex& mu;
-                std::condition_variable& cv;
-                size_t& active;
-                std::thread::id& tid;
-                ~DispatchGuard() {
-                    std::lock_guard<std::mutex> lock(mu);
-                    if (--active == 0) {
-                        tid = std::thread::id{};
-                        cv.notify_all();
-                    }
+            for (const auto& entry : sinks_) {
+                if (!entry->active) continue;
+                if (inline_count < inline_entries.size()) {
+                    inline_entries[inline_count++] = entry;
+                } else {
+                    overflow_entries.push_back(entry);
                 }
-            } guard{sink_mutex_, sink_cv_, active_dispatches_, dispatch_thread_};
-
-            for (auto* sink : snapshot) {
-                sink->OnData(dispatch_samples, 16, sample_rate_hz, channels, frames_per_channel, std::nullopt);
             }
         }
+
         ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> adm;
         {
             std::lock_guard<std::mutex> lock(adm_mutex_);
             adm = adm_;
+        }
+
+        bool delivered = false;
+        const auto self_tid = std::this_thread::get_id();
+        auto dispatch_entry = [&](const std::shared_ptr<SinkEntry>& entry) {
+            bool is_user_sink = true;
+            {
+                std::lock_guard<std::mutex> lock(sink_mutex_);
+                if (!entry->active) {
+                    return;
+                }
+                is_user_sink = entry->is_user_sink;
+                entry->active_threads.push_back(self_tid);
+            }
+            struct EntryGuard {
+                std::mutex& mu;
+                std::condition_variable& cv;
+                std::vector<std::shared_ptr<SinkEntry>>& sinks;
+                const std::shared_ptr<SinkEntry>& entry;
+                std::thread::id tid;
+                ~EntryGuard() {
+                    std::lock_guard<std::mutex> lock(mu);
+                    auto& threads = entry->active_threads;
+                    for (auto it = threads.begin(); it != threads.end(); ++it) {
+                        if (*it == tid) {
+                            threads.erase(it);
+                            break;
+                        }
+                    }
+                    if (!entry->active && threads.empty() && entry->proxy_exempt_threads.empty()) {
+                        sinks.erase(
+                            std::remove_if(sinks.begin(), sinks.end(),
+                                           [&](const std::shared_ptr<SinkEntry>& candidate) {
+                                               return candidate.get() == entry.get();
+                                           }),
+                            sinks.end());
+                    }
+                    cv.notify_all();
+                }
+            } guard{sink_mutex_, sink_cv_, sinks_, entry, self_tid};
+
+            // Internal libwebrtc audio sinks (WebRtcAudioSendStream::OnData) share AudioSendStream's
+            // RaceChecker with AudioTransportImpl::RecordedDataIsAvailable; serialize against CoreAudio's
+            // try_to_lock without holding any mutex across user callbacks or sink_mutex_.
+            std::unique_lock<std::mutex> tx_lock;
+            if (!is_user_sink && adm) {
+                tx_lock = std::unique_lock<std::mutex>(
+                    static_cast<SdkAudioDeviceModule*>(adm.get())->TransportSerializationMutex());
+            }
+            entry->sink->OnData(dispatch_samples, 16, sample_rate_hz, channels, frames_per_channel, std::nullopt);
+            delivered = true;
+        };
+
+        for (size_t i = 0; i < inline_count; ++i) {
+            dispatch_entry(inline_entries[i]);
+        }
+        for (const auto& entry : overflow_entries) {
+            dispatch_entry(entry);
         }
         if (adm) {
             if (static_cast<SdkAudioDeviceModule*>(adm.get())->PushRecordedPcm16(
@@ -2202,17 +2320,47 @@ protected:
     ~SdkAudioSource() override = default;
 
 private:
+    struct SinkEntry {
+        ::webrtc::AudioTrackSinkInterface* sink{nullptr};
+        bool active{true};
+        bool is_user_sink{false};
+        std::vector<std::thread::id> active_threads;
+        std::vector<std::thread::id> proxy_exempt_threads;
+    };
+
+    bool HasOtherNonExemptThreadLocked(::webrtc::AudioTrackSinkInterface* sink,
+                                       std::thread::id self_tid) const {
+        for (const auto& entry : sinks_) {
+            if (entry->sink != sink) continue;
+            for (const auto& tid : entry->active_threads) {
+                if (tid == self_tid) continue;
+                const auto& ex = entry->proxy_exempt_threads;
+                if (std::find(ex.begin(), ex.end(), tid) == ex.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void PruneIdleInactiveLocked() {
+        sinks_.erase(
+            std::remove_if(sinks_.begin(), sinks_.end(),
+                           [](const std::shared_ptr<SinkEntry>& entry) {
+                               return !entry->active && entry->active_threads.empty() &&
+                                      entry->proxy_exempt_threads.empty();
+                           }),
+            sinks_.end());
+    }
+
     ::webrtc::AudioOptions options_;
     std::mutex adm_mutex_;
     ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> adm_;
-    std::mutex sink_mutex_;
+    mutable std::mutex sink_mutex_;
     std::condition_variable sink_cv_;
-    size_t active_dispatches_{0};
-    std::thread::id dispatch_thread_;
-    std::vector<::webrtc::AudioTrackSinkInterface*> sinks_;
+    std::vector<std::shared_ptr<SinkEntry>> sinks_;
+    std::vector<::webrtc::AudioTrackSinkInterface*> user_sinks_;
     std::atomic<double> volume_{1.0};
-    std::mutex gain_mutex_;
-    std::vector<int16_t> gain_scratch_;
     std::atomic<uint64_t> delivered_samples_{0};
 };
 
@@ -2267,12 +2415,16 @@ class SdkAudioSinkBridge final : public ::webrtc::AudioTrackSinkInterface {
 public:
     SdkAudioSinkBridge(NativeAudioDataFn cb, void* ctx) : cb_(cb), ctx_(ctx) {}
 
+    void Disable() noexcept { active_.store(false, std::memory_order_release); }
+
     void OnData(const void* audio_data,
                 int bits_per_sample,
                 int sample_rate,
                 size_t number_of_channels,
                 size_t number_of_frames) override {
-        if (!cb_ || !audio_data || bits_per_sample != 16) return;
+        if (!active_.load(std::memory_order_acquire) || !cb_ || !audio_data || bits_per_sample != 16) {
+            return;
+        }
         cb_(ctx_,
             static_cast<const int16_t*>(audio_data),
             sample_rate,
@@ -2281,6 +2433,7 @@ public:
     }
 
 private:
+    std::atomic<bool> active_{true};
     NativeAudioDataFn cb_{nullptr};
     void* ctx_{nullptr};
 };
@@ -2303,8 +2456,10 @@ struct RoccNativeTrack {
     std::shared_ptr<FactoryResourceRegistry> registry;
     std::mutex mutex;
     ::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> track;
+    ::webrtc::scoped_refptr<SdkAudioSource> local_audio_source;
     std::unique_ptr<SdkVideoSinkBridge> video_sink;
-    std::unique_ptr<SdkAudioSinkBridge> audio_sink;
+    std::shared_ptr<SdkAudioSinkBridge> audio_sink;
+    std::vector<std::shared_ptr<SdkAudioSinkBridge>> retired_audio_sinks;
 };
 
 namespace {
@@ -2372,6 +2527,8 @@ void ReleaseNativeTrackResources(void* raw) {
     NativeTrack_SetVideoSink(track, nullptr, nullptr);
     NativeTrack_SetAudioSink(track, nullptr, nullptr);
     std::lock_guard<std::mutex> lock(track->mutex);
+    track->retired_audio_sinks.clear();
+    track->local_audio_source = nullptr;
     track->track = nullptr;
 }
 
@@ -2863,7 +3020,14 @@ RoccNativeTrack* NativeTrack_CreateAudio(RoccNativeFactory* factory,
         WriteNativeErr(err_buf, err_cap, "PeerConnectionFactory::CreateAudioTrack failed");
         return nullptr;
     }
-    return WrapNativeMediaTrack(at, factory->registry);
+    auto* wrapped = new RoccNativeTrack();
+    wrapped->registry = factory->registry;
+    wrapped->track = std::move(at);
+    wrapped->local_audio_source = std::move(s);
+    if (factory->registry) {
+        factory->registry->Register(wrapped, &ReleaseNativeTrackResources);
+    }
+    return wrapped;
 }
 
 void NativeTrack_Destroy(RoccNativeTrack* track) {
@@ -2977,18 +3141,63 @@ void NativeTrack_SetVideoSink(RoccNativeTrack* track, NativeVideoFrameFn cb, voi
 
 void NativeTrack_SetAudioSink(RoccNativeTrack* track, NativeAudioDataFn cb, void* ctx) {
     if (!track) return;
-    std::lock_guard<std::mutex> lock(track->mutex);
-    auto* at = (track->track &&
-                track->track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
-                   ? static_cast<::webrtc::AudioTrackInterface*>(track->track.get())
-                   : nullptr;
-    if (track->audio_sink) {
-        if (at) at->RemoveSink(track->audio_sink.get());
-        track->audio_sink.reset();
+    ::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> native_track;
+    ::webrtc::scoped_refptr<SdkAudioSource> local_src;
+    std::shared_ptr<SdkAudioSinkBridge> old_sink;
+    std::shared_ptr<SdkAudioSinkBridge> new_sink;
+    {
+        std::lock_guard<std::mutex> lock(track->mutex);
+        native_track = track->track;
+        local_src = track->local_audio_source;
+        old_sink = std::move(track->audio_sink);
+        auto* at = (native_track &&
+                    native_track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
+                       ? static_cast<::webrtc::AudioTrackInterface*>(native_track.get())
+                       : nullptr;
+        if (at && cb) {
+            new_sink = std::make_shared<SdkAudioSinkBridge>(cb, ctx);
+            track->audio_sink = new_sink;
+        }
+        if (local_src) {
+            track->retired_audio_sinks.erase(
+                std::remove_if(track->retired_audio_sinks.begin(),
+                               track->retired_audio_sinks.end(),
+                               [&](const std::shared_ptr<SdkAudioSinkBridge>& retired) {
+                                   return !local_src->HasActiveDispatchesFor(retired.get());
+                               }),
+                track->retired_audio_sinks.end());
+        }
     }
-    if (at && cb) {
-        track->audio_sink = std::make_unique<SdkAudioSinkBridge>(cb, ctx);
-        at->AddSink(track->audio_sink.get());
+
+    auto* at = (native_track &&
+                native_track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
+                   ? static_cast<::webrtc::AudioTrackInterface*>(native_track.get())
+                   : nullptr;
+    if (old_sink) {
+        old_sink->Disable();
+        if (at) {
+            if (local_src) {
+                const auto self_tid = std::this_thread::get_id();
+                local_src->PrepareProxyRemoveSink(old_sink.get(), self_tid);
+                at->RemoveSink(old_sink.get());
+                local_src->FinishProxyRemoveSink(old_sink.get(), self_tid);
+                local_src->MarkUserSink(old_sink.get(), false);
+            } else {
+                at->RemoveSink(old_sink.get());
+            }
+        }
+        if (local_src && local_src->HasActiveDispatchesFor(old_sink.get())) {
+            std::lock_guard<std::mutex> lock(track->mutex);
+            track->retired_audio_sinks.push_back(std::move(old_sink));
+        } else {
+            old_sink.reset();
+        }
+    }
+    if (at && new_sink) {
+        if (local_src) {
+            local_src->MarkUserSink(new_sink.get(), true);
+        }
+        at->AddSink(new_sink.get());
     }
 }
 

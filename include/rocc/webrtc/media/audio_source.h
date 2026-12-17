@@ -50,6 +50,19 @@ public:
     AudioSource(AudioSource&&) = delete;
     AudioSource& operator=(AudioSource&&) = delete;
 
+    /**
+     * @brief Push interleaved 16-bit PCM frames into the audio source.
+     *
+     * Thread-safety and sink lifetime contract:
+     * - Multiple producer threads may call PushPcm16() concurrently.
+     * - Direct audio-source sinks removed via AudioTrack::RemoveSink() / ClearSinks()
+     *   synchronize with all concurrent PushPcm16() dispatches on other threads and will
+     *   not return until every other thread's active OnAudioData() invocation for that
+     *   sink has completed.
+     * - Calling RemoveSink() re-entrantly from within an active audio sink callback is
+     *   safe (non-deadlocking) while still waiting for any other concurrent producer
+     *   threads dispatching to that sink to finish before returning.
+     */
     [[nodiscard]] Error PushPcm16(const int16_t* samples,
                                   int sample_rate_hz,
                                   size_t channels,
