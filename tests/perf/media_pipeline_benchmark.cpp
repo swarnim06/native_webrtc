@@ -23,6 +23,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #elif defined(__linux__)
@@ -97,7 +100,7 @@ BenchStats ComputeStats(std::vector<double>& samples,
     std::sort(samples.begin(), samples.end());
     const double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
     out.mean_us = sum / static_cast<double>(samples.size());
-    const size_t p95_idx = std::min(samples.size() - 1, (samples.size() * 95) / 100);
+    const size_t p95_idx = (std::min)(samples.size() - 1, (samples.size() * 95) / 100);
     out.p95_us = samples[p95_idx];
     out.allocs_per_op = static_cast<double>(alloc_calls) / static_cast<double>(ops);
     out.bytes_per_op = static_cast<double>(alloc_bytes) / static_cast<double>(ops);
