@@ -18,7 +18,8 @@ find_library(ROCC_WEBRTC_LIBRARY
     NAMES webrtc libwebrtc
     PATHS
         "${ROCC_WEBRTC_ROOT}/lib"
-        "${ROCC_WEBRTC_ROOT}/lib/x64/$<CONFIG>"
+        "${ROCC_WEBRTC_ROOT}/lib/x64/Release"
+        "${ROCC_WEBRTC_ROOT}/lib/x64/Debug"
         "${ROCC_WEBRTC_ROOT}/obj"
     NO_DEFAULT_PATH
 )

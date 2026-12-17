@@ -47,7 +47,10 @@ set(ROCC_WEBRTC_ADAPTER_SOURCES
 if(WIN32)
     list(APPEND ROCC_WEBRTC_ADAPTER_SOURCES src/platform/windows/win_codec_factory.cpp)
 elseif(APPLE)
-    list(APPEND ROCC_WEBRTC_ADAPTER_SOURCES src/platform/macos/mac_codec_factory.mm)
+    list(APPEND ROCC_WEBRTC_ADAPTER_SOURCES
+        src/platform/macos/mac_codec_factory.mm
+        src/platform/macos/abi_string_compat.cpp
+    )
     set_source_files_properties(
         src/platform/macos/mac_codec_factory.mm
         PROPERTIES COMPILE_FLAGS "-x objective-c++ -fobjc-arc"
@@ -56,6 +59,12 @@ elseif(APPLE)
     set_source_files_properties(
         ${ROCC_WEBRTC_ADAPTER_SOURCES}
         PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/common/abi_compat.h"
+    )
+elseif(UNIX)
+    # Prebuilt libwebrtc.a is built in Release mode (RTC_DCHECK_IS_ON=0).
+    set_source_files_properties(
+        ${ROCC_WEBRTC_ADAPTER_SOURCES}
+        PROPERTIES COMPILE_DEFINITIONS "NDEBUG=1"
     )
 endif()
 

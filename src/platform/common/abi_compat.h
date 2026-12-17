@@ -3,6 +3,14 @@
 // Internal Chromium/libwebrtc libc++ ABI bridge for macOS builds.
 // Never include this header from public SDK headers under include/rocc/webrtc/.
 #if defined(__APPLE__) && defined(__has_include)
+#  ifndef _LIBCPP_DISABLE_EXTERN_TEMPLATE
+#    define _LIBCPP_DISABLE_EXTERN_TEMPLATE 1
+#  endif
+#  ifndef NDEBUG
+     // Prebuilt third_party/webrtc/lib/libwebrtc.a is Release (RTC_DCHECK_IS_ON=0).
+     // Align adapter TUs so WebRTC inline headers do not reference absent DCHECK symbols in Debug.
+#    define NDEBUG 1
+#  endif
 #  if __has_include(<__config_site>)
 #    include <__config_site>
 #    undef _LIBCPP_ABI_NAMESPACE

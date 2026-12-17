@@ -210,6 +210,39 @@ void TestPerfectNegotiationState() {
     EXPECT_TRUE(impolite.has_remote_description());
 }
 
+void TestUrlAndSdpValidation() {
+    using rocc::ParseSdpMessage;
+    using rocc::ParseSignalingUrl;
+
+    EXPECT_TRUE(ParseSignalingUrl("wss://example.com:8443/ws?room=1").has_value());
+    EXPECT_TRUE(ParseSignalingUrl("ws://127.0.0.1/signaling").has_value());
+
+    // Reject whitespace, control characters, CRLF injection, and out-of-range ports (F-012).
+    EXPECT_FALSE(ParseSignalingUrl("wss://example.com\r\nX-Inject: 1").has_value());
+    EXPECT_FALSE(ParseSignalingUrl("wss://example.com/ws bad").has_value());
+    EXPECT_FALSE(ParseSignalingUrl("wss://example.com:65536/ws").has_value());
+    EXPECT_FALSE(ParseSignalingUrl("wss://example.com:0/ws").has_value());
+    EXPECT_FALSE(ParseSignalingUrl("wss://example.com:abc/ws").has_value());
+
+    // Reject invalid SDP enum strings or non-string SDP types.
+    nlohmann::json bad_type = {
+        {"type", "SDP"},
+        {"payload", {{"type", "invalid_enum"}, {"sdp", "v=0\r\n"}, {"sender", {{"id", "p1"}}}}}};
+    EXPECT_FALSE(ParseSdpMessage(bad_type).has_value());
+    nlohmann::json non_string_type = {
+        {"type", "SDP"},
+        {"payload", {{"type", 42}, {"sdp", "v=0\r\n"}, {"sender", {{"id", "p1"}}}}}};
+    EXPECT_FALSE(ParseSdpMessage(non_string_type).has_value());
+    nlohmann::json valid_offer = {
+        {"type", "SDP"},
+        {"payload", {{"type", "offer"}, {"sdp", "v=0\r\n"}, {"sender", {{"id", "p1"}}}}}};
+    auto parsed = ParseSdpMessage(valid_offer);
+    EXPECT_TRUE(parsed.has_value());
+    if (parsed.has_value()) {
+        EXPECT_EQ(parsed->type, std::string("offer"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -217,6 +250,7 @@ int main() {
     TestSignalingMessagesAndTracks();
     TestSecretRedactionAndBitrateLadder();
     TestPerfectNegotiationState();
+    TestUrlAndSdpValidation();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All ROCC protocol & Perfect Negotiation unit tests passed." << std::endl;

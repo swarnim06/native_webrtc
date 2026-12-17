@@ -94,4 +94,40 @@ TEST_F(SdpIceTestFixture, CreateOfferAndSetLocalDescriptionTransitionsSignalingS
     EXPECT_EQ(pc_->GetSignalingState(), SignalingState::HaveLocalOffer);
 }
 
+TEST_F(SdpIceTestFixture, RejectsInvalidSdpEnumAndOversizedInputs) {
+    {
+        std::promise<Error> p;
+        auto f = p.get_future();
+        SessionDescription bad_enum;
+        bad_enum.type = static_cast<SdpType>(99);
+        bad_enum.sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+        pc_->SetRemoteDescription(bad_enum, [&](Error err) { p.set_value(std::move(err)); });
+        ASSERT_EQ(f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        Error err = f.get();
+        EXPECT_FALSE(err.ok());
+        EXPECT_EQ(err.code, ErrorCode::InvalidArgument);
+    }
+
+    {
+        std::promise<Error> p;
+        auto f = p.get_future();
+        SessionDescription huge_sdp;
+        huge_sdp.type = SdpType::Offer;
+        huge_sdp.sdp.assign((1024u * 1024u) + 64u, 'a');
+        pc_->SetRemoteDescription(huge_sdp, [&](Error err) { p.set_value(std::move(err)); });
+        ASSERT_EQ(f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        Error err = f.get();
+        EXPECT_FALSE(err.ok());
+        EXPECT_EQ(err.code, ErrorCode::InvalidArgument);
+    }
+
+    IceCandidate huge_cand;
+    huge_cand.sdp_mid = "0";
+    huge_cand.sdp_mline_index = 0;
+    huge_cand.candidate.assign((16u * 1024u) + 64u, 'c');
+    Error ice_err = pc_->AddIceCandidate(huge_cand);
+    EXPECT_FALSE(ice_err.ok());
+    EXPECT_EQ(ice_err.code, ErrorCode::InvalidArgument);
+}
+
 }  // namespace

@@ -1,7 +1,6 @@
 #include "platform/macos/mac_codec_factory.h"
+#include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
-#include "rocc/webrtc/peer/rtp_sender.h"
-#include "rocc/webrtc/webrtc_error.h"
 
 #import <Foundation/Foundation.h>
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
@@ -232,11 +231,11 @@ int MacSetTransceiverCodecPreferences(void* objc_factory,
                                       size_t err_cap) {
     if (!objc_factory || !transceiver) {
         WriteNativeErr(err_buf, err_cap, "Transceiver or factory is null");
-        return static_cast<int>(ErrorCode::InvalidState);
+        return static_cast<int>(NativeErrorCode::InvalidState);
     }
     if (!codec_names || count == 0) {
         WriteNativeErr(err_buf, err_cap, "Codec preference list must not be empty");
-        return static_cast<int>(ErrorCode::InvalidArgument);
+        return static_cast<int>(NativeErrorCode::InvalidArgument);
     }
     @autoreleasepool {
         auto canonicalCodec = ^NSString*(NSString* name) {
@@ -254,7 +253,7 @@ int MacSetTransceiverCodecPreferences(void* objc_factory,
         }
         if (wanted.count == 0) {
             WriteNativeErr(err_buf, err_cap, "Codec preference names must not be empty");
-            return static_cast<int>(ErrorCode::InvalidArgument);
+            return static_cast<int>(NativeErrorCode::InvalidArgument);
         }
 
         RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
@@ -280,7 +279,7 @@ int MacSetTransceiverCodecPreferences(void* objc_factory,
         }
         if (!foundAny) {
             WriteNativeErr(err_buf, err_cap, "No matching codec found in sender capabilities");
-            return static_cast<int>(ErrorCode::InvalidArgument);
+            return static_cast<int>(NativeErrorCode::InvalidArgument);
         }
 
         NSArray<RTC_OBJC_TYPE(RTCRtpCodecCapability)*>* sorted = [codecs
@@ -304,7 +303,7 @@ int MacSetTransceiverCodecPreferences(void* objc_factory,
                            err_cap,
                            nsErr ? [[nsErr localizedDescription] UTF8String]
                                  : "RTCRtpTransceiver setCodecPreferences failed");
-            return static_cast<int>(ErrorCode::OperationFailed);
+            return static_cast<int>(NativeErrorCode::OperationFailed);
         }
         return 0;
     }
@@ -321,7 +320,7 @@ int MacSetSenderEncodingConfig(void* objc_factory,
                                size_t err_cap) {
     if (!objc_factory || !sender) {
         WriteNativeErr(err_buf, err_cap, "Sender or factory is null");
-        return static_cast<int>(ErrorCode::InvalidArgument);
+        return static_cast<int>(NativeErrorCode::InvalidArgument);
     }
     @autoreleasepool {
         RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
@@ -332,7 +331,7 @@ int MacSetSenderEncodingConfig(void* objc_factory,
         RTC_OBJC_TYPE(RTCRtpParameters)* params = objcSender.parameters;
         if (!params) {
             WriteNativeErr(err_buf, err_cap, "RtpSender::parameters returned null");
-            return static_cast<int>(ErrorCode::OperationFailed);
+            return static_cast<int>(NativeErrorCode::OperationFailed);
         }
 
         NSMutableArray<RTC_OBJC_TYPE(RTCRtpEncodingParameters)*>* encodings =
@@ -348,17 +347,17 @@ int MacSetSenderEncodingConfig(void* objc_factory,
         params.encodings = encodings;
 
         RTCDegradationPreference mappedDeg = RTCDegradationPreferenceMaintainResolution;
-        switch (static_cast<DegradationPreference>(degradation_pref)) {
-            case DegradationPreference::Disabled:
+        switch (static_cast<NativeDegradationPreference>(degradation_pref)) {
+            case NativeDegradationPreference::Disabled:
                 mappedDeg = RTCDegradationPreferenceDisabled;
                 break;
-            case DegradationPreference::MaintainFramerate:
+            case NativeDegradationPreference::MaintainFramerate:
                 mappedDeg = RTCDegradationPreferenceMaintainFramerate;
                 break;
-            case DegradationPreference::MaintainResolution:
+            case NativeDegradationPreference::MaintainResolution:
                 mappedDeg = RTCDegradationPreferenceMaintainResolution;
                 break;
-            case DegradationPreference::Balanced:
+            case NativeDegradationPreference::Balanced:
                 mappedDeg = RTCDegradationPreferenceBalanced;
                 break;
         }

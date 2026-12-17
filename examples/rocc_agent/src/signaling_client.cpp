@@ -614,7 +614,8 @@ bool SignalingClient::RunSingleSession(const std::string& host,
                     if (rocc::ExceedsMaxWsFrame(msg)) {
                         std::cerr << "[Signaling] ERROR: Outgoing frame (" << msg.size()
                                   << " bytes) exceeds ROCC limit (" << rocc::kMaxWsTextFrameBytes
-                                  << " bytes)!" << std::endl;
+                                  << " bytes); dropping frame!" << std::endl;
+                        return;
                     }
                     write_queue.push_back(std::move(msg));
                     do_write();
@@ -766,12 +767,27 @@ void SignalingClient::DispatchIncomingMessage(const std::string& message) {
     }
 
     if (!is_rocc_mode_) {
-        const std::string type = j.value("type", "");
-        if ((type == "offer" || type == "answer") && j.contains("sdp") && on_sdp_) {
-            on_sdp_(type, j["sdp"].get<std::string>());
-        } else if (type == "candidate" && j.contains("candidate") && on_ice_candidate_) {
-            const auto& c = j["candidate"];
-            on_ice_candidate_(c.value("sdpMid", ""), c.value("sdpMLineIndex", 0), c.value("candidate", ""));
+        const std::string type =
+            (j.contains("type") && j.at("type").is_string()) ? j.at("type").get<std::string>() : "";
+        if ((type == "offer" || type == "answer") && j.contains("sdp") && j.at("sdp").is_string() &&
+            on_sdp_) {
+            on_sdp_(type, j.at("sdp").get<std::string>());
+        } else if (type == "candidate" && j.contains("candidate") && j.at("candidate").is_object() &&
+                   on_ice_candidate_) {
+            const auto& c = j.at("candidate");
+            const std::string mid =
+                (c.contains("sdpMid") && c.at("sdpMid").is_string())
+                    ? c.at("sdpMid").get<std::string>()
+                    : "";
+            const int mline =
+                (c.contains("sdpMLineIndex") && c.at("sdpMLineIndex").is_number_integer())
+                    ? c.at("sdpMLineIndex").get<int>()
+                    : 0;
+            const std::string cand =
+                (c.contains("candidate") && c.at("candidate").is_string())
+                    ? c.at("candidate").get<std::string>()
+                    : "";
+            on_ice_candidate_(mid, mline, cand);
         }
         return;
     }

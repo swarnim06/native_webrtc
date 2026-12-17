@@ -75,10 +75,11 @@ internal::RoccNativeVideoSource* VideoSource::NativeBridgeHandle() const noexcep
 
 namespace internal {
 
-Result<std::shared_ptr<VideoSource>> CreateVideoSourceInstance(const VideoSourceConfig& config) {
+Result<std::shared_ptr<VideoSource>> CreateVideoSourceInstance(RoccNativeFactory* factory,
+                                                              const VideoSourceConfig& config) {
     char err_buf[512] = {0};
     auto* native_src = NativeVideoSource_Create(
-        config.is_screencast, config.needs_denoising, err_buf, sizeof(err_buf));
+        factory, config.is_screencast, config.needs_denoising, err_buf, sizeof(err_buf));
     if (!native_src) {
         return Result<std::shared_ptr<VideoSource>>::Err(
             ErrorCode::OperationFailed,

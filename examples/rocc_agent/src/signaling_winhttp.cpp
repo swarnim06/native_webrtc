@@ -103,6 +103,8 @@ void WinHttpWsClient::Impl::Run() {
         return;
     }
 
+    (void)WinHttpSetTimeouts(sess, 5000, 10000, 10000, 10000);
+
     const std::wstring w_host = Utf8ToWide(host);
     HINTERNET conn = WinHttpConnect(sess, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
     if (!conn) {
@@ -136,7 +138,14 @@ void WinHttpWsClient::Impl::Run() {
             SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
             SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
             SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+        if (!WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags))) {
+            DWORD err = GetLastError();
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(sess);
+            NotifyClose(0, "", FormatWinHttpError("WinHttpSetOption(SECURITY_FLAGS) failed", err));
+            return;
+        }
     }
 
     if (!WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0)) {
@@ -148,19 +157,31 @@ void WinHttpWsClient::Impl::Run() {
         return;
     }
 
+    auto has_crlf = [](const std::string& s) {
+        return s.find('\r') != std::string::npos || s.find('\n') != std::string::npos;
+    };
     std::wstring extra_headers;
-    if (!origin.empty()) {
+    if (!origin.empty() && !has_crlf(origin)) {
         extra_headers += L"Origin: " + Utf8ToWide(origin) + L"\r\n";
     }
     for (const auto& [k, v] : headers) {
-        extra_headers += Utf8ToWide(k) + L": " + Utf8ToWide(v) + L"\r\n";
+        if (!has_crlf(k) && !has_crlf(v)) {
+            extra_headers += Utf8ToWide(k) + L": " + Utf8ToWide(v) + L"\r\n";
+        }
     }
     if (!extra_headers.empty()) {
-        WinHttpAddRequestHeaders(
-            req,
-            extra_headers.c_str(),
-            static_cast<DWORD>(extra_headers.size()),
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        if (!WinHttpAddRequestHeaders(
+                req,
+                extra_headers.c_str(),
+                static_cast<DWORD>(extra_headers.size()),
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+            DWORD err = GetLastError();
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(sess);
+            NotifyClose(0, "", FormatWinHttpError("WinHttpAddRequestHeaders failed", err));
+            return;
+        }
     }
 
     if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -175,14 +196,21 @@ void WinHttpWsClient::Impl::Run() {
 
     DWORD status_code = 0;
     DWORD status_size = sizeof(status_code);
-    if (WinHttpQueryHeaders(
+    if (!WinHttpQueryHeaders(
             req,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX,
             &status_code,
             &status_size,
-            WINHTTP_NO_HEADER_INDEX) &&
-        status_code != 101) {
+            WINHTTP_NO_HEADER_INDEX)) {
+        DWORD err = GetLastError();
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(sess);
+        NotifyClose(0, "", FormatWinHttpError("WinHttpQueryHeaders(STATUS_CODE) failed", err));
+        return;
+    }
+    if (status_code != 101) {
         WinHttpCloseHandle(req);
         WinHttpCloseHandle(conn);
         WinHttpCloseHandle(sess);

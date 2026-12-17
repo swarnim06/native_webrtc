@@ -2,13 +2,33 @@
 #include "adapters/libwebrtc/native_bridge.h"
 
 #include <cstring>
+#include <limits>
 
 namespace rocc::webrtc {
 namespace {
 
-bool ValidI420Dims(int width, int height) {
-    return width > 0 && height > 0;
+bool CheckedMulSize(size_t a, size_t b, size_t& out) noexcept {
+    if (a > 0 && b > (std::numeric_limits<size_t>::max)() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
 }
+
+bool CheckedAddSize(size_t a, size_t b, size_t& out) noexcept {
+    if (a > (std::numeric_limits<size_t>::max)() - b) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+bool ValidI420Dims(int width, int height) {
+    constexpr int kMaxVideoDimension = 16384;
+    return width > 0 && height > 0 && width <= kMaxVideoDimension && height <= kMaxVideoDimension;
+}
+
+constexpr size_t kMaxPreparedFrameBytes = 512ULL * 1024ULL * 1024ULL;
 
 size_t I420PlaneYBytes(int width, int height, int stride_y) {
     return static_cast<size_t>(stride_y > 0 ? stride_y : width) * static_cast<size_t>(height);
@@ -45,9 +65,18 @@ void VideoFrame::PrepareI420(int w, int h, int64_t ts_us) {
     stride_y = w;
     stride_u = uv_width;
     stride_v = uv_width;
-    const size_t y_size = static_cast<size_t>(w) * static_cast<size_t>(h);
-    const size_t uv_size = static_cast<size_t>(uv_width) * static_cast<size_t>(uv_height);
-    data.resize(y_size + uv_size * 2);
+    size_t y_size = 0, uv_single = 0, uv_pair = 0, total = 0;
+    if (!CheckedMulSize(static_cast<size_t>(w), static_cast<size_t>(h), y_size) ||
+        !CheckedMulSize(static_cast<size_t>(uv_width), static_cast<size_t>(uv_height), uv_single) ||
+        !CheckedMulSize(uv_single, 2u, uv_pair) ||
+        !CheckedAddSize(y_size, uv_pair, total) ||
+        total > kMaxPreparedFrameBytes) {
+        width = 0;
+        height = 0;
+        data.clear();
+        return;
+    }
+    data.resize(total);
 }
 
 void VideoFrame::PrepareNV12(int w, int h, int64_t ts_us) {
@@ -67,9 +96,17 @@ void VideoFrame::PrepareNV12(int w, int h, int64_t ts_us) {
     stride_y = w;
     stride_u = uv_stride;
     stride_v = 0;
-    const size_t y_size = static_cast<size_t>(w) * static_cast<size_t>(h);
-    const size_t uv_size = static_cast<size_t>(uv_stride) * static_cast<size_t>(uv_height);
-    data.resize(y_size + uv_size);
+    size_t y_size = 0, uv_size = 0, total = 0;
+    if (!CheckedMulSize(static_cast<size_t>(w), static_cast<size_t>(h), y_size) ||
+        !CheckedMulSize(static_cast<size_t>(uv_stride), static_cast<size_t>(uv_height), uv_size) ||
+        !CheckedAddSize(y_size, uv_size, total) ||
+        total > kMaxPreparedFrameBytes) {
+        width = 0;
+        height = 0;
+        data.clear();
+        return;
+    }
+    data.resize(total);
 }
 
 void VideoFrame::PreparePacked(PixelFormat fmt, int w, int h, int64_t ts_us) {
@@ -81,7 +118,16 @@ void VideoFrame::PreparePacked(PixelFormat fmt, int w, int h, int64_t ts_us) {
         PrepareNV12(w, h, ts_us);
         return;
     }
-    if (w <= 0 || h <= 0) {
+    if (!ValidI420Dims(w, h)) {
+        width = 0;
+        height = 0;
+        data.clear();
+        return;
+    }
+    const int packed_stride = w * 4;
+    size_t required = 0;
+    if (!CheckedMulSize(static_cast<size_t>(packed_stride), static_cast<size_t>(h), required) ||
+        required > kMaxPreparedFrameBytes) {
         width = 0;
         height = 0;
         data.clear();
@@ -92,10 +138,10 @@ void VideoFrame::PreparePacked(PixelFormat fmt, int w, int h, int64_t ts_us) {
     format = fmt;
     rotation = VideoRotation::Rotation0;
     timestamp_us = ts_us;
-    stride_y = w * 4;
+    stride_y = packed_stride;
     stride_u = 0;
     stride_v = 0;
-    data.resize(static_cast<size_t>(stride_y) * static_cast<size_t>(h));
+    data.resize(required);
 }
 
 VideoFrame VideoFrame::CreateI420(int width, int height, int64_t timestamp_us) {
@@ -118,7 +164,7 @@ VideoFrame VideoFrame::CreatePacked(
 }
 
 bool VideoFrame::IsValid() const noexcept {
-    if (width <= 0 || height <= 0 || data.empty()) {
+    if (!ValidI420Dims(width, height) || data.empty()) {
         return false;
     }
     if (format == PixelFormat::I420) {
@@ -130,9 +176,14 @@ bool VideoFrame::IsValid() const noexcept {
             return false;
         }
         const size_t uv_rows = I420ChromaHeight(height);
-        const size_t required = static_cast<size_t>(sy) * static_cast<size_t>(height) +
-                                static_cast<size_t>(su) * uv_rows +
-                                static_cast<size_t>(sv) * uv_rows;
+        size_t yb = 0, ub = 0, vb = 0, yub = 0, required = 0;
+        if (!CheckedMulSize(static_cast<size_t>(sy), static_cast<size_t>(height), yb) ||
+            !CheckedMulSize(static_cast<size_t>(su), uv_rows, ub) ||
+            !CheckedMulSize(static_cast<size_t>(sv), uv_rows, vb) ||
+            !CheckedAddSize(yb, ub, yub) ||
+            !CheckedAddSize(yub, vb, required)) {
+            return false;
+        }
         return data.size() >= required;
     }
     if (format == PixelFormat::NV12) {
@@ -143,15 +194,26 @@ bool VideoFrame::IsValid() const noexcept {
             return false;
         }
         const size_t uv_rows = I420ChromaHeight(height);
-        const size_t required = static_cast<size_t>(sy) * static_cast<size_t>(height) +
-                                static_cast<size_t>(su) * uv_rows;
+        size_t yb = 0, uvb = 0, required = 0;
+        if (!CheckedMulSize(static_cast<size_t>(sy), static_cast<size_t>(height), yb) ||
+            !CheckedMulSize(static_cast<size_t>(su), uv_rows, uvb) ||
+            !CheckedAddSize(yb, uvb, required)) {
+            return false;
+        }
         return data.size() >= required;
     }
-    const int stride = stride_y > 0 ? stride_y : width * 4;
-    if (stride < width * 4) {
+    if (width > (std::numeric_limits<int>::max)() / 4) {
         return false;
     }
-    const size_t required = static_cast<size_t>(stride) * static_cast<size_t>(height);
+    const int min_stride = width * 4;
+    const int stride = stride_y > 0 ? stride_y : min_stride;
+    if (stride < min_stride) {
+        return false;
+    }
+    size_t required = 0;
+    if (!CheckedMulSize(static_cast<size_t>(stride), static_cast<size_t>(height), required)) {
+        return false;
+    }
     return data.size() >= required;
 }
 
@@ -198,7 +260,8 @@ uint8_t* VideoFrame::MutablePlaneV() noexcept {
 }
 
 bool VideoFrame::CopyToBGRA(uint8_t* dst_bgra, int dst_stride_bytes) const noexcept {
-    if (!IsValid() || !dst_bgra || dst_stride_bytes < width * 4) {
+    if (!IsValid() || !dst_bgra || width > (std::numeric_limits<int>::max)() / 4 ||
+        dst_stride_bytes < width * 4) {
         return false;
     }
     int sy = stride_y;

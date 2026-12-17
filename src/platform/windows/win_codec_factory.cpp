@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include <windows.h>
+#include <icodecapi.h>
 #include <codecapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -634,7 +635,7 @@ public:
             return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
         }
         if (frame.width() != static_cast<int>(width_) || frame.height() != static_cast<int>(height_)) {
-            return WEBRTC_VIDEO_CODEC_ERR_SIZE;
+            return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
         }
 
         ComMtaScope com;
@@ -715,7 +716,7 @@ public:
             ::VariantInit(&v);
             v.vt = VT_UI4;
             v.ulVal = target_bitrate_bps_;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitrate, &v);
+            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
             ::VariantClear(&v);
         }
         if (parameters.framerate_fps > 0.5) {
@@ -989,7 +990,7 @@ private:
             ::VariantInit(&v);
             v.vt = VT_UI4;
             v.ulVal = start_bps;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitrate, &v);
+            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
             ::VariantClear(&v);
 
             const int kf_interval =

@@ -1,73 +1,86 @@
 #include "signaling/sdp_ice_utils.h"
+#include "adapters/libwebrtc/native_enums.h"
 #include "platform/common/abi_compat.h"
 
 namespace rocc::webrtc::internal {
 
-Error ValidatePeerConnectionConfig(const PeerConnectionConfig& config) {
-    if (config.network.ice_candidate_pool_size < 0 ||
-        config.network.ice_candidate_pool_size > 255) {
-        return Error::Make(ErrorCode::InvalidArgument,
-                           "ice_candidate_pool_size must be in range [0, 255]");
+NativeStatus ValidateNativePcConfig(const NativePcConfig& config) {
+    if (config.ice_candidate_pool_size < 0 || config.ice_candidate_pool_size > 255) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "ice_candidate_pool_size must be in range [0, 255]");
     }
-    for (size_t i = 0; i < config.ice_servers.size(); ++i) {
-        if (config.ice_servers[i].urls.empty()) {
-            return Error::Make(ErrorCode::InvalidArgument,
-                               "ice_servers[" + std::to_string(i) + "] has empty urls");
+    if (config.server_count > 32) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "ice_servers count exceeds maximum of 32");
+    }
+    if (config.server_count > 0 && !config.servers) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "servers must not be null when server_count > 0");
+    }
+    for (size_t i = 0; i < config.server_count; ++i) {
+        const auto& srv = config.servers[i];
+        if (srv.url_count == 0 || !srv.urls) {
+            return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                      "ice_servers[" + std::to_string(i) + "] has empty urls");
         }
-        for (const auto& url : config.ice_servers[i].urls) {
-            if (url.empty()) {
-                return Error::Make(ErrorCode::InvalidArgument,
-                                   "ice_servers[" + std::to_string(i) + "] contains empty URL");
+        for (size_t u = 0; u < srv.url_count; ++u) {
+            if (!srv.urls[u] || srv.urls[u][0] == '\0') {
+                return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "ice_servers[" + std::to_string(i) + "] contains empty URL");
             }
         }
     }
-    return Error::Ok();
+    return NativeStatus::Ok();
 }
 
 ::webrtc::PeerConnectionInterface::RTCConfiguration BuildNativeRtcConfig(
-    const PeerConnectionConfig& config) {
+    const NativePcConfig& config) {
     ::webrtc::PeerConnectionInterface::RTCConfiguration rtc_cfg;
     rtc_cfg.sdp_semantics = ::webrtc::SdpSemantics::kUnifiedPlan;
-    rtc_cfg.ice_candidate_pool_size = config.network.ice_candidate_pool_size;
+    rtc_cfg.ice_candidate_pool_size = config.ice_candidate_pool_size;
 
-    switch (config.network.ice_transport_policy) {
-        case IceTransportPolicy::Relay:
+    switch (static_cast<NativeIceTransportPolicy>(config.ice_transport_policy)) {
+        case NativeIceTransportPolicy::Relay:
             rtc_cfg.type = ::webrtc::PeerConnectionInterface::kRelay;
             break;
-        case IceTransportPolicy::NoHost:
+        case NativeIceTransportPolicy::NoHost:
             rtc_cfg.type = ::webrtc::PeerConnectionInterface::kNoHost;
             break;
-        case IceTransportPolicy::All:
+        case NativeIceTransportPolicy::All:
             rtc_cfg.type = ::webrtc::PeerConnectionInterface::kAll;
             break;
     }
 
-    switch (config.network.bundle_policy) {
-        case BundlePolicy::Balanced:
+    switch (static_cast<NativeBundlePolicy>(config.bundle_policy)) {
+        case NativeBundlePolicy::Balanced:
             rtc_cfg.bundle_policy = ::webrtc::PeerConnectionInterface::kBundlePolicyBalanced;
             break;
-        case BundlePolicy::MaxBundle:
+        case NativeBundlePolicy::MaxBundle:
             rtc_cfg.bundle_policy = ::webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
             break;
-        case BundlePolicy::MaxCompat:
+        case NativeBundlePolicy::MaxCompat:
             rtc_cfg.bundle_policy = ::webrtc::PeerConnectionInterface::kBundlePolicyMaxCompat;
             break;
     }
 
-    switch (config.network.rtcp_mux_policy) {
-        case RtcpMuxPolicy::Negotiate:
+    switch (static_cast<NativeRtcpMuxPolicy>(config.rtcp_mux_policy)) {
+        case NativeRtcpMuxPolicy::Negotiate:
             rtc_cfg.rtcp_mux_policy = ::webrtc::PeerConnectionInterface::kRtcpMuxPolicyNegotiate;
             break;
-        case RtcpMuxPolicy::Require:
+        case NativeRtcpMuxPolicy::Require:
             rtc_cfg.rtcp_mux_policy = ::webrtc::PeerConnectionInterface::kRtcpMuxPolicyRequire;
             break;
     }
 
-    rtc_cfg.servers.resize(config.ice_servers.size());
-    for (size_t i = 0; i < config.ice_servers.size(); ++i) {
-        rtc_cfg.servers[i].urls = config.ice_servers[i].urls;
-        rtc_cfg.servers[i].username = config.ice_servers[i].username;
-        rtc_cfg.servers[i].password = config.ice_servers[i].credential;
+    rtc_cfg.servers.resize(config.server_count);
+    for (size_t i = 0; i < config.server_count; ++i) {
+        const auto& srv = config.servers[i];
+        rtc_cfg.servers[i].urls.reserve(srv.url_count);
+        for (size_t u = 0; u < srv.url_count; ++u) {
+            rtc_cfg.servers[i].urls.emplace_back(srv.urls[u] ? srv.urls[u] : "");
+        }
+        rtc_cfg.servers[i].username = srv.username ? srv.username : "";
+        rtc_cfg.servers[i].password = srv.credential ? srv.credential : "";
     }
     return rtc_cfg;
 }
@@ -86,80 +99,143 @@ void ConvertRtcConfigToApple(::webrtc::PeerConnectionInterface::RTCConfiguration
     }
 }
 
-::webrtc::SdpType ToNativeSdpType(SdpType type) {
-    switch (type) {
-        case SdpType::Offer: return ::webrtc::SdpType::kOffer;
-        case SdpType::PrAnswer: return ::webrtc::SdpType::kPrAnswer;
-        case SdpType::Answer: return ::webrtc::SdpType::kAnswer;
-        case SdpType::Rollback: return ::webrtc::SdpType::kRollback;
+bool TryToNativeSdpType(int type, ::webrtc::SdpType& out) {
+    switch (static_cast<NativeSdpType>(type)) {
+        case NativeSdpType::Offer:
+            out = ::webrtc::SdpType::kOffer;
+            return true;
+        case NativeSdpType::PrAnswer:
+            out = ::webrtc::SdpType::kPrAnswer;
+            return true;
+        case NativeSdpType::Answer:
+            out = ::webrtc::SdpType::kAnswer;
+            return true;
+        case NativeSdpType::Rollback:
+            out = ::webrtc::SdpType::kRollback;
+            return true;
     }
-    return ::webrtc::SdpType::kOffer;
+    return false;
 }
 
-SdpType FromNativeSdpType(::webrtc::SdpType type) {
+int FromNativeSdpType(::webrtc::SdpType type) {
     switch (type) {
-        case ::webrtc::SdpType::kOffer: return SdpType::Offer;
-        case ::webrtc::SdpType::kPrAnswer: return SdpType::PrAnswer;
-        case ::webrtc::SdpType::kAnswer: return SdpType::Answer;
-        case ::webrtc::SdpType::kRollback: return SdpType::Rollback;
+        case ::webrtc::SdpType::kOffer: return static_cast<int>(NativeSdpType::Offer);
+        case ::webrtc::SdpType::kPrAnswer: return static_cast<int>(NativeSdpType::PrAnswer);
+        case ::webrtc::SdpType::kAnswer: return static_cast<int>(NativeSdpType::Answer);
+        case ::webrtc::SdpType::kRollback: return static_cast<int>(NativeSdpType::Rollback);
     }
-    return SdpType::Offer;
+    return static_cast<int>(NativeSdpType::Offer);
 }
 
-Result<std::unique_ptr<::webrtc::SessionDescriptionInterface>> CreateNativeSessionDescription(
-    const SessionDescription& desc) {
-    if (desc.type != SdpType::Rollback && desc.sdp.empty()) {
-        return Result<std::unique_ptr<::webrtc::SessionDescriptionInterface>>::Err(
-            ErrorCode::InvalidArgument, "SessionDescription.sdp must not be empty");
+std::unique_ptr<::webrtc::SessionDescriptionInterface> CreateNativeSessionDescription(
+    int sdp_type,
+    const char* sdp,
+    NativeStatus* out_err) {
+    ::webrtc::SdpType native_type = ::webrtc::SdpType::kOffer;
+    if (!TryToNativeSdpType(sdp_type, native_type)) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "Invalid SdpType value");
+        }
+        return nullptr;
+    }
+    const std::string sdp_str = sdp ? sdp : "";
+    constexpr size_t kMaxSdpBytes = 1024 * 1024;
+    if (sdp_str.size() > kMaxSdpBytes) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "SessionDescription.sdp exceeds 1 MiB limit");
+        }
+        return nullptr;
+    }
+    if (native_type != ::webrtc::SdpType::kRollback && sdp_str.empty()) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "SessionDescription.sdp must not be empty");
+        }
+        return nullptr;
     }
 
     ::webrtc::SdpParseError err;
-    auto native_desc =
-        ::webrtc::CreateSessionDescription(ToNativeSdpType(desc.type), desc.sdp, &err);
+    auto native_desc = ::webrtc::CreateSessionDescription(native_type, sdp_str, &err);
     if (!native_desc) {
-        return Result<std::unique_ptr<::webrtc::SessionDescriptionInterface>>::Err(
-            ErrorCode::SdpParseFailed,
-            "Failed to parse SDP (" + err.line + "): " + err.description);
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::SdpParseFailed),
+                                          "Failed to parse SDP (" + err.line + "): " + err.description);
+        }
+        return nullptr;
     }
-    return Result<std::unique_ptr<::webrtc::SessionDescriptionInterface>>::Ok(
-        std::move(native_desc));
+    if (out_err) *out_err = NativeStatus::Ok();
+    return native_desc;
 }
 
-Result<std::unique_ptr<::webrtc::IceCandidate>> CreateNativeIceCandidate(
-    const IceCandidate& candidate) {
-    if (candidate.candidate.empty()) {
-        return Result<std::unique_ptr<::webrtc::IceCandidate>>::Err(
-            ErrorCode::InvalidArgument, "IceCandidate.candidate must not be empty");
+std::unique_ptr<::webrtc::IceCandidate> CreateNativeIceCandidate(
+    const char* sdp_mid,
+    int sdp_mline_index,
+    const char* candidate,
+    NativeStatus* out_err) {
+    const std::string mid_str = sdp_mid ? sdp_mid : "";
+    const std::string cand_str = candidate ? candidate : "";
+    constexpr size_t kMaxCandidateBytes = 16384;
+    if (cand_str.size() > kMaxCandidateBytes) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "IceCandidate.candidate exceeds 16 KiB limit");
+        }
+        return nullptr;
     }
-    if (candidate.sdp_mline_index < 0 && candidate.sdp_mid.empty()) {
-        return Result<std::unique_ptr<::webrtc::IceCandidate>>::Err(
-            ErrorCode::InvalidArgument,
-            "IceCandidate requires either sdp_mid or non-negative sdp_mline_index");
+    if (cand_str.empty()) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "IceCandidate.candidate must not be empty");
+        }
+        return nullptr;
+    }
+    if (sdp_mline_index < 0 && mid_str.empty()) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "IceCandidate requires either sdp_mid or non-negative sdp_mline_index");
+        }
+        return nullptr;
     }
 
     ::webrtc::SdpParseError err;
-    auto native_cand = ::webrtc::IceCandidate::Create(
-        candidate.sdp_mid, candidate.sdp_mline_index, candidate.candidate, &err);
+    auto native_cand = ::webrtc::IceCandidate::Create(mid_str, sdp_mline_index, cand_str, &err);
     if (!native_cand) {
-        return Result<std::unique_ptr<::webrtc::IceCandidate>>::Err(
-            ErrorCode::SdpParseFailed,
-            "Failed to parse ICE candidate (" + err.line + "): " + err.description);
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::SdpParseFailed),
+                                          "Failed to parse ICE candidate (" + err.line + "): " + err.description);
+        }
+        return nullptr;
     }
-    return Result<std::unique_ptr<::webrtc::IceCandidate>>::Ok(std::move(native_cand));
+    if (out_err) *out_err = NativeStatus::Ok();
+    return native_cand;
 }
 
-Result<IceCandidate> FromNativeIceCandidate(const ::webrtc::IceCandidate* candidate) {
+bool FromNativeIceCandidate(const ::webrtc::IceCandidate* candidate,
+                            std::string& out_mid,
+                            int& out_mline,
+                            std::string& out_cand,
+                            NativeStatus* out_err) {
     if (!candidate) {
-        return Result<IceCandidate>::Err(ErrorCode::InvalidArgument,
-                                         "Null native IceCandidate");
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                          "Null native IceCandidate");
+        }
+        return false;
     }
-    std::string cand_sdp = candidate->ToString();
-    if (cand_sdp.empty()) {
-        return Result<IceCandidate>::Err(ErrorCode::OperationFailed,
-                                         "Failed to serialize native IceCandidate");
+    out_cand = candidate->ToString();
+    if (out_cand.empty()) {
+        if (out_err) {
+            *out_err = NativeStatus::Make(static_cast<int>(NativeErrorCode::OperationFailed),
+                                          "Failed to serialize native IceCandidate");
+        }
+        return false;
     }
-    return Result<IceCandidate>::Ok(
-        IceCandidate{candidate->sdp_mid(), candidate->sdp_mline_index(), std::move(cand_sdp)});
+    out_mid = candidate->sdp_mid();
+    out_mline = candidate->sdp_mline_index();
+    if (out_err) *out_err = NativeStatus::Ok();
+    return true;
 }
 
 }  // namespace rocc::webrtc::internal

@@ -49,5 +49,16 @@ function(rocc_configure_install)
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WebRtcDependency.cmake"
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/rocc-webrtc-sdk"
         )
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+                DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+            )
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc/NOTICE")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc/NOTICE"
+                DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+                RENAME "webrtc-NOTICE"
+            )
+        endif()
     endif()
 endfunction()

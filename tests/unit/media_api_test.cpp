@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -337,6 +338,73 @@ TEST(MediaApiTest, PeerConnectionTracksTransceiversAndCodecPreferencesWork) {
 
     pc->Close();
     client->Shutdown();
+}
+
+TEST(MediaApiTest, VideoFrameRejectsOverflowDimensionsSafely) {
+    // Reject signed multiplication overflow (F-012) without UB or huge allocation.
+    EXPECT_FALSE(VideoFrame::CreatePacked(PixelFormat::BGRA, INT_MAX, 4, 0).IsValid());
+    EXPECT_FALSE(VideoFrame::CreatePacked(PixelFormat::BGRA, (INT_MAX / 4) + 1, 2, 0).IsValid());
+    EXPECT_FALSE(VideoFrame::CreatePacked(PixelFormat::RGBA, 100000, 100000, 0).IsValid());
+    EXPECT_FALSE(VideoFrame::CreateI420(INT_MAX, 4, 0).IsValid());
+    EXPECT_FALSE(VideoFrame::CreateI420(0, 10, 0).IsValid());
+    EXPECT_FALSE(VideoFrame::CreateI420(10, -2, 0).IsValid());
+
+    VideoFrame bad;
+    bad.format = PixelFormat::I420;
+    bad.width = 640;
+    bad.height = 480;
+    bad.stride_y = INT_MAX;
+    bad.stride_u = 320;
+    bad.stride_v = 320;
+    bad.data.resize(64);
+    EXPECT_FALSE(bad.IsValid());
+
+    std::vector<uint8_t> dst(64 * 4, 0);
+    int stride = 64;
+    EXPECT_FALSE(bad.CopyToBGRA(dst.data(), stride));
+}
+
+TEST(MediaApiTest, SourcesAndTracksSurviveClientShutdownSafely) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc_res = client->CreateVideoSource({.is_screencast = true});
+    auto asrc_res = client->CreateAudioSource({.echo_cancellation = false});
+    ASSERT_TRUE(vsrc_res.ok());
+    ASSERT_TRUE(asrc_res.ok());
+    auto vsrc = vsrc_res.value();
+    auto asrc = asrc_res.value();
+
+    auto vtrack_res = client->CreateVideoTrack("orphan-v", vsrc);
+    auto atrack_res = client->CreateAudioTrack("orphan-a", asrc);
+    ASSERT_TRUE(vtrack_res.ok());
+    ASSERT_TRUE(atrack_res.ok());
+    auto vtrack = vtrack_res.value();
+    auto atrack = atrack_res.value();
+
+    auto vsink = std::make_shared<CountingVideoSink>();
+    auto asink = std::make_shared<CountingAudioSink>();
+    vtrack->AddSink(vsink);
+    atrack->AddSink(asink);
+
+    // Shutdown factory while sources/tracks remain alive in caller shared_ptrs (R-002).
+    client->Shutdown();
+
+    auto frame = VideoFrame::CreateI420(64, 48, 1000);
+    (void)vsrc->PushFrame(frame);
+
+    std::vector<int16_t> pcm(480 * 2, 123);
+    (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480);
+
+    vtrack->RemoveSink(vsink);
+    atrack->RemoveSink(asink);
+    vtrack.reset();
+    atrack.reset();
+    vsrc.reset();
+    asrc.reset();
+    client.reset();
 }
 
 }  // namespace

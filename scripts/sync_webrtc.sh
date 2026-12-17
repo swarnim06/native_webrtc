@@ -35,7 +35,13 @@ echo "Downloading ${URL} -> ${TARGET_DIR}"
 mkdir -p "${ROOT_DIR}/third_party"
 TMP_TAR="$(mktemp "${TMPDIR:-/tmp}/rocc-webrtc.XXXXXX.tar.gz")"
 trap 'rm -f "${TMP_TAR}"' EXIT
-curl -fL "${URL}" -o "${TMP_TAR}"
+curl -fL --proto '=https' --tlsv1.2 "${URL}" -o "${TMP_TAR}"
+COMPUTED_SHA="$(shasum -a 256 "${TMP_TAR}" | awk '{print $1}')"
+echo "Downloaded ${ARCHIVE} (sha256=${COMPUTED_SHA})"
+if [[ -n "${ROCC_WEBRTC_SHA256:-}" && "${COMPUTED_SHA}" != "${ROCC_WEBRTC_SHA256}" ]]; then
+    echo "ERROR: SHA-256 checksum mismatch! expected=${ROCC_WEBRTC_SHA256} actual=${COMPUTED_SHA}" >&2
+    exit 1
+fi
 rm -rf "${TARGET_DIR}"
 tar -xzf "${TMP_TAR}" -C "${ROOT_DIR}/third_party"
 echo "Installed libwebrtc (${RELEASE_TAG}) in ${TARGET_DIR}"

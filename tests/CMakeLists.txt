@@ -1,10 +1,20 @@
 include(FetchContent)
 
+if(WIN32)
+    if(TARGET rocc::webrtc_shared)
+        set(_rocc_test_gtest_shared_crt ON)
+    else()
+        set(_rocc_test_gtest_shared_crt OFF)
+    endif()
+else()
+    set(_rocc_test_gtest_shared_crt OFF)
+endif()
+
 find_package(GTest CONFIG QUIET)
 
 if(NOT GTest_FOUND)
     if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/googletest/CMakeLists.txt")
-        set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+        set(gtest_force_shared_crt ${_rocc_test_gtest_shared_crt} CACHE BOOL "" FORCE)
         add_subdirectory("${CMAKE_SOURCE_DIR}/third_party/googletest"
                          "${CMAKE_BINARY_DIR}/googletest-build"
                          EXCLUDE_FROM_ALL)
@@ -14,12 +24,20 @@ if(NOT GTest_FOUND)
             URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         )
-        set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+        set(gtest_force_shared_crt ${_rocc_test_gtest_shared_crt} CACHE BOOL "" FORCE)
         FetchContent_MakeAvailable(googletest)
     endif()
 endif()
 
-if(TARGET rocc::webrtc)
+if(TARGET rocc::webrtc_shared)
+    set(_rocc_unit_sdk_target rocc::webrtc_shared)
+    set(_rocc_unit_use_dynamic_crt TRUE)
+elseif(TARGET rocc::webrtc_static)
+    set(_rocc_unit_sdk_target rocc::webrtc_static)
+    set(_rocc_unit_use_dynamic_crt FALSE)
+endif()
+
+if(DEFINED _rocc_unit_sdk_target)
     add_executable(rocc_sdk_unit_tests
         unit/webrtc_error_test.cpp
         unit/config_validation_test.cpp
@@ -27,16 +45,22 @@ if(TARGET rocc::webrtc)
         unit/media_api_test.cpp
     )
     target_link_libraries(rocc_sdk_unit_tests PRIVATE
-        rocc::webrtc
+        ${_rocc_unit_sdk_target}
         GTest::gtest_main
     )
     rocc_apply_compiler_options(rocc_sdk_unit_tests)
     rocc_apply_sanitizers(rocc_sdk_unit_tests)
-    if(WIN32 AND NOT TARGET rocc::webrtc_static)
-        set_target_properties(rocc_sdk_unit_tests PROPERTIES
-            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
-        )
-        rocc_copy_windows_runtime_dlls(rocc_sdk_unit_tests)
+    if(WIN32)
+        if(_rocc_unit_use_dynamic_crt)
+            set_target_properties(rocc_sdk_unit_tests PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+            )
+            rocc_copy_windows_runtime_dlls(rocc_sdk_unit_tests)
+        else()
+            set_target_properties(rocc_sdk_unit_tests PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+            )
+        endif()
     endif()
     add_test(NAME rocc_sdk_unit_tests COMMAND rocc_sdk_unit_tests)
 endif()
@@ -68,6 +92,11 @@ elseif(TARGET rocc::webrtc_static)
     )
     rocc_apply_compiler_options(rocc_sdk_integration_tests)
     rocc_apply_sanitizers(rocc_sdk_integration_tests)
+    if(WIN32)
+        set_target_properties(rocc_sdk_integration_tests PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        )
+    endif()
     add_test(NAME rocc_sdk_integration_tests COMMAND rocc_sdk_integration_tests)
 endif()
 

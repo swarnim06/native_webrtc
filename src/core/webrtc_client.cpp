@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -36,14 +37,17 @@ public:
     ~Impl() { Shutdown(); }
 
     Error Initialize() {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        std::unique_lock<std::mutex> lock(lifecycle_mutex);
+        lifecycle_cv.wait(lock, [this] { return !transitioning; });
         if (native_factory) {
             return Error::Make(ErrorCode::AlreadyInitialized, "WebRtcClient already initialized");
         }
         shutting_down.store(false, std::memory_order_release);
+        transitioning = true;
+        lock.unlock();
 
         char err_buf[512] = {0};
-        native_factory = internal::NativeFactory_Create(
+        auto* created = internal::NativeFactory_Create(
             config.enable_audio,
             config.enable_video,
             config.prefer_hardware_codecs,
@@ -52,6 +56,10 @@ public:
             err_buf,
             sizeof(err_buf));
 
+        lock.lock();
+        native_factory = created;
+        transitioning = false;
+        lifecycle_cv.notify_all();
         if (!native_factory) {
             return Error::Make(ErrorCode::InternalError, err_buf);
         }
@@ -59,31 +67,45 @@ public:
     }
 
     void Shutdown() {
-        // Hold lifecycle_mutex across peer draining so CreatePeerConnection cannot
-        // register a new PeerConnection after peers_ is drained.
-        std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        shutting_down.store(true, std::memory_order_release);
-
         std::vector<std::shared_ptr<PeerConnection>> active_peers;
+        internal::RoccNativeFactory* factory_to_destroy = nullptr;
         {
-            std::lock_guard<std::mutex> peers_lock(peers_mutex);
-            for (const auto& wp : peers) {
-                if (auto sp = wp.lock()) {
-                    active_peers.push_back(std::move(sp));
+            std::unique_lock<std::mutex> lock(lifecycle_mutex);
+            lifecycle_cv.wait(lock, [this] { return !transitioning; });
+            shutting_down.store(true, std::memory_order_release);
+            factory_to_destroy = native_factory;
+            native_factory = nullptr;
+            {
+                std::lock_guard<std::mutex> peers_lock(peers_mutex);
+                for (const auto& wp : peers) {
+                    if (auto sp = wp.lock()) {
+                        active_peers.push_back(std::move(sp));
+                    }
                 }
+                peers.clear();
             }
-            peers.clear();
+            if (!factory_to_destroy && active_peers.empty()) {
+                return;
+            }
+            transitioning = true;
         }
 
+        // Release lifecycle_mutex before closing PeerConnections or joining libwebrtc threads
+        // so re-entrant observer callbacks calling IsInitialized()/Create* do not deadlock.
         for (const auto& pc : active_peers) {
             if (pc) pc->Close();
         }
         active_peers.clear();
 
-        if (native_factory) {
-            internal::NativeFactory_Destroy(native_factory);
-            native_factory = nullptr;
+        if (factory_to_destroy) {
+            internal::NativeFactory_Destroy(factory_to_destroy);
         }
+
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            transitioning = false;
+        }
+        lifecycle_cv.notify_all();
     }
 
     Result<std::shared_ptr<PeerConnection>> CreatePeerConnection(
@@ -122,7 +144,7 @@ public:
                 ErrorCode::NotInitialized,
                 "WebRtcClient must be initialized before CreateVideoSource");
         }
-        return internal::CreateVideoSourceInstance(src_cfg);
+        return internal::CreateVideoSourceInstance(native_factory, src_cfg);
     }
 
     Result<std::shared_ptr<VideoTrack>> CreateVideoTrack(
@@ -256,6 +278,8 @@ public:
     WebRtcClientConfig config;
     std::shared_ptr<internal::SdkLogger> logger;
     mutable std::mutex lifecycle_mutex;
+    std::condition_variable lifecycle_cv;
+    bool transitioning{false};
     std::atomic<bool> shutting_down{false};
     internal::RoccNativeFactory* native_factory{nullptr};
     mutable std::mutex peers_mutex;

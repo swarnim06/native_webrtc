@@ -1,7 +1,43 @@
 #include "rocc/webrtc/webrtc_error.h"
 #include "rocc/webrtc/webrtc_types.h"
+#include "rocc/webrtc/media/audio_source.h"
+#include "rocc/webrtc/media/media_track.h"
+#include "rocc/webrtc/media/video_frame.h"
+#include "rocc/webrtc/media/video_track.h"
+#include "rocc/webrtc/peer/rtp_sender.h"
+#include "rocc/webrtc/peer/rtp_transceiver.h"
+#include "adapters/libwebrtc/native_enums.h"
 
 namespace rocc::webrtc {
+
+static_assert(static_cast<int>(ErrorCode::Ok) == static_cast<int>(internal::NativeErrorCode::Ok));
+static_assert(static_cast<int>(ErrorCode::InvalidArgument) == static_cast<int>(internal::NativeErrorCode::InvalidArgument));
+static_assert(static_cast<int>(ErrorCode::InvalidState) == static_cast<int>(internal::NativeErrorCode::InvalidState));
+static_assert(static_cast<int>(ErrorCode::NotInitialized) == static_cast<int>(internal::NativeErrorCode::NotInitialized));
+static_assert(static_cast<int>(ErrorCode::AlreadyInitialized) == static_cast<int>(internal::NativeErrorCode::AlreadyInitialized));
+static_assert(static_cast<int>(ErrorCode::SdpParseFailed) == static_cast<int>(internal::NativeErrorCode::SdpParseFailed));
+static_assert(static_cast<int>(ErrorCode::OperationFailed) == static_cast<int>(internal::NativeErrorCode::OperationFailed));
+static_assert(static_cast<int>(ErrorCode::Unsupported) == static_cast<int>(internal::NativeErrorCode::Unsupported));
+static_assert(static_cast<int>(ErrorCode::InternalError) == static_cast<int>(internal::NativeErrorCode::InternalError));
+static_assert(static_cast<int>(SdpType::Offer) == static_cast<int>(internal::NativeSdpType::Offer));
+static_assert(static_cast<int>(SdpType::PrAnswer) == static_cast<int>(internal::NativeSdpType::PrAnswer));
+static_assert(static_cast<int>(SdpType::Answer) == static_cast<int>(internal::NativeSdpType::Answer));
+static_assert(static_cast<int>(SdpType::Rollback) == static_cast<int>(internal::NativeSdpType::Rollback));
+static_assert(static_cast<int>(SignalingState::Closed) == static_cast<int>(internal::NativeSignalingState::Closed));
+static_assert(static_cast<int>(IceConnectionState::Closed) == static_cast<int>(internal::NativeIceConnectionState::Closed));
+static_assert(static_cast<int>(IceGatheringState::Complete) == static_cast<int>(internal::NativeIceGatheringState::Complete));
+static_assert(static_cast<int>(PeerConnectionState::Closed) == static_cast<int>(internal::NativePeerConnectionState::Closed));
+static_assert(static_cast<int>(IceTransportPolicy::NoHost) == static_cast<int>(internal::NativeIceTransportPolicy::NoHost));
+static_assert(static_cast<int>(BundlePolicy::MaxCompat) == static_cast<int>(internal::NativeBundlePolicy::MaxCompat));
+static_assert(static_cast<int>(RtcpMuxPolicy::Require) == static_cast<int>(internal::NativeRtcpMuxPolicy::Require));
+static_assert(static_cast<int>(MediaKind::Video) == static_cast<int>(internal::NativeMediaKind::Video));
+static_assert(static_cast<int>(LogLevel::None) == static_cast<int>(internal::NativeLogLevel::None));
+static_assert(static_cast<int>(PixelFormat::NV12) == static_cast<int>(internal::NativePixelFormat::NV12));
+static_assert(static_cast<int>(TrackState::Ended) == static_cast<int>(internal::NativeTrackState::Ended));
+static_assert(static_cast<int>(VideoContentHint::Text) == static_cast<int>(internal::NativeVideoContentHint::Text));
+static_assert(static_cast<int>(AudioInputMode::PlatformDevice) == static_cast<int>(internal::NativeAudioInputMode::PlatformDevice));
+static_assert(static_cast<int>(TransceiverDirection::Stopped) == static_cast<int>(internal::NativeTransceiverDirection::Stopped));
+static_assert(static_cast<int>(DegradationPreference::Balanced) == static_cast<int>(internal::NativeDegradationPreference::Balanced));
 
 const char* ToString(ErrorCode code) noexcept {
     switch (code) {

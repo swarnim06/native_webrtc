@@ -1,4 +1,5 @@
 #include "adapters/libwebrtc/native_bridge.h"
+#include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
 #include "adapters/libwebrtc/peer/native_observer_bridge.h"
 #include "signaling/sdp_ice_utils.h"
@@ -46,6 +47,9 @@
 
 namespace rocc::webrtc::internal {
 namespace {
+
+using ErrorCode = NativeErrorCode;
+using LogLevel = NativeLogLevel;
 
 void WriteErr(char* buf, size_t cap, const std::string& msg) {
     WriteNativeErr(buf, cap, msg);
@@ -486,30 +490,27 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
                               int* out_err_code,
                               char* err_buf,
                               size_t err_cap) {
+    // Unconditionally take ownership of callbacks->user_data until NativeObserverBridge
+    // successfully assumes ownership, ensuring zero leaks or double-frees on failure paths.
+    struct ScopedUserDataGuard {
+        const NativePcCallbacks* cbs{nullptr};
+        ~ScopedUserDataGuard() {
+            if (cbs && cbs->release_user_data && cbs->user_data) {
+                cbs->release_user_data(cbs->user_data);
+            }
+        }
+        void Release() noexcept { cbs = nullptr; }
+    } user_data_guard{callbacks};
+
     if (!factory || !factory->factory || !config || !callbacks) {
         if (out_err_code) *out_err_code = static_cast<int>(ErrorCode::NotInitialized);
         WriteErr(err_buf, err_cap, "Factory or config is null");
         return nullptr;
     }
 
-    PeerConnectionConfig sdk_cfg;
-    sdk_cfg.network.ice_transport_policy = static_cast<IceTransportPolicy>(config->ice_transport_policy);
-    sdk_cfg.network.bundle_policy = static_cast<BundlePolicy>(config->bundle_policy);
-    sdk_cfg.network.rtcp_mux_policy = static_cast<RtcpMuxPolicy>(config->rtcp_mux_policy);
-    sdk_cfg.network.ice_candidate_pool_size = config->ice_candidate_pool_size;
-    for (size_t i = 0; i < config->server_count; ++i) {
-        IceServer srv;
-        for (size_t u = 0; u < config->servers[i].url_count; ++u) {
-            srv.urls.emplace_back(config->servers[i].urls[u] ? config->servers[i].urls[u] : "");
-        }
-        srv.username = config->servers[i].username ? config->servers[i].username : "";
-        srv.credential = config->servers[i].credential ? config->servers[i].credential : "";
-        sdk_cfg.ice_servers.push_back(std::move(srv));
-    }
-
-    Error val_err = ValidatePeerConnectionConfig(sdk_cfg);
+    NativeStatus val_err = ValidateNativePcConfig(*config);
     if (!val_err.ok()) {
-        if (out_err_code) *out_err_code = static_cast<int>(val_err.code);
+        if (out_err_code) *out_err_code = val_err.code;
         WriteErr(err_buf, err_cap, val_err.message);
         return nullptr;
     }
@@ -521,9 +522,13 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
     auto bridge = std::make_shared<NativeObserverBridge>(
         *callbacks, factory->factory, factory->registry, nullptr);
 #endif
-    auto rtc_cfg = BuildNativeRtcConfig(sdk_cfg);
+    // Bridge destructor now owns callbacks->user_data via release_user_data.
+    user_data_guard.Release();
+    auto rtc_cfg = BuildNativeRtcConfig(*config);
+    // Out-of-line RTCConfiguration::~RTCConfiguration() lives inside libwebrtc.a and expects
+    // Chromium std::vector layout ({begin, size, cap}); keep rtc_cfg in Chromium layout until
+    // destruction rather than converting back to Apple layout.
     ConvertRtcConfigToChromium(rtc_cfg);
-
     ::webrtc::PeerConnectionDependencies deps(bridge.get());
     auto pc_or_err = factory->factory->CreatePeerConnectionOrError(rtc_cfg, std::move(deps));
 
@@ -541,12 +546,15 @@ RoccNativePc* NativePc_Create(RoccNativeFactory* factory,
 #endif
     native_pc->bridge = std::move(bridge);
     native_pc->pc = pc_or_err.MoveValue();
+    std::weak_ptr<NativeDcRegistry> weak_dcs = native_pc->dc_registry;
     native_pc->bridge->SetDataChannelRegistrar(
-        [native_pc](const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>& dc) {
-            if (!dc || native_pc->closed.load(std::memory_order_acquire)) return;
-            std::lock_guard<std::mutex> lock(native_pc->dc_mutex);
-            if (!native_pc->closed.load(std::memory_order_relaxed)) {
-                native_pc->dcs[dc->label()] = dc;
+        [weak_dcs = std::move(weak_dcs)](
+            const ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>& dc) {
+            auto dcs = weak_dcs.lock();
+            if (!dc || !dcs) return;
+            std::lock_guard<std::mutex> lock(dcs->mutex);
+            if (!dcs->closed) {
+                dcs->dcs[dc->label()] = dc;
             }
         });
     if (native_pc->registry) {
@@ -561,24 +569,36 @@ void NativePc_Close(RoccNativePc* pc) {
     if (!pc) return;
     if (pc->closed.exchange(true, std::memory_order_acq_rel)) return;
 
-    if (pc->bridge) {
-        pc->bridge->MarkClosed();
-    }
+    ::webrtc::scoped_refptr<::webrtc::PeerConnectionInterface> native_pc;
+    std::shared_ptr<NativeObserverBridge> bridge;
+    std::shared_ptr<NativeDcRegistry> dcs;
     {
-        std::lock_guard<std::mutex> lock(pc->dc_mutex);
-        pc->dcs.clear();
+        std::lock_guard<std::mutex> lock(pc->mutex);
+        native_pc = std::move(pc->pc);
+        bridge = std::move(pc->bridge);
+        dcs = pc->dc_registry;
+        pc->factory = nullptr;
+        pc->objc_factory = nullptr;
     }
-    if (pc->bridge) {
-        pc->bridge->DetachAllDataChannels();
+
+    if (bridge) {
+        bridge->MarkClosed();
     }
-    if (pc->pc) {
-        pc->pc->Close();
-        pc->pc = nullptr;
+    if (dcs) {
+        std::lock_guard<std::mutex> lock(dcs->mutex);
+        dcs->closed = true;
+        dcs->dcs.clear();
     }
-    if (pc->bridge) {
-        pc->bridge->ReleaseFactory();
+    if (bridge) {
+        bridge->DetachAllDataChannels();
     }
-    pc->factory = nullptr;
+    if (native_pc) {
+        native_pc->Close();
+        native_pc = nullptr;
+    }
+    if (bridge) {
+        bridge->ReleaseFactory();
+    }
 }
 
 void NativePc_Destroy(RoccNativePc* pc) {
@@ -593,23 +613,25 @@ void NativePc_Destroy(RoccNativePc* pc) {
 }
 
 void NativePc_CreateOffer(RoccNativePc* pc, bool ice_restart, NativeSdpResultFn cb, void* ctx) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         if (cb) cb(ctx, false, static_cast<int>(ErrorCode::InvalidState), "PeerConnection is closed", 0, "");
         return;
     }
     ::webrtc::PeerConnectionInterface::RTCOfferAnswerOptions opts;
     opts.ice_restart = ice_restart;
-    auto obs = ::webrtc::make_ref_counted<BridgeCreateSdpObserver>(pc->bridge, cb, ctx);
-    pc->pc->CreateOffer(obs.get(), opts);
+    auto obs = ::webrtc::make_ref_counted<BridgeCreateSdpObserver>(snap.bridge, cb, ctx);
+    snap.pc->CreateOffer(obs.get(), opts);
 }
 
 void NativePc_CreateAnswer(RoccNativePc* pc, NativeSdpResultFn cb, void* ctx) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         if (cb) cb(ctx, false, static_cast<int>(ErrorCode::InvalidState), "PeerConnection is closed", 0, "");
         return;
     }
-    auto obs = ::webrtc::make_ref_counted<BridgeCreateSdpObserver>(pc->bridge, cb, ctx);
-    pc->pc->CreateAnswer(obs.get(), ::webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
+    auto obs = ::webrtc::make_ref_counted<BridgeCreateSdpObserver>(snap.bridge, cb, ctx);
+    snap.pc->CreateAnswer(obs.get(), ::webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
 }
 
 void NativePc_SetLocalDescription(RoccNativePc* pc,
@@ -617,18 +639,19 @@ void NativePc_SetLocalDescription(RoccNativePc* pc,
                                   const char* sdp,
                                   NativeCompletionFn cb,
                                   void* ctx) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         if (cb) cb(ctx, static_cast<int>(ErrorCode::InvalidState), "PeerConnection is closed");
         return;
     }
-    auto res = CreateNativeSessionDescription(
-        SessionDescription{static_cast<SdpType>(sdp_type), sdp ? sdp : ""});
-    if (!res.ok()) {
-        if (cb) cb(ctx, static_cast<int>(res.error().code), res.error().message.c_str());
+    NativeStatus err;
+    auto native_desc = CreateNativeSessionDescription(sdp_type, sdp, &err);
+    if (!native_desc) {
+        if (cb) cb(ctx, err.code, err.message.c_str());
         return;
     }
-    auto obs = ::webrtc::make_ref_counted<BridgeSetLocalObserver>(pc->bridge, cb, ctx);
-    pc->pc->SetLocalDescription(std::move(res).value(), std::move(obs));
+    auto obs = ::webrtc::make_ref_counted<BridgeSetLocalObserver>(snap.bridge, cb, ctx);
+    snap.pc->SetLocalDescription(std::move(native_desc), std::move(obs));
 }
 
 void NativePc_SetRemoteDescription(RoccNativePc* pc,
@@ -636,18 +659,19 @@ void NativePc_SetRemoteDescription(RoccNativePc* pc,
                                    const char* sdp,
                                    NativeCompletionFn cb,
                                    void* ctx) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         if (cb) cb(ctx, static_cast<int>(ErrorCode::InvalidState), "PeerConnection is closed");
         return;
     }
-    auto res = CreateNativeSessionDescription(
-        SessionDescription{static_cast<SdpType>(sdp_type), sdp ? sdp : ""});
-    if (!res.ok()) {
-        if (cb) cb(ctx, static_cast<int>(res.error().code), res.error().message.c_str());
+    NativeStatus err;
+    auto native_desc = CreateNativeSessionDescription(sdp_type, sdp, &err);
+    if (!native_desc) {
+        if (cb) cb(ctx, err.code, err.message.c_str());
         return;
     }
-    auto obs = ::webrtc::make_ref_counted<BridgeSetRemoteObserver>(pc->bridge, cb, ctx);
-    pc->pc->SetRemoteDescription(std::move(res).value(), std::move(obs));
+    auto obs = ::webrtc::make_ref_counted<BridgeSetRemoteObserver>(snap.bridge, cb, ctx);
+    snap.pc->SetRemoteDescription(std::move(native_desc), std::move(obs));
 }
 
 int NativePc_AddIceCandidate(RoccNativePc* pc,
@@ -656,17 +680,18 @@ int NativePc_AddIceCandidate(RoccNativePc* pc,
                              const char* cand,
                              char* err_buf,
                              size_t err_cap) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         WriteErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    auto res = CreateNativeIceCandidate(
-        IceCandidate{mid ? mid : "", mline, cand ? cand : ""});
-    if (!res.ok()) {
-        WriteErr(err_buf, err_cap, res.error().message);
-        return static_cast<int>(res.error().code);
+    NativeStatus err;
+    auto native_cand = CreateNativeIceCandidate(mid, mline, cand, &err);
+    if (!native_cand) {
+        WriteErr(err_buf, err_cap, err.message);
+        return err.code;
     }
-    if (!pc->pc->AddIceCandidate(res.value().get())) {
+    if (!snap.pc->AddIceCandidate(native_cand.get())) {
         WriteErr(err_buf, err_cap, "libwebrtc AddIceCandidate returned false");
         return static_cast<int>(ErrorCode::OperationFailed);
     }
@@ -674,11 +699,12 @@ int NativePc_AddIceCandidate(RoccNativePc* pc,
 }
 
 int NativePc_RestartIce(RoccNativePc* pc, char* err_buf, size_t err_cap) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         WriteErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    pc->pc->RestartIce();
+    snap.pc->RestartIce();
     return 0;
 }
 
@@ -689,7 +715,8 @@ int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
                                          int id,
                                          char* err_buf,
                                          size_t err_cap) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         WriteErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
     }
@@ -703,15 +730,23 @@ int NativePc_CreateDataChannelWithConfig(RoccNativePc* pc,
     if (id >= 0) {
         init.id = id;
     }
-    auto dc_or_err = pc->pc->CreateDataChannelOrError(label, &init);
+    auto dc_or_err = snap.pc->CreateDataChannelOrError(label, &init);
     if (!dc_or_err.ok()) {
         WriteErr(err_buf, err_cap, dc_or_err.error().message());
         return static_cast<int>(ErrorCode::OperationFailed);
     }
     auto dc = dc_or_err.MoveValue();
-    pc->bridge->AttachDataChannel(dc);
-    std::lock_guard<std::mutex> lock(pc->dc_mutex);
-    pc->dcs[label] = std::move(dc);
+    snap.bridge->AttachDataChannel(dc);
+    auto dcs = pc->dc_registry;
+    if (dcs) {
+        std::lock_guard<std::mutex> lock(dcs->mutex);
+        if (dcs->closed || pc->closed.load(std::memory_order_acquire)) {
+            dc->Close();
+            WriteErr(err_buf, err_cap, "PeerConnection is closed");
+            return static_cast<int>(ErrorCode::InvalidState);
+        }
+        dcs->dcs[label] = std::move(dc);
+    }
     return 0;
 }
 
@@ -722,7 +757,8 @@ int NativePc_SendData(RoccNativePc* pc,
                       bool binary,
                       char* err_buf,
                       size_t err_cap) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         WriteErr(err_buf, err_cap, "PeerConnection is closed");
         return static_cast<int>(ErrorCode::InvalidState);
     }
@@ -731,10 +767,10 @@ int NativePc_SendData(RoccNativePc* pc,
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
     ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
-    {
-        std::lock_guard<std::mutex> lock(pc->dc_mutex);
-        auto it = pc->dcs.find(label);
-        if (it != pc->dcs.end()) dc = it->second;
+    if (auto dcs = pc->dc_registry) {
+        std::lock_guard<std::mutex> lock(dcs->mutex);
+        auto it = dcs->dcs.find(label);
+        if (it != dcs->dcs.end()) dc = it->second;
     }
     if (!dc) {
         WriteErr(err_buf, err_cap, std::string("DataChannel not found: ") + label);
@@ -749,29 +785,31 @@ int NativePc_SendData(RoccNativePc* pc,
 }
 
 int64_t NativePc_DataChannelBufferedAmount(RoccNativePc* pc, const char* label) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc || !label) {
+    auto snap = LockNativePc(pc);
+    if (!snap || !label) {
         return -1;
     }
     ::webrtc::scoped_refptr<::webrtc::DataChannelInterface> dc;
-    {
-        std::lock_guard<std::mutex> lock(pc->dc_mutex);
-        auto it = pc->dcs.find(label);
-        if (it != pc->dcs.end()) dc = it->second;
+    if (auto dcs = pc->dc_registry) {
+        std::lock_guard<std::mutex> lock(dcs->mutex);
+        auto it = dcs->dcs.find(label);
+        if (it != dcs->dcs.end()) dc = it->second;
     }
     return dc ? static_cast<int64_t>(dc->buffered_amount()) : -1;
 }
 
 ::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc) {
-    return pc ? pc->pc.get() : nullptr;
+    return LockNativePc(pc).pc.get();
 }
 
 void NativePc_GetStatsSummary(RoccNativePc* pc, NativeStatsSummaryFn cb, void* ctx) {
-    if (!pc || pc->closed.load(std::memory_order_acquire) || !pc->pc) {
+    auto snap = LockNativePc(pc);
+    if (!snap) {
         if (cb) cb(ctx, nullptr);
         return;
     }
-    auto obs = ::webrtc::make_ref_counted<BridgeStatsSummaryObserver>(pc->bridge, cb, ctx);
-    pc->pc->GetStats(obs.get());
+    auto obs = ::webrtc::make_ref_counted<BridgeStatsSummaryObserver>(snap.bridge, cb, ctx);
+    snap.pc->GetStats(obs.get());
 }
 
 }  // namespace rocc::webrtc::internal

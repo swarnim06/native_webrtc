@@ -8,10 +8,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(APPLE)
     list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew" "/usr/local")
-    add_compile_options(-fvisibility=hidden -Wno-deprecated-declarations)
-    if(EXISTS "/opt/homebrew/opt/openssl@3")
-        set(OPENSSL_ROOT_DIR "/opt/homebrew/opt/openssl@3")
-    endif()
 elseif(WIN32)
     add_compile_definitions(
         NOMINMAX
@@ -57,6 +53,9 @@ endif()
 # ==============================================================================
 # Dependencies: Boost (Beast/Asio), OpenSSL (Linux) & nlohmann_json
 # ==============================================================================
+if(POLICY CMP0167)
+    cmake_policy(SET CMP0167 NEW)
+endif()
 find_package(Boost 1.70 REQUIRED COMPONENTS system)
 find_package(nlohmann_json CONFIG QUIET)
 find_path(NLOHMANN_JSON_FALLBACK_INCLUDE_DIR
@@ -134,6 +133,10 @@ else()
 endif()
 
 add_executable(NativeWebRtcClient ${SOURCES} ${HEADERS})
+
+if(APPLE)
+    target_compile_options(NativeWebRtcClient PRIVATE -fvisibility=hidden -Wno-deprecated-declarations)
+endif()
 
 target_include_directories(NativeWebRtcClient PRIVATE
     include

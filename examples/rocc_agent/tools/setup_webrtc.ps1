@@ -8,7 +8,7 @@ $projectRoot = Split-Path -Parent $scriptDir
 $targetDir = Join-Path $projectRoot "third_party\webrtc"
 $thirdPartyDir = Join-Path $projectRoot "third_party"
 
-$webrtcRelease = "m155.8059.1.0"
+$webrtcRelease = "m157.8103.4.0"
 $archiveName = "webrtc.windows_x86_64.zip"
 $downloadUrl = "https://github.com/shiguredo-webrtc-build/webrtc-build/releases/download/$webrtcRelease/$archiveName"
 
@@ -24,14 +24,23 @@ if (-not (Test-Path $thirdPartyDir)) {
 
 $tempZip = Join-Path $env:TEMP $archiveName
 Write-Host "--> Downloading $archiveName to $tempZip..." -ForegroundColor Yellow
-Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
 
 Write-Host "--> Extracting into $thirdPartyDir..." -ForegroundColor Yellow
 if (Test-Path $targetDir) {
     Remove-Item -Recurse -Force $targetDir
 }
 
-Expand-Archive -Path $tempZip -DestinationPath $thirdPartyDir -Force
+$tarCmd = Get-Command "tar.exe" -ErrorAction SilentlyContinue
+if ($tarCmd) {
+    & $tarCmd.Source -xf $tempZip -C $thirdPartyDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "tar.exe failed to extract $tempZip (exit code $LASTEXITCODE)"
+    }
+} else {
+    Expand-Archive -Path $tempZip -DestinationPath $thirdPartyDir -Force
+}
 Remove-Item -Force $tempZip
 
 Write-Host "==========================================================" -ForegroundColor Green

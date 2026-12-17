@@ -1,6 +1,6 @@
 #include "adapters/libwebrtc/peer/native_observer_bridge.h"
+#include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
-#include "rocc/webrtc/webrtc_types.h"
 #include "signaling/sdp_ice_utils.h"
 
 #include "api/media_stream_interface.h"
@@ -12,69 +12,71 @@ namespace {
 
 int MapSignalingState(::webrtc::PeerConnectionInterface::SignalingState s) {
     switch (s) {
-        case ::webrtc::PeerConnectionInterface::kStable: return static_cast<int>(SignalingState::Stable);
+        case ::webrtc::PeerConnectionInterface::kStable:
+            return static_cast<int>(NativeSignalingState::Stable);
         case ::webrtc::PeerConnectionInterface::kHaveLocalOffer:
-            return static_cast<int>(SignalingState::HaveLocalOffer);
+            return static_cast<int>(NativeSignalingState::HaveLocalOffer);
         case ::webrtc::PeerConnectionInterface::kHaveLocalPrAnswer:
-            return static_cast<int>(SignalingState::HaveLocalPrAnswer);
+            return static_cast<int>(NativeSignalingState::HaveLocalPrAnswer);
         case ::webrtc::PeerConnectionInterface::kHaveRemoteOffer:
-            return static_cast<int>(SignalingState::HaveRemoteOffer);
+            return static_cast<int>(NativeSignalingState::HaveRemoteOffer);
         case ::webrtc::PeerConnectionInterface::kHaveRemotePrAnswer:
-            return static_cast<int>(SignalingState::HaveRemotePrAnswer);
-        case ::webrtc::PeerConnectionInterface::kClosed: return static_cast<int>(SignalingState::Closed);
+            return static_cast<int>(NativeSignalingState::HaveRemotePrAnswer);
+        case ::webrtc::PeerConnectionInterface::kClosed:
+            return static_cast<int>(NativeSignalingState::Closed);
     }
-    return static_cast<int>(SignalingState::Closed);
+    return static_cast<int>(NativeSignalingState::Closed);
 }
 
 int MapIceConnectionState(::webrtc::PeerConnectionInterface::IceConnectionState s) {
     switch (s) {
         case ::webrtc::PeerConnectionInterface::kIceConnectionNew:
-            return static_cast<int>(IceConnectionState::New);
+            return static_cast<int>(NativeIceConnectionState::New);
         case ::webrtc::PeerConnectionInterface::kIceConnectionChecking:
-            return static_cast<int>(IceConnectionState::Checking);
+            return static_cast<int>(NativeIceConnectionState::Checking);
         case ::webrtc::PeerConnectionInterface::kIceConnectionConnected:
-            return static_cast<int>(IceConnectionState::Connected);
+            return static_cast<int>(NativeIceConnectionState::Connected);
         case ::webrtc::PeerConnectionInterface::kIceConnectionCompleted:
-            return static_cast<int>(IceConnectionState::Completed);
+            return static_cast<int>(NativeIceConnectionState::Completed);
         case ::webrtc::PeerConnectionInterface::kIceConnectionFailed:
-            return static_cast<int>(IceConnectionState::Failed);
+            return static_cast<int>(NativeIceConnectionState::Failed);
         case ::webrtc::PeerConnectionInterface::kIceConnectionDisconnected:
-            return static_cast<int>(IceConnectionState::Disconnected);
+            return static_cast<int>(NativeIceConnectionState::Disconnected);
         case ::webrtc::PeerConnectionInterface::kIceConnectionClosed:
         case ::webrtc::PeerConnectionInterface::kIceConnectionMax:
-            return static_cast<int>(IceConnectionState::Closed);
+            return static_cast<int>(NativeIceConnectionState::Closed);
     }
-    return static_cast<int>(IceConnectionState::Closed);
+    return static_cast<int>(NativeIceConnectionState::Closed);
 }
 
 int MapIceGatheringState(::webrtc::PeerConnectionInterface::IceGatheringState s) {
     switch (s) {
         case ::webrtc::PeerConnectionInterface::kIceGatheringNew:
-            return static_cast<int>(IceGatheringState::New);
+            return static_cast<int>(NativeIceGatheringState::New);
         case ::webrtc::PeerConnectionInterface::kIceGatheringGathering:
-            return static_cast<int>(IceGatheringState::Gathering);
+            return static_cast<int>(NativeIceGatheringState::Gathering);
         case ::webrtc::PeerConnectionInterface::kIceGatheringComplete:
-            return static_cast<int>(IceGatheringState::Complete);
+            return static_cast<int>(NativeIceGatheringState::Complete);
     }
-    return static_cast<int>(IceGatheringState::Complete);
+    return static_cast<int>(NativeIceGatheringState::Complete);
 }
 
 int MapPeerConnectionState(::webrtc::PeerConnectionInterface::PeerConnectionState s) {
     switch (s) {
         case ::webrtc::PeerConnectionInterface::PeerConnectionState::kNew:
-            return static_cast<int>(PeerConnectionState::New);
+            return static_cast<int>(NativePeerConnectionState::New);
         case ::webrtc::PeerConnectionInterface::PeerConnectionState::kConnecting:
-            return static_cast<int>(PeerConnectionState::Connecting);
+            return static_cast<int>(NativePeerConnectionState::Connecting);
         case ::webrtc::PeerConnectionInterface::PeerConnectionState::kConnected:
-            return static_cast<int>(PeerConnectionState::Connected);
+            return static_cast<int>(NativePeerConnectionState::Connected);
         case ::webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected:
-            return static_cast<int>(PeerConnectionState::Disconnected);
+            return static_cast<int>(NativePeerConnectionState::Disconnected);
         case ::webrtc::PeerConnectionInterface::PeerConnectionState::kFailed:
-            return static_cast<int>(PeerConnectionState::Failed);
+            return static_cast<int>(NativePeerConnectionState::Failed);
         case ::webrtc::PeerConnectionInterface::PeerConnectionState::kClosed:
-            return static_cast<int>(PeerConnectionState::Closed);
+            return static_cast<int>(NativePeerConnectionState::Closed);
     }
-    return static_cast<int>(PeerConnectionState::Closed);
+    return static_cast<int>(NativePeerConnectionState::Closed);
 }
 
 }  // namespace
@@ -152,18 +154,24 @@ void NativeObserverBridge::AttachDataChannel(
     if (!channel || IsClosed()) return;
     auto dc_obs = std::make_unique<DcBridge>(weak_from_this(), channel);
     channel->RegisterObserver(dc_obs.get());
-    std::lock_guard<std::mutex> lock(dc_mutex_);
-    if (IsClosed()) {
-        channel->UnregisterObserver();
-        return;
+    bool unregister_outside_lock = false;
+    {
+        std::lock_guard<std::mutex> lock(dc_mutex_);
+        if (IsClosed()) {
+            unregister_outside_lock = true;
+        } else {
+            data_channels_.erase(
+                std::remove_if(data_channels_.begin(), data_channels_.end(), [](const DcEntry& e) {
+                    return !e.channel ||
+                           e.channel->state() == ::webrtc::DataChannelInterface::DataState::kClosed;
+                }),
+                data_channels_.end());
+            data_channels_.push_back(DcEntry{channel, std::move(dc_obs)});
+        }
     }
-    data_channels_.erase(
-        std::remove_if(data_channels_.begin(), data_channels_.end(), [](const DcEntry& e) {
-            return !e.channel ||
-                   e.channel->state() == ::webrtc::DataChannelInterface::DataState::kClosed;
-        }),
-        data_channels_.end());
-    data_channels_.push_back(DcEntry{channel, std::move(dc_obs)});
+    if (unregister_outside_lock) {
+        channel->UnregisterObserver();
+    }
 }
 
 void NativeObserverBridge::DetachAllDataChannels() {
@@ -229,12 +237,12 @@ void NativeObserverBridge::OnIceGatheringChange(
 
 void NativeObserverBridge::OnIceCandidate(const ::webrtc::IceCandidate* candidate) {
     if (IsClosed() || !callbacks_.on_ice_candidate) return;
-    auto res = FromNativeIceCandidate(candidate);
-    if (!res.ok()) return;
-    callbacks_.on_ice_candidate(callbacks_.user_data,
-                                res.value().sdp_mid.c_str(),
-                                res.value().sdp_mline_index,
-                                res.value().candidate.c_str());
+    std::string mid;
+    int mline = -1;
+    std::string cand;
+    NativeStatus err;
+    if (!FromNativeIceCandidate(candidate, mid, mline, cand, &err)) return;
+    callbacks_.on_ice_candidate(callbacks_.user_data, mid.c_str(), mline, cand.c_str());
 }
 
 void NativeObserverBridge::OnTrack(
@@ -242,7 +250,7 @@ void NativeObserverBridge::OnTrack(
     if (IsClosed() || !transceiver || !callbacks_.on_track) return;
     std::string mid;
     std::string track_id;
-    int kind = static_cast<int>(MediaKind::Video);
+    int kind = static_cast<int>(NativeMediaKind::Video);
     RoccNativeTrack* wrapped_track = nullptr;
     RoccNativeReceiver* wrapped_receiver = nullptr;
     RoccNativeTransceiver* wrapped_tx =
@@ -254,8 +262,8 @@ void NativeObserverBridge::OnTrack(
         if (auto track = receiver->track()) {
             track_id = track->id();
             kind = (track->kind() == ::webrtc::MediaStreamTrackInterface::kAudioKind)
-                       ? static_cast<int>(MediaKind::Audio)
-                       : static_cast<int>(MediaKind::Video);
+                       ? static_cast<int>(NativeMediaKind::Audio)
+                       : static_cast<int>(NativeMediaKind::Video);
             wrapped_track = WrapNativeMediaTrack(track, registry_);
         }
     }

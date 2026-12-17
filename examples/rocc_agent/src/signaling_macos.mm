@@ -197,12 +197,16 @@ void MacWssClient::Start() {
             return;
         }
 
+        auto has_crlf = [](const std::string& s) {
+            return s.find('\r') != std::string::npos || s.find('\n') != std::string::npos;
+        };
         NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url_obj];
-        if (!impl_->origin.empty()) {
+        if (!impl_->origin.empty() && !has_crlf(impl_->origin)) {
             NSString* orig = [NSString stringWithUTF8String:impl_->origin.c_str()];
-            [req setValue:orig forHTTPHeaderField:@"Origin"];
+            if (orig) [req setValue:orig forHTTPHeaderField:@"Origin"];
         }
         for (const auto& [k, v] : impl_->headers) {
+            if (has_crlf(k) || has_crlf(v)) continue;
             NSString* nk = [NSString stringWithUTF8String:k.c_str()];
             NSString* nv = [NSString stringWithUTF8String:v.c_str()];
             if (nk && nv) {

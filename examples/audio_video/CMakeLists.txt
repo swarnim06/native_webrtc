@@ -6,7 +6,13 @@ if(NOT TARGET rocc::webrtc)
 endif()
 
 add_executable(rocc_audio_video main.cpp)
-target_link_libraries(rocc_audio_video PRIVATE rocc::webrtc)
+if(WIN32 AND TARGET rocc::webrtc_shared)
+    target_link_libraries(rocc_audio_video PRIVATE rocc::webrtc_shared)
+elseif(TARGET rocc::webrtc_static)
+    target_link_libraries(rocc_audio_video PRIVATE rocc::webrtc_static)
+else()
+    target_link_libraries(rocc_audio_video PRIVATE rocc::webrtc)
+endif()
 set_target_properties(rocc_audio_video PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
@@ -14,11 +20,9 @@ set_target_properties(rocc_audio_video PROPERTIES
 )
 
 if(WIN32 AND TARGET rocc::webrtc_shared)
-    if(NOT TARGET rocc::webrtc_static)
-        set_target_properties(rocc_audio_video PROPERTIES
-            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
-        )
-    endif()
+    set_target_properties(rocc_audio_video PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+    )
     add_custom_command(TARGET rocc_audio_video POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:rocc::webrtc_shared>
@@ -31,4 +35,8 @@ if(WIN32 AND TARGET rocc::webrtc_shared)
                 $<TARGET_FILE_DIR:rocc_audio_video>
         )
     endif()
+elseif(WIN32 AND TARGET rocc::webrtc_static)
+    set_target_properties(rocc_audio_video PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
 endif()

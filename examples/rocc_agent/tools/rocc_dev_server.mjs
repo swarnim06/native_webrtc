@@ -23,7 +23,7 @@ function parseCliArgs() {
     const envCfg = getRoccEnvConfig();
     const opts = {
         port: Number(process.env.PORT || 8480),
-        host: process.env.HOST || '0.0.0.0',
+        host: process.env.HOST || '127.0.0.1',
         stun: process.env.STUN_URL || 'stun:stun.l.google.com:19302',
         turnUrl: process.env.TURN_URL || '',
         turnUser: process.env.TURN_USER || '',
@@ -533,10 +533,24 @@ function sendJson(res, status, data) {
 }
 
 function readJsonBody(req) {
+    const MAX_JSON_BODY_BYTES = 1024 * 1024;
     return new Promise((resolve, reject) => {
         let body = '';
-        req.on('data', (c) => { body += c; });
+        let totalBytes = 0;
+        let aborted = false;
+        req.on('data', (c) => {
+            if (aborted) return;
+            totalBytes += c.length;
+            if (totalBytes > MAX_JSON_BODY_BYTES) {
+                aborted = true;
+                reject(new Error('Request body exceeds 1 MiB limit'));
+                req.destroy();
+                return;
+            }
+            body += c;
+        });
         req.on('end', () => {
+            if (aborted) return;
             if (!body) {
                 resolve({});
                 return;
@@ -798,6 +812,7 @@ function handleWsOriginProxy(req, clientSocket, reqUrl) {
 
     console.log(`[Proxy] Connecting -> ${targetUrl.href} (Origin='${originHeader}')`);
 
+    const safeOrigin = originHeader.replace(/[\r\n]/g, '');
     const onConnect = () => {
         const lines = [
             `GET ${upstreamPath} HTTP/1.1`,
@@ -806,10 +821,10 @@ function handleWsOriginProxy(req, clientSocket, reqUrl) {
             'Connection: Upgrade',
             `Sec-WebSocket-Key: ${upstreamKey}`,
             'Sec-WebSocket-Version: 13',
-            `User-Agent: ${req.headers['user-agent'] || 'ROCC-Native-Proxy/1.0'}`
+            `User-Agent: ${(req.headers['user-agent'] || 'ROCC-Native-Proxy/1.0').replace(/[\r\n]/g, '')}`
         ];
-        if (originHeader) {
-            lines.push(`Origin: ${originHeader}`);
+        if (safeOrigin) {
+            lines.push(`Origin: ${safeOrigin}`);
         }
         upstream.write(lines.join('\r\n') + '\r\n\r\n');
     };

@@ -133,6 +133,7 @@ private:
 };
 
 [[nodiscard]] Result<std::shared_ptr<VideoSource>> CreateVideoSourceInstance(
+    RoccNativeFactory* factory,
     const VideoSourceConfig& config);
 [[nodiscard]] Result<std::shared_ptr<AudioSource>> CreateAudioSourceInstance(
     RoccNativeFactory* factory,

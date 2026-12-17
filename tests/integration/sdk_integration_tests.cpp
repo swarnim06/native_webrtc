@@ -668,4 +668,200 @@ TEST(SdkIntegrationTest, H265LoopbackUsesVideoToolbox) {
 }
 #endif
 
+TEST(SdkIntegrationTest, ConcurrentCloseAndPeerOperationsNoRace) {
+    // Stress F-004: 6 simultaneous PCs undergoing concurrent API calls + Close() from multiple threads.
+    for (int iter = 0; iter < 3; ++iter) {
+        WebRtcClientConfig cfg;
+        cfg.log.min_level = LogLevel::None;
+        auto client = WebRtcClient::Create(cfg);
+        ASSERT_TRUE(client->Initialize().ok());
+
+        std::vector<std::shared_ptr<PeerConnection>> pcs;
+        pcs.reserve(6);
+        for (int i = 0; i < 6; ++i) {
+            auto res = client->CreatePeerConnection(PeerConnectionConfig{});
+            ASSERT_TRUE(res.ok()) << res.error().message;
+            ASSERT_TRUE(res.value()->CreateDataChannel("km").ok());
+            pcs.push_back(res.value());
+        }
+
+        auto async_counter = std::make_shared<std::atomic<int>>(0);
+        std::atomic<bool> go{false};
+        std::atomic<bool> stop{false};
+
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int step = 0; step < 30 && !stop.load(std::memory_order_relaxed); ++step) {
+                    const auto& pc = pcs[static_cast<size_t>((t + step) % pcs.size())];
+                    if ((step % 4) == 0) {
+                        pc->CreateOffer([async_counter](Result<SessionDescription>) {
+                            async_counter->fetch_add(1, std::memory_order_relaxed);
+                        });
+                    } else if ((step % 4) == 1) {
+                        (void)pc->SendData("km", "ping");
+                    } else if ((step % 4) == 2) {
+                        (void)pc->AddIceCandidate(IceCandidate{"0", 0, "candidate:1 1 udp 1 127.0.0.1 9 typ host"});
+                    } else {
+                        pc->GetStatsSummary([async_counter](const PeerStatsSummary&) {
+                            async_counter->fetch_add(1, std::memory_order_relaxed);
+                        });
+                        (void)pc->GetSignalingState();
+                        (void)pc->IsClosed();
+                    }
+                }
+            });
+        }
+
+        std::thread closer([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            for (const auto& pc : pcs) {
+                pc->Close();
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+        go.store(true, std::memory_order_release);
+        closer.join();
+        for (auto& w : workers) {
+            w.join();
+        }
+        pcs.clear();
+        client->Shutdown();
+    }
+}
+
+TEST(SdkIntegrationTest, ConcurrentShutdownReentrancyAndHandleDestruction) {
+    // Stress F-003 & R-001 & R-002: re-entrant observer + Shutdown() racing with handle drops.
+    struct ReentrantObserver : public PeerConnectionObserver {
+        explicit ReentrantObserver(WebRtcClient* client_ptr,
+                                   std::shared_ptr<std::atomic<int>> callbacks)
+            : client(client_ptr), cb_count(std::move(callbacks)) {}
+
+        void OnSignalingStateChanged(SignalingState) override {
+            cb_count->fetch_add(1, std::memory_order_relaxed);
+            (void)client->IsInitialized();
+        }
+
+        void OnIceConnectionStateChanged(IceConnectionState) override {
+            cb_count->fetch_add(1, std::memory_order_relaxed);
+            (void)client->ActivePeerConnectionCount();
+        }
+
+        WebRtcClient* client;
+        std::shared_ptr<std::atomic<int>> cb_count;
+    };
+
+    for (int iter = 0; iter < 3; ++iter) {
+        WebRtcClientConfig cfg;
+        cfg.log.min_level = LogLevel::None;
+        auto client = WebRtcClient::Create(cfg);
+        ASSERT_TRUE(client->Initialize().ok());
+
+        auto cb_count = std::make_shared<std::atomic<int>>(0);
+        auto vsrc = client->CreateVideoSource({.is_screencast = true}).value();
+        auto vtrack = client->CreateVideoTrack("screen", vsrc).value();
+
+        std::vector<std::shared_ptr<PeerConnection>> pcs;
+        for (int i = 0; i < 6; ++i) {
+            auto obs = std::make_shared<ReentrantObserver>(client.get(), cb_count);
+            auto res = client->CreatePeerConnection(PeerConnectionConfig{}, obs);
+            ASSERT_TRUE(res.ok()) << res.error().message;
+            ASSERT_TRUE(res.value()->AddTrack(vtrack, {"rocc-console"}).ok());
+            ASSERT_TRUE(res.value()->CreateDataChannel("ctrl").ok());
+            res.value()->CreateOffer([](Result<SessionDescription>) {});
+            pcs.push_back(res.value());
+        }
+
+        std::atomic<bool> go{false};
+        std::thread dropper([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (const auto& pc : pcs) {
+                pc->Close();
+            }
+            pcs.clear();
+            vtrack.reset();
+            vsrc.reset();
+        });
+
+        std::thread shutdown_thread([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            client->Shutdown();
+        });
+
+        go.store(true, std::memory_order_release);
+        dropper.join();
+        shutdown_thread.join();
+        EXPECT_FALSE(client->IsInitialized());
+    }
+}
+
+TEST(SdkIntegrationTest, ConcurrentAudioPushTrackDestroyAndDeviceModeSwitch) {
+    // Stress F-005 & F-007: PCM16 push vs sink add/remove + ADM mode toggling.
+    class NullAudioSink : public AudioSink {
+    public:
+        void OnAudioData(const int16_t*, int, size_t, size_t) override {
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::atomic<int> calls{0};
+    };
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto asrc_res = client->CreateAudioSource({.echo_cancellation = false});
+    ASSERT_TRUE(asrc_res.ok());
+    auto asrc = asrc_res.value();
+
+    std::atomic<bool> stop{false};
+    std::vector<int16_t> pcm(480 * 2, 500);
+
+    std::thread pusher([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            (void)asrc->PushPcm16(pcm.data(), 48000, 2, 480);
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread sink_thrasher([&]() {
+        for (int i = 0; i < 40 && !stop.load(std::memory_order_relaxed); ++i) {
+            auto track_res = client->CreateAudioTrack("a-" + std::to_string(i), asrc);
+            if (!track_res.ok()) break;
+            auto track = track_res.value();
+            auto sink = std::make_shared<NullAudioSink>();
+            track->AddSink(sink);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            track->RemoveSink(sink);
+            track->ClearSinks();
+        }
+    });
+
+    std::thread adm_toggler([&]() {
+        for (int i = 0; i < 15 && !stop.load(std::memory_order_relaxed); ++i) {
+            (void)client->SetUseExternalAudioInput((i % 2) == 0);
+            (void)client->GetAudioInputDevices();
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+    });
+
+    sink_thrasher.join();
+    adm_toggler.join();
+    stop.store(true, std::memory_order_release);
+    pusher.join();
+
+    client->Shutdown();
+}
+
 }  // namespace

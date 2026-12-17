@@ -266,10 +266,10 @@ Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
     auto state = std::make_shared<ObserverState>();
     state->observer = observer;
 
-    auto* state_holder = new std::shared_ptr<ObserverState>(state);
+    auto state_holder = std::make_unique<std::shared_ptr<ObserverState>>(state);
 
     internal::NativePcCallbacks cbs;
-    cbs.user_data = state_holder;
+    cbs.user_data = state_holder.get();
     cbs.release_user_data = &ReleaseObserverStateHolder;
     cbs.on_signaling_state = &OnNativeSignalingState;
     cbs.on_ice_connection_state = &OnNativeIceConnectionState;
@@ -303,10 +303,12 @@ Result<std::shared_ptr<PeerConnection>> CreatePeerConnectionInstance(
 
     int err_code = 0;
     char err_buf[512] = {0};
+    // NativePc_Create unconditionally takes ownership of cbs.user_data (freeing via
+    // release_user_data on every failure or destroy path) so we release unique_ptr ownership here.
+    (void)state_holder.release();
     internal::RoccNativePc* native_pc =
         internal::NativePc_Create(factory, &native_cfg, &cbs, &err_code, err_buf, sizeof(err_buf));
     if (!native_pc) {
-        delete state_holder;
         return Result<std::shared_ptr<PeerConnection>>::Err(
             static_cast<ErrorCode>(err_code ? err_code : static_cast<int>(ErrorCode::OperationFailed)),
             err_buf);

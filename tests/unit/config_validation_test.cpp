@@ -2,6 +2,8 @@
 
 #include "rocc/webrtc/webrtc.h"
 
+#include <memory>
+
 namespace {
 
 using namespace rocc::webrtc;
@@ -62,6 +64,73 @@ TEST(ConfigValidationTest, RejectsInvalidPoolSizeAndEmptyIceUrls) {
     auto r4 = client->CreatePeerConnection(with_stun);
     ASSERT_TRUE(r4.ok()) << r4.error().message;
     r4.value()->Close();
+
+    client->Shutdown();
+}
+
+TEST(ConfigValidationTest, AcceptsMultipleStunAndTurnServersWithMultipleUrls) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    // Empty ICE servers succeeds and tears down cleanly.
+    {
+        PeerConnectionConfig empty_ice;
+        auto res = client->CreatePeerConnection(empty_ice);
+        ASSERT_TRUE(res.ok()) << res.error().message;
+        res.value()->Close();
+    }
+
+    // Multiple STUN + multiple TURN servers with multiple URLs per server (F-002).
+    for (int iter = 0; iter < 5; ++iter) {
+        PeerConnectionConfig multi_ice;
+        multi_ice.ice_servers.push_back(IceServer{
+            {"stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"},
+            "",
+            "",
+        });
+        multi_ice.ice_servers.push_back(IceServer{
+            {"turn:turn1.example.com:3478?transport=udp",
+             "turns:turn1.example.com:5349?transport=tcp"},
+            "user_a",
+            "pass_a",
+        });
+        multi_ice.ice_servers.push_back(IceServer{
+            {"turn:turn2.example.com:3478", "stun:stun3.l.google.com:19302"},
+            "user_b",
+            "pass_b",
+        });
+
+        auto observer = std::make_shared<PeerConnectionObserver>();
+        auto res = client->CreatePeerConnection(multi_ice, observer);
+        ASSERT_TRUE(res.ok()) << res.error().message;
+        EXPECT_EQ(client->ActivePeerConnectionCount(), 1u);
+        res.value()->Close();
+    }
+
+    client->Shutdown();
+}
+
+TEST(ConfigValidationTest, RejectsOversizedIceServerListAndCleansFailurePaths) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    // >32 ICE servers exceeds bounded conversion limit (F-012) and tests failure cleanup (F-001).
+    for (int i = 0; i < 4; ++i) {
+        PeerConnectionConfig too_many_servers;
+        for (int s = 0; s < 33; ++s) {
+            too_many_servers.ice_servers.push_back(
+                IceServer{{"stun:stun.l.google.com:19302"}, "", ""});
+        }
+        auto observer = std::make_shared<PeerConnectionObserver>();
+        auto res = client->CreatePeerConnection(too_many_servers, observer);
+        EXPECT_FALSE(res.ok());
+        EXPECT_EQ(res.error().code, ErrorCode::InvalidArgument);
+        EXPECT_EQ(client->ActivePeerConnectionCount(), 0u);
+    }
 
     client->Shutdown();
 }

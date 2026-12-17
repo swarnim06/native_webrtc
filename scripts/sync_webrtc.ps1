@@ -2,7 +2,8 @@
 # Downloads pinned prebuilt libwebrtc (Shiguredo m157.8103.4.0) for Windows x64.
 # ==============================================================================
 param(
-    [switch]$Force
+    [switch]$Force,
+    [string]$ExpectedSha256 = $env:ROCC_WEBRTC_SHA256
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,12 +41,26 @@ New-Item -ItemType Directory -Force -Path $thirdPartyDir | Out-Null
 $tempZip = Join-Path $env:TEMP $archiveName
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Invoke-WebRequest -Uri $url -OutFile $tempZip -UseBasicParsing
+$computedSha = (Get-FileHash -Path $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "Downloaded $archiveName (sha256=$computedSha)" -ForegroundColor Cyan
+if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and ($computedSha -ne $ExpectedSha256.ToLowerInvariant())) {
+    Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
+    throw "SHA-256 checksum mismatch! expected=$ExpectedSha256 actual=$computedSha"
+}
 
 if (Test-Path $targetDir) {
     Remove-Item -Recurse -Force $targetDir
 }
 
-Expand-Archive -Path $tempZip -DestinationPath $thirdPartyDir -Force
+$tarCmd = Get-Command "tar.exe" -ErrorAction SilentlyContinue
+if ($tarCmd) {
+    & $tarCmd.Source -xf $tempZip -C $thirdPartyDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "tar.exe failed to extract $tempZip (exit code $LASTEXITCODE)"
+    }
+} else {
+    Expand-Archive -Path $tempZip -DestinationPath $thirdPartyDir -Force
+}
 Remove-Item -Force $tempZip
 
 if (-not (Test-Path $webrtcLib)) {

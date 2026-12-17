@@ -143,6 +143,11 @@ std::optional<ParsedSignalingUrl> ParseSignalingUrl(const std::string& url) {
     if (rest.empty()) {
         return std::nullopt;
     }
+    for (unsigned char ch : url) {
+        if (ch < 0x20 || ch == 0x7f || ch == ' ') {
+            return std::nullopt;
+        }
+    }
 
     auto slash_pos = rest.find('/');
     std::string authority = (slash_pos == std::string::npos) ? rest : rest.substr(0, slash_pos);
@@ -177,6 +182,20 @@ std::optional<ParsedSignalingUrl> ParseSignalingUrl(const std::string& url) {
     }
     if (parsed.port.empty()) {
         parsed.port = parsed.use_tls ? "443" : "80";
+    } else {
+        int port_num = 0;
+        for (unsigned char ch : parsed.port) {
+            if (!std::isdigit(ch)) {
+                return std::nullopt;
+            }
+            port_num = port_num * 10 + (ch - '0');
+            if (port_num > 65535) {
+                return std::nullopt;
+            }
+        }
+        if (port_num < 1 || port_num > 65535) {
+            return std::nullopt;
+        }
     }
     return parsed;
 }
@@ -374,7 +393,10 @@ std::optional<SdpMessagePayload> ParseSdpMessage(const nlohmann::json& msg) {
     if (p.contains("tracks")) {
         out.tracks = ParseTracks(p.at("tracks"));
     }
-    if (out.type.empty() || out.sdp.empty() || out.sender.id.empty()) {
+    constexpr size_t kMaxSdpPayloadBytes = 1024 * 1024;
+    if ((out.type != "offer" && out.type != "answer" && out.type != "pranswer" &&
+         out.type != "rollback") ||
+        out.sdp.empty() || out.sdp.size() > kMaxSdpPayloadBytes || out.sender.id.empty()) {
         return std::nullopt;
     }
     return out;

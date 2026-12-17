@@ -1,7 +1,5 @@
 #pragma once
 
-#include "rocc/webrtc/webrtc_export.h"
-
 #include <cstddef>
 #include <cstdint>
 
@@ -234,7 +232,7 @@ ROCC_NATIVE_API ::webrtc::PeerConnectionInterface* NativePc_Raw(RoccNativePc* pc
 
 // Media Sources & Tracks
 ROCC_NATIVE_API RoccNativeVideoSource* NativeVideoSource_Create(
-    bool is_screencast, bool needs_denoising, char* err_buf, size_t err_cap);
+    RoccNativeFactory* factory, bool is_screencast, bool needs_denoising, char* err_buf, size_t err_cap);
 ROCC_NATIVE_API void NativeVideoSource_Destroy(RoccNativeVideoSource* src);
 ROCC_NATIVE_API int NativeVideoSource_PushFrame(RoccNativeVideoSource* src,
                                                 int width,

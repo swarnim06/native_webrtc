@@ -14,6 +14,7 @@
 #include "rtc_base/thread.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -26,46 +27,78 @@ namespace rocc::webrtc::internal {
 class NativeObserverBridge;
 
 struct FactoryResourceRegistry {
-    std::recursive_mutex mutex;
+    struct Entry {
+        void (*release_fn)(void*){nullptr};
+        bool in_flight{false};
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
     bool alive{true};
-    std::unordered_map<void*, void (*)(void*)> releasers;
+    std::unordered_map<void*, Entry> entries;
 
     void Register(void* key, void (*release_fn)(void*)) {
         if (!key || !release_fn) return;
-        std::lock_guard<std::recursive_mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         if (!alive) {
+            lock.unlock();
             release_fn(key);
             return;
         }
-        releasers[key] = release_fn;
+        entries[key] = Entry{release_fn, false};
     }
 
     template <typename HandleT>
     void DestroyHandle(HandleT* handle, void (*release_fn)(void*)) {
         if (!handle) return;
+        bool need_release = false;
         {
-            std::lock_guard<std::recursive_mutex> lock(mutex);
-            releasers.erase(handle);
+            std::unique_lock<std::mutex> lock(mutex);
+            while (true) {
+                auto it = entries.find(handle);
+                if (it == entries.end()) {
+                    // Either never registered or already released by ReleaseAllBeforeThreadShutdown.
+                    need_release = alive;
+                    break;
+                }
+                if (!it->second.in_flight) {
+                    entries.erase(it);
+                    need_release = true;
+                    break;
+                }
+                cv.wait(lock);
+            }
         }
-        if (release_fn) {
+        if (need_release && release_fn) {
             release_fn(handle);
         }
         delete handle;
     }
 
     void ReleaseAllBeforeThreadShutdown() {
-        std::unordered_map<void*, void (*)(void*)> pending;
-        {
-            std::lock_guard<std::recursive_mutex> lock(mutex);
-            alive = false;
-            pending.swap(releasers);
-        }
-        // Invoke releasers outside mutex to avoid ABBA deadlock when releasers
-        // perform BlockingCall onto signaling_thread while signaling_thread registers handles.
-        for (const auto& [key, fn] : pending) {
+        std::unique_lock<std::mutex> lock(mutex);
+        alive = false;
+        while (!entries.empty()) {
+            auto it = entries.begin();
+            while (it != entries.end() && it->second.in_flight) {
+                ++it;
+            }
+            if (it == entries.end()) {
+                cv.wait(lock);
+                continue;
+            }
+            void* key = it->first;
+            void (*fn)(void*) = it->second.release_fn;
+            it->second.in_flight = true;
+            lock.unlock();
+            // Invoke releasers outside mutex to avoid ABBA deadlock when releasers
+            // synchronize with libwebrtc threads that may concurrently register/destroy handles.
             if (fn) {
                 fn(key);
             }
+            lock.lock();
+            entries.erase(key);
+            cv.notify_all();
         }
     }
 };
@@ -74,6 +107,18 @@ inline void WriteNativeErr(char* buf, size_t cap, const std::string& msg) {
     if (!buf || cap == 0) return;
     std::snprintf(buf, cap, "%s", msg.c_str());
 }
+
+struct NativeStatus {
+    int code{0};
+    std::string message;
+
+    [[nodiscard]] bool ok() const noexcept { return code == 0; }
+    static NativeStatus Ok() { return NativeStatus{0, {}}; }
+    template <typename CodeT>
+    static NativeStatus Make(CodeT c, std::string msg) {
+        return NativeStatus{static_cast<int>(c), std::move(msg)};
+    }
+};
 
 struct RoccNativeFactory {
     std::shared_ptr<FactoryResourceRegistry> registry;
@@ -90,16 +135,37 @@ struct RoccNativeFactory {
     void* log_ctx{nullptr};
 };
 
+struct NativeDcRegistry {
+    std::mutex mutex;
+    bool closed{false};
+    std::map<std::string, ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>> dcs;
+};
+
 struct RoccNativePc {
     std::shared_ptr<FactoryResourceRegistry> registry;
+    std::mutex mutex;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
     void* objc_factory{nullptr};
     std::shared_ptr<NativeObserverBridge> bridge;
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionInterface> pc;
     std::atomic<bool> closed{false};
-    std::mutex dc_mutex;
-    std::map<std::string, ::webrtc::scoped_refptr<::webrtc::DataChannelInterface>> dcs;
+    std::shared_ptr<NativeDcRegistry> dc_registry{std::make_shared<NativeDcRegistry>()};
 };
+
+struct NativePcSnapshot {
+    ::webrtc::scoped_refptr<::webrtc::PeerConnectionInterface> pc;
+    ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+    std::shared_ptr<NativeObserverBridge> bridge;
+    void* objc_factory{nullptr};
+    explicit operator bool() const noexcept { return pc != nullptr; }
+};
+
+inline NativePcSnapshot LockNativePc(RoccNativePc* pc) {
+    if (!pc) return {};
+    std::lock_guard<std::mutex> lock(pc->mutex);
+    if (pc->closed.load(std::memory_order_acquire) || !pc->pc) return {};
+    return NativePcSnapshot{pc->pc, pc->factory, pc->bridge, pc->objc_factory};
+}
 
 struct RoccNativeSender {
     std::shared_ptr<FactoryResourceRegistry> registry;
