@@ -812,7 +812,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         auto df = dp->get_future();
         p.tx->GetDiagnostics([dp](const DiagnosticsSnapshot& d) { dp->set_value(d); });
         if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            std::cout << "  " << label << " sender-diagnostics=timeout\\n";
+            std::cout << "  " << label << " sender-diagnostics=timeout\n";
             return;
         }
         const auto d = df.get();
@@ -858,7 +858,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                   << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
                   << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
                   << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
-                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec << "\\n";
+                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec << "\n";
     };
 
     for (int i = 0; i < 3; ++i) {
