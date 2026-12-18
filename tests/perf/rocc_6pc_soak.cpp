@@ -443,6 +443,44 @@ int main(int argc, char* argv[]) {
                       << " iceRestarts=" << ice_restarts
                       << " errs=" << errs << "\n";
 
+            // Request all receiver diagnostics concurrently so this report adds
+            // at most one bounded wait rather than six serial waits.
+            auto request_decoder_diag = [](const std::shared_ptr<PeerConnection>& pc) {
+                auto promise = std::make_shared<std::promise<DiagnosticsSnapshot>>();
+                auto future = promise->get_future();
+                pc->GetDiagnostics([promise](const DiagnosticsSnapshot& snapshot) {
+                    promise->set_value(snapshot);
+                });
+                return future;
+            };
+            std::vector<std::future<DiagnosticsSnapshot>> decoder_futures;
+            decoder_futures.reserve(6);
+            for (int i = 0; i < 3; ++i) {
+                decoder_futures.push_back(request_decoder_diag(console_pairs[i].rx));
+                decoder_futures.push_back(request_decoder_diag(call_pairs[i].rx));
+            }
+            std::cout << "  decoderImpls=";
+            for (size_t i = 0; i < decoder_futures.size(); ++i) {
+                if (i != 0) std::cout << ",";
+                if (decoder_futures[i].wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+                    std::cout << "timeout";
+                    continue;
+                }
+                const auto decoder_diag = decoder_futures[i].get();
+                const std::string label = (i % 2 == 0)
+                    ? ("console-" + std::to_string(i / 2))
+                    : ("call-" + std::to_string(i / 2));
+                if (decoder_diag.inbound_video.empty()) {
+                    std::cout << label << ":n/a";
+                } else {
+                    const auto& inbound = decoder_diag.inbound_video[0];
+                    std::cout << label << ":"
+                              << (inbound.decoder_implementation.empty() ? "unknown" : inbound.decoder_implementation)
+                              << "/" << (inbound.codec_name.empty() ? "unknown" : inbound.codec_name);
+                }
+            }
+            std::cout << "\n";
+
             if (baseline_captured) {
                 if (c_dec == prev_console_dec || a_dec == prev_call_dec) {
                     if (++stalled_intervals >= 2) {
