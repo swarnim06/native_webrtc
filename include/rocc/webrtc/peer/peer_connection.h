@@ -75,6 +75,8 @@ struct InboundVideoTrackStats {
     double total_freezes_duration_sec{0.0};
     std::string decoder_implementation;
     std::string codec_name;
+    // Cumulative libwebrtc RTCStats time in seconds for all decoded frames.
+    double total_decode_time_sec{0.0};
 };
 
 struct AudioStatsSnapshot {
