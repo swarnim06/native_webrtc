@@ -460,9 +460,10 @@ int main(int argc, char* argv[]) {
                 decoder_futures.push_back(request_decoder_diag(call_pairs[i].rx));
             }
             std::cout << "  decoderImpls=";
+            const auto diag_deadline = Clock::now() + std::chrono::seconds(1);
             for (size_t i = 0; i < decoder_futures.size(); ++i) {
                 if (i != 0) std::cout << ",";
-                if (decoder_futures[i].wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+                if (decoder_futures[i].wait_until(diag_deadline) != std::future_status::ready) {
                     std::cout << "timeout";
                     continue;
                 }
