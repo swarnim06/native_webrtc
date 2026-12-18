@@ -330,6 +330,7 @@ public:
                         v.packets_lost = lit->second;
                     }
                     v.target_bitrate_bps = s.target_bitrate.value_or(0.0);
+                    v.total_encode_time_sec = s.total_encode_time.value_or(0.0);
                     out_videos.push_back(v);
                 } else if (s.kind && *s.kind == "audio") {
                     snap.audio_bytes_sent += s.bytes_sent.value_or(0);
@@ -355,6 +356,7 @@ public:
                     v.jitter_ms = in.jitter.value_or(0.0) * 1000.0;
                     v.freeze_count = in.freeze_count.value_or(0);
                     v.total_freezes_duration_sec = in.total_freezes_duration.value_or(0.0);
+                    v.total_decode_time_sec = in.total_decode_time.value_or(0.0);
                     v.decoder_implementation = intern(in.decoder_implementation.value_or(""));
                     std::string cname;
                     if (in.codec_id) {

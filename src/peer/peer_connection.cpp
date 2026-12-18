@@ -103,6 +103,7 @@ void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSna
                 s.quality_limitation_reason ? s.quality_limitation_reason : "";
             item.packets_lost = s.packets_lost;
             item.target_bitrate_bps = s.target_bitrate_bps;
+            item.total_encode_time_sec = s.total_encode_time_sec;
             out.outbound_video.push_back(std::move(item));
         }
         out.inbound_video.reserve(snap->inbound_video_count);
@@ -123,6 +124,7 @@ void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSna
             item.jitter_ms = s.jitter_ms;
             item.freeze_count = s.freeze_count;
             item.total_freezes_duration_sec = s.total_freezes_duration_sec;
+            item.total_decode_time_sec = s.total_decode_time_sec;
             item.decoder_implementation = s.decoder_implementation ? s.decoder_implementation : "";
             item.codec_name = s.codec_name ? s.codec_name : "";
             out.inbound_video.push_back(std::move(item));
