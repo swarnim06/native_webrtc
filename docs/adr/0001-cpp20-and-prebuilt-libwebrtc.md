@@ -1,18 +1,21 @@
-# ADR 0001: C++20 Requirement, Prebuilt `libwebrtc` M155, and Adapter ABI Boundary
+# ADR 0001: C++20 Requirement, Prebuilt `libwebrtc`, and Adapter ABI Boundary
 
-- **Status**: Accepted (Milestone 1, updated for Windows MSVC compatibility)
+- **Status**: Accepted (updated for Shiguredo M161 on Windows and macOS)
 
 ## Context
-1. Our pinned upstream `libwebrtc` revision is **`M155.8059.1.0`** (`shiguredo-webrtc-build/webrtc-build`). Its public API (`RtpTransceiverInterface::SetCodecPreferences(std::span<...>)`) requires **C++20** and uses `webrtc::scoped_refptr` / `webrtc::Thread`.
-2. Starting in `m156+`, Shiguredo's Windows prebuilt archives (`webrtc.windows_x86_64.zip`) switched from MSVC STL (`use_custom_libcxx=false`) to `clang-cl` + bundled Chromium `libc++` (`std::__Cr`), which fails to link under standard MSVC `cl.exe` (`LNK2019` STL mismatch and `LNK2005` on `webrtc.lib(exception.obj)`). Pinning **`m155.8059.1.0`** preserves native MSVC `cl.exe` compatibility on Windows without requiring LLVM/`clang-cl`.
-3. Building Chromium/WebRTC from source with GN/Ninja requires `depot_tools` and 30+ GB per workstation, whereas prebuilt Shiguredo `m155.8059.1.0` binaries are reproducible across macOS arm64, Windows x64, and Linux x64.
-4. On macOS, Shiguredo's prebuilt `libwebrtc.a` uses Chromium's custom `libc++` (`std::__Cr` + size-based `std::vector`) rather than Apple system `libc++` (`std::__1`).
+1. Windows x64 and macOS arm64 are pinned to `M161.8219.0.0`; Linux x64 remains on `M157.8103.4.0` and is outside this migration.
+2. Starting with Shiguredo M156, Windows prebuilt archives use `clang-cl` and Chromium's bundled `libc++`, not the MSVC STL. Downstream Windows builds require a compatible Clang/libc++ toolchain and matching headers.
+3. M160+ uses the modern PeerConnectionFactory threading API without a dedicated worker thread. ADM dispatch is routed through the network thread.
+4. The SDK keeps libwebrtc types out of public headers and isolates native calls behind the internal adapter boundary.
 
 ## Decision
-1. Set `CXX_STANDARD 20` across the SDK while keeping all public headers under `include/rocc/webrtc/` free of `libwebrtc` types and exceptions.
-2. Consume pinned prebuilt `libwebrtc` `M155.8059.1.0` via `cmake/WebRtcDependency.cmake` (`LibWebRTC::LibWebRTC`, linked `PRIVATE`).
-3. Keep `src/core/`, `src/peer/`, and `src/common/` in standard system C++ (`std::__1` on macOS, MSVC STL on Windows) and isolate `libwebrtc` calls behind a pure C-primitive internal bridge (`src/adapters/libwebrtc/native_bridge.h`).
+1. Pin Windows x64 and macOS arm64 to Shiguredo `M161.8219.0.0`.
+2. Keep Linux x64 pinned to `M157.8103.4.0`; Linux is not part of this migration.
+3. On Windows, use `clang-cl`, Ninja, matching Chromium libc++ headers (including `__config_site`), and static CRT (`/MT`). Set `ROCC_WEBRTC_CLANG_CL`, `ROCC_NINJA`, and `ROCC_WEBRTC_LIBCXX_INCLUDE_DIR`.
+4. On macOS, retain the existing Chromium libc++ ABI isolation for adapter translation units.
+5. Route ADM operations through the network thread for the modern factory API; retain the legacy worker-thread fallback only for older API builds.
 
 ## Consequences
-- Windows x64 builds cleanly with standard Visual Studio `MSVC cl.exe` (`/MT` Release) without requiring `clang-cl` or Chromium `libc++`.
-- Downstream SDK consumers link static (`librocc_webrtc.a` / `rocc_webrtc_static.lib`) or shared (`librocc_webrtc.dylib` / `rocc_webrtc.dll`) targets using standard C++ toolchains with zero `libwebrtc` headers exposed.
+- Windows downstream consumers must use compatible `clang-cl` + Chromium libc++ and static CRT. This is a toolchain/ABI migration, not a drop-in MSVC-STL update.
+- Delete existing Windows build directories when switching from Visual Studio to Ninja.
+- Validate M161 on real Windows and macOS systems before merging.

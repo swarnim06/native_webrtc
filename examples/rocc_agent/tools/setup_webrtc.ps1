@@ -8,7 +8,7 @@ $projectRoot = Split-Path -Parent $scriptDir
 $targetDir = Join-Path $projectRoot "third_party\webrtc"
 $thirdPartyDir = Join-Path $projectRoot "third_party"
 
-$webrtcRelease = "m155.8059.1.0"
+$webrtcRelease = "m161.8219.0.0"
 $archiveName = "webrtc.windows_x86_64.zip"
 $downloadUrl = "https://github.com/shiguredo-webrtc-build/webrtc-build/releases/download/$webrtcRelease/$archiveName"
 
@@ -26,6 +26,9 @@ $tempZip = Join-Path $env:TEMP $archiveName
 Write-Host "--> Downloading $archiveName to $tempZip..." -ForegroundColor Yellow
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -UseBasicParsing
+$expectedSha256 = "213324fe085b06c3a278d427a16a8e86ce5374924fc137f80753d054f191ed8e"
+$actualSha256 = (Get-FileHash -Path $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualSha256 -ne $expectedSha256) { throw "SHA-256 mismatch: expected=$expectedSha256 actual=$actualSha256" }
 
 Write-Host "--> Extracting into $thirdPartyDir..." -ForegroundColor Yellow
 if (Test-Path $targetDir) {

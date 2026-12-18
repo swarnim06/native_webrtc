@@ -8,7 +8,7 @@ By default, `ROCC_BUILD_EXAMPLES=OFF`, so configuring and building the root proj
 # 1. Install build tools & GoogleTest
 brew install cmake googletest
 
-# 2. Fetch pinned prebuilt libwebrtc (M157.8103.4.0) if not already in third_party/webrtc/
+# 2. Fetch pinned prebuilt libwebrtc (M161.8219.0.0) if not already in third_party/webrtc/
 ./scripts/sync_webrtc.sh
 
 # 3. Configure, build (static + shared), and run tests
@@ -26,11 +26,12 @@ ctest --preset linux-x64-release
 ```
 
 ```powershell
-# Windows x64: download prebuilt webrtc.windows_x86_64.zip (m155.8059.1.0, MSVC STL compatible) into third_party\webrtc and build + test
-.\scripts\build_sdk.ps1
-
-# Or step by step:
+# Windows M161 requires clang-cl + matching Chromium libc++ headers.
+$env:ROCC_WEBRTC_CLANG_CL = "C:/toolchain/clang/bin/clang-cl.exe"
+$env:ROCC_WEBRTC_LIBCXX_INCLUDE_DIR = "C:/toolchain/libcxx/include" # must contain __config_site
+$env:ROCC_NINJA = "C:/toolchain/ninja.exe"
 .\scripts\sync_webrtc.ps1
+# Delete build\windows-x64-release if generated with the old Visual Studio generator.
 cmake --preset windows-x64-release
 cmake --build --preset windows-x64-release
 ctest --preset windows-x64-release
@@ -40,9 +41,12 @@ ctest --preset windows-x64-release
 
 | Platform | Pinned Release (`shiguredo/webrtc-build`) | Rationale & Notes |
 |---|---|---|
-| macOS (`arm64`) | `m157.8103.4.0` | Latest verified Apple Silicon VideoToolbox / CoreAudio build (`libwebrtc.a`, release mode `RTC_DCHECK_IS_ON=0`). |
+| macOS (`arm64`) | `m161.8219.0.0` | M161 candidate; validate VideoToolbox and CoreAudio on Apple Silicon. |
 | Linux (`x86_64`) | `m157.8103.4.0` | Ubuntu 22.04 libstdc++/libc++ prebuilt static archive. |
-| Windows (`x64`) | `m155.8059.1.0` | Pinned for Windows MSVC `/MT` STL & `IceCandidate`/`CreatePeerConnectionFactory` symbol compatibility with VS 2022 (`17.x`) + Windows SDK `10.0.26100.0`. |
+| Windows (`x64`) | `m161.8219.0.0` | Requires matching `clang-cl` + Chromium libc++ headers and static CRT (`/MT`); MSVC STL is not compatible. |
+
+### Windows M161 Toolchain Requirements
+Use the matching Chromium libc++ headers (the directory must contain `__config_site`) and a compatible `clang-cl`. The Windows preset uses Ninja and requires `ROCC_WEBRTC_CLANG_CL`, `ROCC_WEBRTC_LIBCXX_INCLUDE_DIR`, and `ROCC_NINJA`. Delete the build directory when switching generators.
 
 ### Sanitizer Builds (macOS / Linux)
 Use `-DROCC_SANITIZER_MODE` on non-MSVC targets:

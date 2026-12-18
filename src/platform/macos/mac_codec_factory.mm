@@ -223,9 +223,9 @@ bool CreateMacPeerConnectionFactory(RoccNativeFactory* out_factory,
         }
         out_factory->factory = objcFactory.nativeFactory;
         out_factory->objc_factory = (__bridge_retained void*)objcFactory;
-        out_factory->worker_thread_raw = objcFactory.workerThread;
+        out_factory->worker_thread_raw = objcFactory.networkThread;
         if (auto* net = objcFactory.networkThread) net->BlockingCall([] {});
-        if (auto* wrk = objcFactory.workerThread) wrk->BlockingCall([] {});
+        // M160+ no longer exposes a dedicated worker thread; ADM operations use networkThread.
         if (auto* sig = objcFactory.signalingThread) sig->BlockingCall([] {});
         return true;
     }
