@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +15,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef __APPLE__
@@ -78,7 +81,9 @@ using Clock = std::chrono::steady_clock;
 
 struct BenchStats {
     double mean_us{0.0};
+    double p50_us{0.0};
     double p95_us{0.0};
+    double p99_us{0.0};
     double allocs_per_op{0.0};
     double bytes_per_op{0.0};
 };
@@ -100,8 +105,14 @@ BenchStats ComputeStats(std::vector<double>& samples,
     std::sort(samples.begin(), samples.end());
     const double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
     out.mean_us = sum / static_cast<double>(samples.size());
-    const size_t p95_idx = (std::min)(samples.size() - 1, (samples.size() * 95) / 100);
-    out.p95_us = samples[p95_idx];
+    const auto percentile = [&samples](double p) {
+        const size_t rank = static_cast<size_t>(std::ceil(p * static_cast<double>(samples.size())));
+        const size_t index = (std::min)(samples.size() - 1, rank == 0 ? 0 : rank - 1);
+        return samples[index];
+    };
+    out.p50_us = percentile(0.50);
+    out.p95_us = percentile(0.95);
+    out.p99_us = percentile(0.99);
     out.allocs_per_op = static_cast<double>(alloc_calls) / static_cast<double>(ops);
     out.bytes_per_op = static_cast<double>(alloc_bytes) / static_cast<double>(ops);
     return out;
@@ -122,7 +133,9 @@ VideoFrame MakePatternFrame(PixelFormat fmt, int width, int height) {
 void PrintRow(const std::string& label, const BenchStats& s) {
     std::cout << std::left << std::setw(42) << label
               << " mean=" << std::right << std::setw(8) << std::fixed << std::setprecision(1) << s.mean_us << " us"
+              << "  p50=" << std::setw(8) << std::fixed << std::setprecision(1) << s.p50_us << " us"
               << "  p95=" << std::setw(8) << std::fixed << std::setprecision(1) << s.p95_us << " us"
+              << "  p99=" << std::setw(8) << std::fixed << std::setprecision(1) << s.p99_us << " us"
               << "  allocs=" << std::setw(5) << std::fixed << std::setprecision(1) << s.allocs_per_op
               << "  bytes=" << std::setw(10) << std::fixed << std::setprecision(0) << s.bytes_per_op
               << "\n";
@@ -594,13 +607,19 @@ double GetProcessCpuSeconds() {
     return 0.0;
 }
 
+std::string NormalizeCodecName(std::string name);
+bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceiver,
+                               const std::string& codec_name,
+                               const char* label);
+
 void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                                     int console_w,
                                     int console_h,
                                     int console_fps,
                                     int call_w,
                                     int call_h,
-                                    int duration_ms) {
+                                    int duration_ms,
+                                    const std::string& codec_name) {
     struct BenchObs final : public PeerConnectionObserver {
         std::weak_ptr<PeerConnection> remote;
         std::shared_ptr<NullSink> vsink;
@@ -706,7 +725,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         (void)c.tx->CreateDataChannel("km");
         c.vsender = c.tx->AddTrack(console_track, {"rocc_console_stream"}).value();
         for (const auto& tx : c.tx->GetTransceivers()) {
-            if (tx && tx->Kind() == MediaKind::Video) (void)tx->SetCodecPreferences({"H264"});
+            (void)ApplyVideoCodecPreference(tx, codec_name, "console sender");
         }
         RtpEncodingConfig c_enc;
         c_enc.max_bitrate_bps = (i == 1) ? 500'000 : 4'000'000;
@@ -727,7 +746,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         a.vsender = a.tx->AddTrack(call_vtrack, {"rocc_call_stream"}).value();
         (void)a.tx->AddTrack(call_atrack, {"rocc_call_stream"});
         for (const auto& tx : a.tx->GetTransceivers()) {
-            if (tx && tx->Kind() == MediaKind::Video) (void)tx->SetCodecPreferences({"H264"});
+            (void)ApplyVideoCodecPreference(tx, codec_name, "call sender");
         }
         RtpEncodingConfig a_enc;
         a_enc.max_bitrate_bps = 1'500'000;
@@ -804,25 +823,24 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
               << " rss=" << (rss_end / (1024 * 1024)) << "MiB"
               << " (delta=" << (static_cast<int64_t>(rss_end) - static_cast<int64_t>(rss_start)) / 1024
               << "KiB)\n";
+    std::cout << "Tick percentiles measure local six-peer source-submit loop duration, not encode/decode or end-to-end frame latency.\n";
     PrintRow("6-PC connected tick", tick_stats);
 
-    auto print_pc_diag = [](const char* label, Pair& p) {
-        // Keep promises alive if a diagnostics callback arrives after the timeout.
+    auto print_pc_diag = [&codec_name](const char* label, Pair& p) {
         auto dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
         auto df = dp->get_future();
         p.tx->GetDiagnostics([dp](const DiagnosticsSnapshot& d) { dp->set_value(d); });
-        if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return;
+        if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            std::cout << "  " << label << " sender-diagnostics=timeout\n";
+            return;
+        }
         const auto d = df.get();
-
-        // Decoder statistics belong to the receiving PeerConnection, not the sender.
         auto rx_dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
         auto rx_df = rx_dp->get_future();
         p.rx->GetDiagnostics([rx_dp](const DiagnosticsSnapshot& rx_d) { rx_dp->set_value(rx_d); });
         DiagnosticsSnapshot rx_d;
-        const bool have_rx_diag =
-            rx_df.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        const bool have_rx_diag = rx_df.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
         if (have_rx_diag) rx_d = rx_df.get();
-
         uint32_t enc_frames = 0;
         uint64_t tx_bytes = 0;
         double target_bps = 0.0;
@@ -838,17 +856,21 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
             impl = v.encoder_implementation.empty() ? "?" : v.encoder_implementation;
             hw = v.is_hardware_encoder;
         }
-
         uint32_t dec_frames = 0;
+        uint32_t dec_dropped = 0;
+        uint32_t freeze_count = 0;
         std::string decoder_impl = have_rx_diag ? "?" : "diag-timeout";
         std::string decoder_codec = "?";
+        std::string codec_match = "unknown";
         if (have_rx_diag && !rx_d.inbound_video.empty()) {
             const auto& v = rx_d.inbound_video[0];
             dec_frames = v.frames_decoded;
+            dec_dropped = v.frames_dropped;
+            freeze_count = v.freeze_count;
             decoder_impl = v.decoder_implementation.empty() ? "?" : v.decoder_implementation;
             decoder_codec = v.codec_name.empty() ? "?" : v.codec_name;
+            codec_match = NormalizeCodecName(decoder_codec) == NormalizeCodecName(codec_name) ? "yes" : "NO";
         }
-
         uint64_t audio_bytes = d.audio.bytes_sent;
         double rtt_ms = d.transport.current_rtt_ms;
         std::cout << "  " << std::left << std::setw(11) << label
@@ -861,7 +883,9 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                   << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
                   << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
                   << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
-                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec << "\n";
+                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec
+                  << " codecMatch=" << codec_match << " decDropped=" << dec_dropped
+                  << " freezes=" << freeze_count << "\n";
     };
 
     for (int i = 0; i < 3; ++i) {
@@ -879,16 +903,136 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
     }
 }
 
+
+std::string NormalizeCodecName(std::string name) {
+    const auto slash = name.find('/');
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::toupper(ch));
+    });
+    if (name == "HEVC" || name == "H.265" || name == "X265") return "H265";
+    if (name == "H.264" || name == "AVC" || name == "X264") return "H264";
+    return name;
+}
+
+bool HasVideoCodec(const std::vector<RtpCodecCapabilityInfo>& caps, const std::string& name) {
+    const std::string expected = NormalizeCodecName(name);
+    for (const auto& cap : caps) {
+        if (NormalizeCodecName(cap.mime_type) == expected ||
+            NormalizeCodecName(cap.name) == expected) return true;
+    }
+    return false;
+}
+
+bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceiver,
+                               const std::string& codec_name,
+                               const char* label) {
+    if (!transceiver || transceiver->Kind() != MediaKind::Video) return true;
+    const Error err = transceiver->SetCodecPreferences({codec_name});
+    if (!err.ok()) {
+        std::cerr << "[CodecPreference] " << label << " codec=" << codec_name
+                  << " failed: " << err.message << "\n";
+        return false;
+    }
+    return true;
+}
+
+struct MatrixCase { const char* label; int width; int height; int fps; };
+
+void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats) {
+    const auto send_caps = client.GetSenderCapabilities(MediaKind::Video);
+    const auto recv_caps = client.GetReceiverCapabilities(MediaKind::Video);
+    if (!send_caps.ok() || !recv_caps.ok()) {
+        std::cerr << "[Matrix] Could not query sender/receiver video capabilities.\n";
+        return;
+    }
+    const auto hw = client.GetHardwareCodecSupport();
+#if defined(_WIN32) && defined(_M_X64)
+    const char* platform = "Windows x64";
+#elif defined(_WIN32) && defined(_M_ARM64)
+    const char* platform = "Windows ARM64";
+#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    const char* platform = "macOS ARM64";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    const char* platform = "macOS x64";
+#else
+    const char* platform = "Unsupported/unknown platform architecture";
+#endif
+    const unsigned int logical_cpu_count = std::thread::hardware_concurrency();
+    const std::string adapter_name = hw.ok() && !hw.value().adapter_name.empty()
+        ? hw.value().adapter_name
+        : "unknown";
+    std::cout << "\n=== Codec Qualification Matrix ===\n"
+              << "platform=" << platform
+              << " logicalCpuCount=" << logical_cpu_count
+              << " adapter=" << adapter_name
+              << " durationMs=" << duration_ms
+              << " repeatCount=" << repeats << "\n";
+
+    const std::vector<std::string> codecs = {"H264", "H265", "VP8", "VP9", "AV1"};
+    const std::vector<MatrixCase> cases = {
+        {"720p30", 1280, 720, 30}, {"1080p30", 1920, 1080, 30},
+        {"1080p60", 1920, 1080, 60}, {"1440p60", 2560, 1440, 60},
+        {"4K30", 3840, 2160, 30}, {"4K60", 3840, 2160, 60},
+    };
+    for (const auto& codec : codecs) {
+        const bool tx = HasVideoCodec(send_caps.value(), codec);
+        const bool rx = HasVideoCodec(recv_caps.value(), codec);
+        if (!tx || !rx) {
+            std::cout << "[UNSUPPORTED] codec=" << codec << " sender=" << (tx ? "yes" : "no")
+                      << " receiver=" << (rx ? "yes" : "no") << "\n";
+            continue;
+        }
+        for (const auto& test : cases) {
+            for (int repeat = 1; repeat <= repeats; ++repeat) {
+                std::cout << "\n[RUN] codec=" << codec << " case=" << test.label
+                          << " repeat=" << repeat << "/" << repeats
+                          << " durationMs=" << duration_ms << "\n";
+                RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
+                                               640, 480, duration_ms, codec);
+            }
+        }
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    bool run_matrix = false;
+    int matrix_duration_ms = 1500;
+    int matrix_repeats = 3;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--matrix") run_matrix = true;
+        else if (arg == "--duration-ms" && i + 1 < argc)
+            matrix_duration_ms = std::max(100, std::atoi(argv[++i]));
+        else if (arg == "--repeats" && i + 1 < argc)
+            matrix_repeats = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: rocc_media_benchmark [--matrix] [--duration-ms N] [--repeats N]\n"
+                      << "  --matrix       Run supported codec x resolution x FPS connected matrix\n"
+                      << "  --duration-ms  Duration per matrix combination (default 1500)\n"
+                      << "  --repeats      Repetitions per combination (default 3)\n";
+            return 0;
+        } else {
+            std::cerr << "Unknown argument: " << arg << "\n";
+            return 2;
+        }
+    }
     WebRtcClientConfig cfg;
     cfg.log.min_level = LogLevel::None;
+    cfg.prefer_hardware_codecs = true;
     auto client = WebRtcClient::Create(cfg);
     auto init_err = client->Initialize();
     if (!init_err.ok()) {
         std::cerr << "Init failed: " << init_err.message << "\n";
         return 1;
+    }
+
+    if (run_matrix) {
+        RunCodecBenchmarkMatrix(*client, matrix_duration_ms, matrix_repeats);
+        client->Shutdown();
+        return 0;
     }
 
     std::cout << "=== ROCC Native WebRTC Media Pipeline Benchmark ===\n";
@@ -949,8 +1093,8 @@ int main() {
     std::cout << "\n-- 6-PC Source Submit Only (no remote ICE transport) --\n";
     PrintRow("6-PC submit (console+call+audio)", RunSixPcRoccFanoutBenchmark(*client, 1920, 1080, 640, 480, 5, 40));
 
-    std::cout << "\n-- 6-PC Connected ROCC Transport (3 Console 1080p@30 [PC1=500kbps] + 3 Call 480p+Audio + DC) --\n";
-    RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500);
+    std::cout << "\n-- 6-PC Connected ROCC Transport (3 Console 1080p@30 + 3 Call 480p+Audio + DC) --\n";
+    RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500, "H264");
 
     client->Shutdown();
     return 0;
