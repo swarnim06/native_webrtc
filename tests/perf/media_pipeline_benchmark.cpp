@@ -845,6 +845,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         const bool have_rx_diag = rx_df.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
         if (have_rx_diag) rx_d = rx_df.get();
         uint32_t enc_frames = 0;
+        double encode_time_sec = 0.0;
         uint64_t tx_bytes = 0;
         double target_bps = 0.0;
         double fps = 0.0;
@@ -853,6 +854,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         if (!d.outbound_video.empty()) {
             const auto& v = d.outbound_video[0];
             enc_frames = v.frames_encoded;
+            encode_time_sec = v.total_encode_time_sec;
             tx_bytes = v.bytes_sent;
             target_bps = v.target_bitrate_bps;
             fps = v.frames_per_second;
@@ -860,6 +862,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
             hw = v.is_hardware_encoder;
         }
         uint32_t dec_frames = 0;
+        double decode_time_sec = 0.0;
         uint32_t dec_dropped = 0;
         uint32_t freeze_count = 0;
         std::string decoder_impl = have_rx_diag ? "?" : "diag-timeout";
@@ -868,12 +871,17 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         if (have_rx_diag && !rx_d.inbound_video.empty()) {
             const auto& v = rx_d.inbound_video[0];
             dec_frames = v.frames_decoded;
+            decode_time_sec = v.total_decode_time_sec;
             dec_dropped = v.frames_dropped;
             freeze_count = v.freeze_count;
             decoder_impl = v.decoder_implementation.empty() ? "?" : v.decoder_implementation;
             decoder_codec = v.codec_name.empty() ? "?" : v.codec_name;
             codec_match = NormalizeCodecName(decoder_codec) == NormalizeCodecName(codec_name) ? "yes" : "NO";
         }
+        const double encode_avg_ms = enc_frames > 0
+            ? (encode_time_sec * 1000.0) / static_cast<double>(enc_frames) : 0.0;
+        const double decode_avg_ms = dec_frames > 0
+            ? (decode_time_sec * 1000.0) / static_cast<double>(dec_frames) : 0.0;
         uint64_t audio_bytes = d.audio.bytes_sent;
         double rtt_ms = d.transport.current_rtt_ms;
         std::cout << "  " << std::left << std::setw(11) << label
@@ -885,6 +893,8 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                   << " audB=" << std::setw(6) << audio_bytes
                   << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
                   << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
+                  << " encAvgMs=" << std::setprecision(3) << encode_avg_ms
+                  << " decAvgMs=" << decode_avg_ms
                   << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
                   << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec
                   << " codecMatch=" << codec_match << " decDropped=" << dec_dropped
