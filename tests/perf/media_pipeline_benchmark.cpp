@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -78,7 +80,9 @@ using Clock = std::chrono::steady_clock;
 
 struct BenchStats {
     double mean_us{0.0};
+    double p50_us{0.0};
     double p95_us{0.0};
+    double p99_us{0.0};
     double allocs_per_op{0.0};
     double bytes_per_op{0.0};
 };
@@ -100,8 +104,14 @@ BenchStats ComputeStats(std::vector<double>& samples,
     std::sort(samples.begin(), samples.end());
     const double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
     out.mean_us = sum / static_cast<double>(samples.size());
-    const size_t p95_idx = (std::min)(samples.size() - 1, (samples.size() * 95) / 100);
-    out.p95_us = samples[p95_idx];
+    const auto percentile = [&samples](double p) {
+        const size_t rank = static_cast<size_t>(std::ceil(p * static_cast<double>(samples.size())));
+        const size_t index = (std::min)(samples.size() - 1, rank == 0 ? 0 : rank - 1);
+        return samples[index];
+    };
+    out.p50_us = percentile(0.50);
+    out.p95_us = percentile(0.95);
+    out.p99_us = percentile(0.99);
     out.allocs_per_op = static_cast<double>(alloc_calls) / static_cast<double>(ops);
     out.bytes_per_op = static_cast<double>(alloc_bytes) / static_cast<double>(ops);
     return out;
@@ -122,7 +132,9 @@ VideoFrame MakePatternFrame(PixelFormat fmt, int width, int height) {
 void PrintRow(const std::string& label, const BenchStats& s) {
     std::cout << std::left << std::setw(42) << label
               << " mean=" << std::right << std::setw(8) << std::fixed << std::setprecision(1) << s.mean_us << " us"
+              << "  p50=" << std::setw(8) << std::fixed << std::setprecision(1) << s.p50_us << " us"
               << "  p95=" << std::setw(8) << std::fixed << std::setprecision(1) << s.p95_us << " us"
+              << "  p99=" << std::setw(8) << std::fixed << std::setprecision(1) << s.p99_us << " us"
               << "  allocs=" << std::setw(5) << std::fixed << std::setprecision(1) << s.allocs_per_op
               << "  bytes=" << std::setw(10) << std::fixed << std::setprecision(0) << s.bytes_per_op
               << "\n";
@@ -707,7 +719,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         (void)c.tx->CreateDataChannel("km");
         c.vsender = c.tx->AddTrack(console_track, {"rocc_console_stream"}).value();
         for (const auto& tx : c.tx->GetTransceivers()) {
-            if (tx && tx->Kind() == MediaKind::Video) (void)tx->SetCodecPreferences({codec_name});
+            (void)ApplyVideoCodecPreference(tx, codec_name, "console sender");
         }
         RtpEncodingConfig c_enc;
         c_enc.max_bitrate_bps = (i == 1) ? 500'000 : 4'000'000;
@@ -728,7 +740,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         a.vsender = a.tx->AddTrack(call_vtrack, {"rocc_call_stream"}).value();
         (void)a.tx->AddTrack(call_atrack, {"rocc_call_stream"});
         for (const auto& tx : a.tx->GetTransceivers()) {
-            if (tx && tx->Kind() == MediaKind::Video) (void)tx->SetCodecPreferences({codec_name});
+            (void)ApplyVideoCodecPreference(tx, codec_name, "call sender");
         }
         RtpEncodingConfig a_enc;
         a_enc.max_bitrate_bps = 1'500'000;
@@ -805,9 +817,10 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
               << " rss=" << (rss_end / (1024 * 1024)) << "MiB"
               << " (delta=" << (static_cast<int64_t>(rss_end) - static_cast<int64_t>(rss_start)) / 1024
               << "KiB)\n";
+    std::cout << "Tick percentiles measure local six-peer source-submit loop duration, not encode/decode or end-to-end frame latency.\n";
     PrintRow("6-PC connected tick", tick_stats);
 
-    auto print_pc_diag = [](const char* label, Pair& p) {
+    auto print_pc_diag = [&codec_name](const char* label, Pair& p) {
         auto dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
         auto df = dp->get_future();
         p.tx->GetDiagnostics([dp](const DiagnosticsSnapshot& d) { dp->set_value(d); });
@@ -838,13 +851,19 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
             hw = v.is_hardware_encoder;
         }
         uint32_t dec_frames = 0;
+        uint32_t dec_dropped = 0;
+        uint32_t freeze_count = 0;
         std::string decoder_impl = have_rx_diag ? "?" : "diag-timeout";
         std::string decoder_codec = "?";
+        std::string codec_match = "unknown";
         if (have_rx_diag && !rx_d.inbound_video.empty()) {
             const auto& v = rx_d.inbound_video[0];
             dec_frames = v.frames_decoded;
+            dec_dropped = v.frames_dropped;
+            freeze_count = v.freeze_count;
             decoder_impl = v.decoder_implementation.empty() ? "?" : v.decoder_implementation;
             decoder_codec = v.codec_name.empty() ? "?" : v.codec_name;
+            codec_match = NormalizeCodecName(decoder_codec) == NormalizeCodecName(codec_name) ? "yes" : "NO";
         }
         uint64_t audio_bytes = d.audio.bytes_sent;
         double rtt_ms = d.transport.current_rtt_ms;
@@ -858,7 +877,9 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                   << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
                   << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
                   << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
-                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec << "\n";
+                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec
+                  << " codecMatch=" << codec_match << " decDropped=" << dec_dropped
+                  << " freezes=" << freeze_count << "\n";
     };
 
     for (int i = 0; i < 3; ++i) {
@@ -877,12 +898,37 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
 }
 
 
+std::string NormalizeCodecName(std::string name) {
+    const auto slash = name.find('/');
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::toupper(ch));
+    });
+    if (name == "HEVC" || name == "H.265" || name == "X265") return "H265";
+    if (name == "H.264" || name == "AVC" || name == "X264") return "H264";
+    return name;
+}
+
 bool HasVideoCodec(const std::vector<RtpCodecCapabilityInfo>& caps, const std::string& name) {
+    const std::string expected = NormalizeCodecName(name);
     for (const auto& cap : caps) {
-        if (cap.mime_type.rfind("video/", 0) == 0 &&
-            (cap.name == name || cap.mime_type.substr(6) == name)) return true;
+        if (NormalizeCodecName(cap.mime_type) == expected ||
+            NormalizeCodecName(cap.name) == expected) return true;
     }
     return false;
+}
+
+bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceiver,
+                               const std::string& codec_name,
+                               const char* label) {
+    if (!transceiver || transceiver->Kind() != MediaKind::Video) return true;
+    const Error err = transceiver->SetCodecPreferences({codec_name});
+    if (!err.ok()) {
+        std::cerr << "[CodecPreference] " << label << " codec=" << codec_name
+                  << " failed: " << err.message << "\n";
+        return false;
+    }
+    return true;
 }
 
 struct MatrixCase { const char* label; int width; int height; int fps; };
@@ -948,7 +994,7 @@ int main(int argc, char* argv[]) {
         else if (arg == "--repeats" && i + 1 < argc)
             matrix_repeats = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: media_pipeline_benchmark [--matrix] [--duration-ms N] [--repeats N]\n"
+            std::cout << "Usage: rocc_media_benchmark [--matrix] [--duration-ms N] [--repeats N]\n"
                       << "  --matrix       Run supported codec x resolution x FPS connected matrix\n"
                       << "  --duration-ms  Duration per matrix combination (default 1500)\n"
                       << "  --repeats      Repetitions per combination (default 3)\n";
