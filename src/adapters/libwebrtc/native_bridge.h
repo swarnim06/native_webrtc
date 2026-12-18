@@ -130,6 +130,7 @@ struct NativeInboundVideoStats {
     double total_freezes_duration_sec{0.0};
     const char* decoder_implementation{nullptr};
     const char* codec_name{nullptr};
+    double total_decode_time_sec{0.0};
 };
 
 struct NativeDataChannelStatsEntry {
