@@ -608,6 +608,8 @@ double GetProcessCpuSeconds() {
 }
 
 std::string NormalizeCodecName(std::string name);
+std::string ResolveVideoCodecName(const std::vector<RtpCodecCapabilityInfo>& caps,
+                                  const std::string& requested_name);
 bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceiver,
                                const std::string& codec_name,
                                const char* label);
@@ -619,7 +621,8 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                                     int call_w,
                                     int call_h,
                                     int duration_ms,
-                                    const std::string& codec_name) {
+                                    const std::string& codec_name,
+                                    const std::string& codec_preference_name) {
     struct BenchObs final : public PeerConnectionObserver {
         std::weak_ptr<PeerConnection> remote;
         std::shared_ptr<NullSink> vsink;
@@ -725,7 +728,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         (void)c.tx->CreateDataChannel("km");
         c.vsender = c.tx->AddTrack(console_track, {"rocc_console_stream"}).value();
         for (const auto& tx : c.tx->GetTransceivers()) {
-            (void)ApplyVideoCodecPreference(tx, codec_name, "console sender");
+            (void)ApplyVideoCodecPreference(tx, codec_preference_name, "console sender");
         }
         RtpEncodingConfig c_enc;
         c_enc.max_bitrate_bps = (i == 1) ? 500'000 : 4'000'000;
@@ -746,7 +749,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         a.vsender = a.tx->AddTrack(call_vtrack, {"rocc_call_stream"}).value();
         (void)a.tx->AddTrack(call_atrack, {"rocc_call_stream"});
         for (const auto& tx : a.tx->GetTransceivers()) {
-            (void)ApplyVideoCodecPreference(tx, codec_name, "call sender");
+            (void)ApplyVideoCodecPreference(tx, codec_preference_name, "call sender");
         }
         RtpEncodingConfig a_enc;
         a_enc.max_bitrate_bps = 1'500'000;
@@ -915,6 +918,19 @@ std::string NormalizeCodecName(std::string name) {
     return name;
 }
 
+std::string ResolveVideoCodecName(const std::vector<RtpCodecCapabilityInfo>& caps,
+                                  const std::string& requested_name) {
+    const std::string expected = NormalizeCodecName(requested_name);
+    for (const auto& cap : caps) {
+        if (NormalizeCodecName(cap.name) == expected && !cap.name.empty()) return cap.name;
+        if (NormalizeCodecName(cap.mime_type) == expected) {
+            const auto slash = cap.mime_type.find('/');
+            return slash == std::string::npos ? cap.mime_type : cap.mime_type.substr(slash + 1);
+        }
+    }
+    return requested_name;
+}
+
 bool HasVideoCodec(const std::vector<RtpCodecCapabilityInfo>& caps, const std::string& name) {
     const std::string expected = NormalizeCodecName(name);
     for (const auto& cap : caps) {
@@ -997,8 +1013,9 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
                 std::cout << "\n[RUN] codec=" << codec << " case=" << test.label
                           << " repeat=" << repeat << "/" << repeats
                           << " durationMs=" << duration_ms << "\n";
+                const std::string codec_preference_name = ResolveVideoCodecName(send_caps.value(), codec);
                 RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
-                                               640, 480, duration_ms, codec);
+                                               640, 480, duration_ms, codec, codec_preference_name);
             }
         }
     }
@@ -1115,7 +1132,7 @@ int main(int argc, char* argv[]) {
     PrintRow("6-PC submit (console+call+audio)", RunSixPcRoccFanoutBenchmark(*client, 1920, 1080, 640, 480, 5, 40));
 
     std::cout << "\n-- 6-PC Connected ROCC Transport (3 Console 1080p@30 + 3 Call 480p+Audio + DC) --\n";
-    RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500, "H264");
+    RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500, "H264", "H264");
 
     client->Shutdown();
     return 0;
