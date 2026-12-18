@@ -878,6 +878,8 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
             decoder_codec = v.codec_name.empty() ? "?" : v.codec_name;
             codec_match = NormalizeCodecName(decoder_codec) == NormalizeCodecName(codec_name) ? "yes" : "NO";
         }
+        // RTCStats encode/decode time values are cumulative seconds. Dividing by
+        // completed frames yields mean codec processing time, not frame latency.
         const double encode_avg_ms = enc_frames > 0
             ? (encode_time_sec * 1000.0) / static_cast<double>(enc_frames) : 0.0;
         const double decode_avg_ms = dec_frames > 0
