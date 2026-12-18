@@ -472,7 +472,7 @@ std::vector<MftCandidate> EnumerateMftCandidates(MfCodecKind kind, bool is_encod
             category,
             desc.subtype,
             is_input_compressed,
-            MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             /*is_hardware=*/false,
             desc,
             candidates);
