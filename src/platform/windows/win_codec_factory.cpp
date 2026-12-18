@@ -1948,6 +1948,12 @@ private:
                             matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                             D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
                             &d3d_device_, &feature_level, nullptr)) && d3d_device_) {
+                        // The decoded texture may be consumed/read back on WebRTC
+                        // worker threads different from the MFT output thread.
+                        ComPtr<ID3D10Multithread> multithread;
+                        if (SUCCEEDED(d3d_device_.As(&multithread)) && multithread) {
+                            multithread->SetMultithreadProtected(TRUE);
+                        }
                         UINT reset_token = 0;
                         if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_ &&
                             SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token)) &&
