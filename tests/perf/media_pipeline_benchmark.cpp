@@ -15,6 +15,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef __APPLE__
@@ -946,16 +947,25 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats)
         return;
     }
     const auto hw = client.GetHardwareCodecSupport();
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(_M_X64)
     const char* platform = "Windows x64";
-#elif defined(__APPLE__)
-    const char* platform = "macOS ARM64 (build target)";
+#elif defined(_WIN32) && defined(_M_ARM64)
+    const char* platform = "Windows ARM64";
+#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    const char* platform = "macOS ARM64";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    const char* platform = "macOS x64";
 #else
-    const char* platform = "Unsupported platform";
+    const char* platform = "Unsupported/unknown platform architecture";
 #endif
+    const unsigned int logical_cpu_count = std::thread::hardware_concurrency();
+    const std::string adapter_name = hw.ok() && !hw.value().adapter_name.empty()
+        ? hw.value().adapter_name
+        : "unknown";
     std::cout << "\n=== Codec Qualification Matrix ===\n"
               << "platform=" << platform
-              << " adapter=" << (hw.ok() ? hw.value().adapter_name : "unknown")
+              << " logicalCpuCount=" << logical_cpu_count
+              << " adapter=" << adapter_name
               << " durationMs=" << duration_ms
               << " repeatCount=" << repeats << "\n";
 
