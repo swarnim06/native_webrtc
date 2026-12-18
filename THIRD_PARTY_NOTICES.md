@@ -2,7 +2,7 @@
 
 This repository (`rocc-webrtc-sdk` and companion examples) links or consumes the following third-party software components:
 
-1. **Google `libwebrtc` (`M157.8103.4.0` on macOS/Linux; `M155.8059.1.0` on Windows x64 via `shiguredo/webrtc-build`)**
+1. **Google `libwebrtc` (`M161.8219.0.0` on macOS arm64/Windows x64; `M157.8103.4.0` on Linux x64 via `shiguredo/webrtc-build`)**
    - License: BSD-3-Clause (plus embedded third-party components including Abseil Apache-2.0, BoringSSL, libyuv, Opus, libvpx, libaom, dav1d, etc.)
    - Full upstream attribution notice: [`third_party/webrtc/NOTICE`](third_party/webrtc/NOTICE) (packaged into `share/doc/rocc-webrtc-sdk/webrtc-NOTICE` when installed).
 
