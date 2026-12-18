@@ -453,16 +453,31 @@ std::vector<MftCandidate> EnumerateMftCandidates(MfCodecKind kind, bool is_encod
     const GUID& category = is_encoder ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_VIDEO_DECODER;
     const bool is_input_compressed = !is_encoder;
     if (prefer_hw) {
+        // Hardware MFTs are their own enumeration category. Do not combine
+        // MFT_ENUM_FLAG_HARDWARE with MFT_ENUM_FLAG_ASYNCMFT: the latter also
+        // selects asynchronous software transforms, which must not be reported
+        // as hardware accelerated.
         AppendMftCandidates(
             category,
             desc.subtype,
             is_input_compressed,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
             /*is_hardware=*/true,
             desc,
             candidates);
     }
     if (!desc.hw_only) {
+        // Enumerate asynchronous software MFTs separately from hardware MFTs.
+        AppendMftCandidates(
+            category,
+            desc.subtype,
+            is_input_compressed,
+            MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            /*is_hardware=*/false,
+            desc,
+            candidates);
+
+        // Synchronous software MFTs (including process-local registrations).
         AppendMftCandidates(
             category,
             desc.subtype,
