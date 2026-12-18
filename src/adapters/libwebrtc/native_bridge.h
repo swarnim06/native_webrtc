@@ -110,6 +110,7 @@ struct NativeOutboundVideoStats {
     const char* quality_limitation_reason{nullptr};
     uint64_t packets_lost{0};
     double target_bitrate_bps{0.0};
+    double total_encode_time_sec{0.0};
 };
 
 struct NativeInboundVideoStats {
@@ -129,6 +130,7 @@ struct NativeInboundVideoStats {
     double total_freezes_duration_sec{0.0};
     const char* decoder_implementation{nullptr};
     const char* codec_name{nullptr};
+    double total_decode_time_sec{0.0};
 };
 
 struct NativeDataChannelStatsEntry {
