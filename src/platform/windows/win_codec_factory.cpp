@@ -2288,7 +2288,7 @@ private:
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
     bool d3d_manager_set_{false};
-    bool native_output_active_{false};
+    std::atomic<bool> native_output_active_{false};
 };
 
 class WinHardwareVideoEncoderFactory final : public ::webrtc::VideoEncoderFactory {
