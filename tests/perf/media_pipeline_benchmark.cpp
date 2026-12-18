@@ -1014,8 +1014,30 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
                           << " repeat=" << repeat << "/" << repeats
                           << " durationMs=" << duration_ms << "\n";
                 const std::string codec_preference_name = ResolveVideoCodecName(send_caps.value(), codec);
+                // Process CPU/RSS are sampled around the complete connected case.
+                // This interval includes peer creation and SDP/ICE setup as well as
+                // media flow; it is not a steady-state-only utilization measurement.
+                const double cpu_start_sec = GetProcessCpuSeconds();
+                const uint64_t rss_start_bytes = GetProcessRssBytes();
+                const auto wall_start = Clock::now();
                 RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
                                                640, 480, duration_ms, codec, codec_preference_name);
+                const auto wall_end = Clock::now();
+                const double cpu_end_sec = GetProcessCpuSeconds();
+                const uint64_t rss_end_bytes = GetProcessRssBytes();
+                const double wall_sec = std::chrono::duration<double>(wall_end - wall_start).count();
+                const double cpu_cores = wall_sec > 0.0
+                    ? (cpu_end_sec - cpu_start_sec) / wall_sec
+                    : 0.0;
+                const double rss_start_mb = static_cast<double>(rss_start_bytes) / (1024.0 * 1024.0);
+                const double rss_end_mb = static_cast<double>(rss_end_bytes) / (1024.0 * 1024.0);
+                std::cout << "[PROCESS] caseWallMs=" << std::fixed << std::setprecision(1)
+                          << wall_sec * 1000.0
+                          << " cpuCores=" << cpu_cores
+                          << " rssStartMB=" << rss_start_mb
+                          << " rssEndMB=" << rss_end_mb
+                          << " rssDeltaMB=" << (rss_end_mb - rss_start_mb)
+                          << " (includes peer/SDP/ICE setup)\\n";
             }
         }
     }
