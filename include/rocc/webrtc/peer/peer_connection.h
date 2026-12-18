@@ -54,6 +54,8 @@ struct OutboundVideoTrackStats {
     std::string quality_limitation_reason;
     uint64_t packets_lost{0};
     double target_bitrate_bps{0.0};
+    // Cumulative libwebrtc RTCStats time in seconds for all encoded frames.
+    double total_encode_time_sec{0.0};
 };
 
 struct InboundVideoTrackStats {
