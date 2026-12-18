@@ -887,7 +887,7 @@ bool HasVideoCodec(const std::vector<RtpCodecCapabilityInfo>& caps, const std::s
 
 struct MatrixCase { const char* label; int width; int height; int fps; };
 
-void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
+void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats) {
     const auto send_caps = client.GetSenderCapabilities(MediaKind::Video);
     const auto recv_caps = client.GetReceiverCapabilities(MediaKind::Video);
     if (!send_caps.ok() || !recv_caps.ok()) {
@@ -906,7 +906,7 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
               << "platform=" << platform
               << " adapter=" << (hw.ok() ? hw.value().adapter_name : "unknown")
               << " durationMs=" << duration_ms
-              << " repeatCount=1 (run at least 3 times for qualification)\n";
+              << " repeatCount=" << repeats << "\n";
 
     const std::vector<std::string> codecs = {"H264", "H265", "VP8", "VP9", "AV1"};
     const std::vector<MatrixCase> cases = {
@@ -923,10 +923,13 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
             continue;
         }
         for (const auto& test : cases) {
-            std::cout << "\n[RUN] codec=" << codec << " case=" << test.label
-                      << " durationMs=" << duration_ms << "\n";
-            RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
-                                           640, 480, duration_ms, codec);
+            for (int repeat = 1; repeat <= repeats; ++repeat) {
+                std::cout << "\n[RUN] codec=" << codec << " case=" << test.label
+                          << " repeat=" << repeat << "/" << repeats
+                          << " durationMs=" << duration_ms << "\n";
+                RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
+                                               640, 480, duration_ms, codec);
+            }
         }
     }
 }
@@ -936,15 +939,19 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
 int main(int argc, char* argv[]) {
     bool run_matrix = false;
     int matrix_duration_ms = 1500;
+    int matrix_repeats = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--matrix") run_matrix = true;
         else if (arg == "--duration-ms" && i + 1 < argc)
             matrix_duration_ms = std::max(100, std::atoi(argv[++i]));
+        else if (arg == "--repeats" && i + 1 < argc)
+            matrix_repeats = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: media_pipeline_benchmark [--matrix] [--duration-ms N]\n"
+            std::cout << "Usage: media_pipeline_benchmark [--matrix] [--duration-ms N] [--repeats N]\n"
                       << "  --matrix       Run supported codec x resolution x FPS connected matrix\n"
-                      << "  --duration-ms  Duration per matrix combination (default 1500)\n";
+                      << "  --duration-ms  Duration per matrix combination (default 1500)\n"
+                      << "  --repeats      Repetitions per combination (default 3)\n";
             return 0;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
@@ -962,7 +969,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (run_matrix) {
-        RunCodecBenchmarkMatrix(*client, matrix_duration_ms);
+        RunCodecBenchmarkMatrix(*client, matrix_duration_ms, matrix_repeats);
         client->Shutdown();
         return 0;
     }
