@@ -80,9 +80,12 @@
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       },
-      "architecture": {
-        "value": "x64",
-        "strategy": "set"
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "$env{ROCC_WEBRTC_CLANG_CL}",
+        "CMAKE_MAKE_PROGRAM": "$env{ROCC_NINJA}",
+        "ROCC_WEBRTC_LIBCXX_INCLUDE_DIR": "$env{ROCC_WEBRTC_LIBCXX_INCLUDE_DIR}",
+        "CMAKE_BUILD_TYPE": "Release"
       }
     }
   ],
@@ -105,31 +108,37 @@
     },
     {
       "name": "windows-x64-release",
-      "configurePreset": "windows-x64-release",
-      "configuration": "Release"
+      "configurePreset": "windows-x64-release"
     }
   ],
   "testPresets": [
     {
       "name": "macos-release",
       "configurePreset": "macos-release",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     },
     {
       "name": "macos-debug",
       "configurePreset": "macos-debug",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     },
     {
       "name": "linux-x64-release",
       "configurePreset": "linux-x64-release",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     },
     {
       "name": "windows-x64-release",
       "configurePreset": "windows-x64-release",
-      "configuration": "Release",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

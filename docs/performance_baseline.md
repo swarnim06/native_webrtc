@@ -1,6 +1,6 @@
 # Performance Baseline & Benchmarking (`rocc-webrtc-sdk`)
 
-This document records reproducible benchmark and soak verification methodologies and measured baseline data on currently tested configurations.
+This document records historical benchmark and soak data captured before the M161 migration. The measurements below are not M161 results: macOS data used M157.8103.4.0 and Windows data used M155.8059.1.0. Re-run the same matrix on M161 before comparing performance.
 
 ## 1. Benchmark & Soak Commands
 

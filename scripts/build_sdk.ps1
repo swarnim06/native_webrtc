@@ -13,6 +13,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+foreach ($required in @("ROCC_WEBRTC_CLANG_CL", "ROCC_WEBRTC_LIBCXX_INCLUDE_DIR", "ROCC_NINJA")) {
+    if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($required))) {
+        throw "Set $required to the M161-matched Windows clang-cl/libc++/Ninja toolchain before running this script."
+    }
+}
+if (-not (Test-Path $env:ROCC_WEBRTC_CLANG_CL)) { throw "ROCC_WEBRTC_CLANG_CL not found: $env:ROCC_WEBRTC_CLANG_CL" }
+if (-not (Test-Path (Join-Path $env:ROCC_WEBRTC_LIBCXX_INCLUDE_DIR "__config_site"))) { throw "Matching libc++ __config_site not found under $env:ROCC_WEBRTC_LIBCXX_INCLUDE_DIR" }
+if (-not (Test-Path $env:ROCC_NINJA)) { throw "ROCC_NINJA not found: $env:ROCC_NINJA" }
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent $scriptDir
 Set-Location $rootDir
@@ -41,7 +50,7 @@ if (-not (Get-Command "cmake" -ErrorAction SilentlyContinue)) {
 }
 
 $versionsFile = Join-Path $rootDir "third_party\webrtc\VERSIONS"
-$expectedVersion = "WEBRTC_BUILD_VERSION=155.8059.1.0"
+$expectedVersion = "WEBRTC_BUILD_VERSION=161.8219.0.0"
 $hadExpectedVersion = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^$([regex]::Escape($expectedVersion))$" -Quiet)
 
 & (Join-Path $scriptDir "sync_webrtc.ps1") -Force:$ForceWebRtcDownload

@@ -628,6 +628,8 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                               nullptr,
                               apm);
                       }) {
+            // M156+ removed the dedicated worker thread; dispatch ADM calls via networkThread.
+            f->worker_thread_raw = net_thread;
             return ::webrtc::CreatePeerConnectionFactory(
                 net_thread,
                 sig_thread,
