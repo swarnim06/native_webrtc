@@ -939,7 +939,9 @@ bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceive
 
 struct MatrixCase { const char* label; int width; int height; int fps; };
 
-void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats) {
+void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
+                             const std::string& codec_filter,
+                             const std::string& case_filter) {
     const auto send_caps = client.GetSenderCapabilities(MediaKind::Video);
     const auto recv_caps = client.GetReceiverCapabilities(MediaKind::Video);
     if (!send_caps.ok() || !recv_caps.ok()) {
@@ -967,7 +969,9 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats)
               << " logicalCpuCount=" << logical_cpu_count
               << " adapter=" << adapter_name
               << " durationMs=" << duration_ms
-              << " repeatCount=" << repeats << "\n";
+              << " repeatCount=" << repeats
+              << " codecFilter=" << (codec_filter.empty() ? "all" : codec_filter)
+              << " caseFilter=" << (case_filter.empty() ? "all" : case_filter) << "\n";
 
     const std::vector<std::string> codecs = {"H264", "H265", "VP8", "VP9", "AV1"};
     const std::vector<MatrixCase> cases = {
@@ -975,7 +979,10 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats)
         {"1080p60", 1920, 1080, 60}, {"1440p60", 2560, 1440, 60},
         {"4K30", 3840, 2160, 30}, {"4K60", 3840, 2160, 60},
     };
+    size_t executed_cases = 0;
+    const std::string normalized_codec_filter = NormalizeCodecName(codec_filter);
     for (const auto& codec : codecs) {
+        if (!normalized_codec_filter.empty() && NormalizeCodecName(codec) != normalized_codec_filter) continue;
         const bool tx = HasVideoCodec(send_caps.value(), codec);
         const bool rx = HasVideoCodec(recv_caps.value(), codec);
         if (!tx || !rx) {
@@ -984,7 +991,9 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats)
             continue;
         }
         for (const auto& test : cases) {
+            if (!case_filter.empty() && case_filter != test.label) continue;
             for (int repeat = 1; repeat <= repeats; ++repeat) {
+                ++executed_cases;
                 std::cout << "\n[RUN] codec=" << codec << " case=" << test.label
                           << " repeat=" << repeat << "/" << repeats
                           << " durationMs=" << duration_ms << "\n";
@@ -992,6 +1001,9 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats)
                                                640, 480, duration_ms, codec);
             }
         }
+    }
+    if (executed_cases == 0) {
+        std::cerr << "[ERROR] No matching supported matrix cases. Check --codec, --case, and local codec capabilities.\n";
     }
 }
 
@@ -1001,6 +1013,8 @@ int main(int argc, char* argv[]) {
     bool run_matrix = false;
     int matrix_duration_ms = 1500;
     int matrix_repeats = 3;
+    std::string matrix_codec_filter;
+    std::string matrix_case_filter;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--matrix") run_matrix = true;
@@ -1008,11 +1022,17 @@ int main(int argc, char* argv[]) {
             matrix_duration_ms = std::max(100, std::atoi(argv[++i]));
         else if (arg == "--repeats" && i + 1 < argc)
             matrix_repeats = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--codec" && i + 1 < argc)
+            matrix_codec_filter = argv[++i];
+        else if (arg == "--case" && i + 1 < argc)
+            matrix_case_filter = argv[++i];
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: rocc_media_benchmark [--matrix] [--duration-ms N] [--repeats N]\n"
+            std::cout << "Usage: rocc_media_benchmark [--matrix] [--duration-ms N] [--repeats N] [--codec NAME] [--case LABEL]\n"
                       << "  --matrix       Run supported codec x resolution x FPS connected matrix\n"
                       << "  --duration-ms  Duration per matrix combination (default 1500)\n"
-                      << "  --repeats      Repetitions per combination (default 3)\n";
+                      << "  --repeats      Repetitions per combination (default 3)\n"
+                      << "  --codec        Optional codec filter: H264, H265, VP8, VP9, AV1\n"
+                      << "  --case         Optional case filter: 720p30, 1080p30, 1080p60, 1440p60, 4K30, 4K60\n";
             return 0;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
@@ -1030,7 +1050,8 @@ int main(int argc, char* argv[]) {
     }
 
     if (run_matrix) {
-        RunCodecBenchmarkMatrix(*client, matrix_duration_ms, matrix_repeats);
+        RunCodecBenchmarkMatrix(*client, matrix_duration_ms, matrix_repeats,
+                                 matrix_codec_filter, matrix_case_filter);
         client->Shutdown();
         return 0;
     }
