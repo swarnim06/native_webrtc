@@ -812,6 +812,16 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         p.tx->GetDiagnostics([&](const DiagnosticsSnapshot& d) { dp.set_value(d); });
         if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return;
         const auto d = df.get();
+
+        // Decoder statistics belong to the receiving PeerConnection, not the sender.
+        std::promise<DiagnosticsSnapshot> rx_dp;
+        auto rx_df = rx_dp.get_future();
+        p.rx->GetDiagnostics([&](const DiagnosticsSnapshot& rx_d) { rx_dp.set_value(rx_d); });
+        DiagnosticsSnapshot rx_d;
+        const bool have_rx_diag =
+            rx_df.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        if (have_rx_diag) rx_d = rx_df.get();
+
         uint32_t enc_frames = 0;
         uint64_t tx_bytes = 0;
         double target_bps = 0.0;
@@ -827,18 +837,30 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
             impl = v.encoder_implementation.empty() ? "?" : v.encoder_implementation;
             hw = v.is_hardware_encoder;
         }
+
+        uint32_t dec_frames = 0;
+        std::string decoder_impl = have_rx_diag ? "?" : "diag-timeout";
+        std::string decoder_codec = "?";
+        if (have_rx_diag && !rx_d.inbound_video.empty()) {
+            const auto& v = rx_d.inbound_video[0];
+            dec_frames = v.frames_decoded;
+            decoder_impl = v.decoder_implementation.empty() ? "?" : v.decoder_implementation;
+            decoder_codec = v.codec_name.empty() ? "?" : v.codec_name;
+        }
+
         uint64_t audio_bytes = d.audio.bytes_sent;
         double rtt_ms = d.transport.current_rtt_ms;
         std::cout << "  " << std::left << std::setw(11) << label
                   << " enc=" << std::setw(4) << enc_frames
-                  << " dec=" << std::setw(4) << p.rx_vsink->frames.load()
+                  << " dec=" << std::setw(4) << (dec_frames != 0 ? dec_frames : p.rx_vsink->frames.load())
                   << " fps=" << std::setw(5) << std::fixed << std::setprecision(1) << fps
                   << " txB=" << std::setw(8) << tx_bytes
                   << " targetKbps=" << std::setw(6) << static_cast<long>(target_bps / 1000.0)
                   << " audB=" << std::setw(6) << audio_bytes
                   << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
                   << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
-                  << " impl=" << impl << " hw=" << (hw ? 1 : 0) << "\n";
+                  << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
+                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec << "\n";
     };
 
     for (int i = 0; i < 3; ++i) {
