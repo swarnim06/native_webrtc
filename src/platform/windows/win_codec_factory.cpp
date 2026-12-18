@@ -1250,8 +1250,10 @@ private:
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
         iv_desc.FourCC = 0;
         iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        iv_desc.Texture2D.MipSlice = 0;
-        iv_desc.Texture2D.ArraySlice = 0;
+        const UINT subresource = d3d_fb.D3D11SubresourceIndex();
+        const UINT mip_levels = std::max<UINT>(1, src_desc.MipLevels);
+        iv_desc.Texture2D.MipSlice = subresource % mip_levels;
+        iv_desc.Texture2D.ArraySlice = subresource / mip_levels;
         ComPtr<ID3D11VideoProcessorInputView> in_view;
         if (FAILED(video_dev_->CreateVideoProcessorInputView(
                 src_tex.Get(), vp_enum_.Get(), &iv_desc, &in_view)) ||
@@ -1597,6 +1599,9 @@ private:
     bool supports_d3d11_input_{false};
 };
 
+::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> TryCreateWinMfD3D11FrameBuffer(
+    IMFSample* sample, int width, int height, int crop_x, int crop_y, int crop_width, int crop_height);
+
 class WinMfVideoDecoder final : public ::webrtc::VideoDecoder {
 public:
     WinMfVideoDecoder(MfCodecKind kind, bool prefer_hw_codecs, bool has_sw_fallback)
@@ -1757,6 +1762,12 @@ private:
     };
 
     void ResetAttemptLocked() {
+        if (d3d_manager_set_ && transform_) {
+            (void)transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        }
+        d3d_manager_set_ = false;
+        dxgi_manager_.Reset();
+        d3d_device_.Reset();
         if (async_pump_) {
             async_pump_->Stop();
             async_pump_.Reset();
@@ -1908,12 +1919,40 @@ private:
 
         DWORD in_count = 0;
         DWORD out_count = 0;
-        if (SUCCEEDED(transform_->GetStreamCount(&in_count, &out_count)) && in_count > 0 && out_count > 0) {
+        const bool have_stream_counts = SUCCEEDED(transform_->GetStreamCount(&in_count, &out_count));
+        if (have_stream_counts && in_count > 0 && out_count > 0) {
             std::vector<DWORD> in_ids(in_count);
             std::vector<DWORD> out_ids(out_count);
             if (SUCCEEDED(transform_->GetStreamIDs(in_count, in_ids.data(), out_count, out_ids.data()))) {
                 input_stream_id_ = in_ids[0];
                 output_stream_id_ = out_ids[0];
+            }
+        }
+
+        // Opt into D3D11 output only when the MFT explicitly advertises support
+        // and has exactly one output stream. Any setup failure leaves the existing
+        // CPU-backed output path available.
+        if (have_stream_counts && out_count == 1) {
+            ComPtr<IMFAttributes> mft_attrs;
+            UINT32 d3d11_aware = 0;
+            if (SUCCEEDED(transform_->GetAttributes(&mft_attrs)) && mft_attrs &&
+                SUCCEEDED(mft_attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) && d3d11_aware != 0) {
+                D3D_FEATURE_LEVEL feature_level{};
+                if (SUCCEEDED(::D3D11CreateDevice(
+                        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                        nullptr, 0, D3D11_SDK_VERSION, &d3d_device_, &feature_level, nullptr)) && d3d_device_) {
+                    UINT reset_token = 0;
+                    if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_ &&
+                        SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token)) &&
+                        SUCCEEDED(transform_->ProcessMessage(
+                            MFT_MESSAGE_SET_D3D_MANAGER,
+                            reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())))) {
+                        d3d_manager_set_ = true;
+                    } else {
+                        dxgi_manager_.Reset();
+                        d3d_device_.Reset();
+                    }
+                }
             }
         }
 
@@ -2033,6 +2072,28 @@ private:
 
     void EmitDecodedSampleLocked(IMFSample* sample) {
         if (!sample || !callback_ || out_width_ == 0 || out_height_ == 0) return;
+
+        // DXGI-backed NV12 output can stay native through the WebRTC frame. The
+        // frame retains the IMFSample, preventing the decoder from recycling its
+        // surface until the final downstream reference is released.
+        if (output_is_nv12_) {
+            auto native_fb = TryCreateWinMfD3D11FrameBuffer(
+                sample, static_cast<int>(out_width_), static_cast<int>(out_height_),
+                static_cast<int>(crop_x_), static_cast<int>(crop_y_),
+                static_cast<int>(out_width_), static_cast<int>(out_height_));
+            if (native_fb) {
+                LONGLONG out_pts_100ns = -1;
+                (void)sample->GetSampleTime(&out_pts_100ns);
+                const PendingTimestamp ts = ConsumePendingByPts(pending_timestamps_, out_pts_100ns);
+                ::webrtc::VideoFrame decoded = ::webrtc::VideoFrame::Builder()
+                    .set_video_frame_buffer(std::move(native_fb))
+                    .set_rtp_timestamp(ts.rtp_timestamp)
+                    .set_ntp_time_ms(ts.ntp_time_ms)
+                    .build();
+                callback_->Decoded(decoded);
+                return;
+            }
+        }
 
         const int w = static_cast<int>(out_width_);
         const int h = static_cast<int>(out_height_);
@@ -2213,6 +2274,9 @@ private:
     ComPtr<IMFMediaEventGenerator> event_gen_;
     ComPtr<MfAsyncEventPump> async_pump_;
     ComPtr<ICodecAPI> codec_api_;
+    ComPtr<ID3D11Device> d3d_device_;
+    ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
+    bool d3d_manager_set_{false};
 };
 
 class WinHardwareVideoEncoderFactory final : public ::webrtc::VideoEncoderFactory {
@@ -2441,7 +2505,9 @@ public:
                                 int crop_y,
                                 void* retain_token = nullptr,
                                 void (*release_fn)(void*) = nullptr,
-                                ::webrtc::scoped_refptr<const VideoFrameBuffer> parent_ref = nullptr)
+                                ::webrtc::scoped_refptr<const VideoFrameBuffer> parent_ref = nullptr,
+                                UINT subresource_index = 0,
+                                ComPtr<IMFSample> retained_sample = nullptr)
         : texture_(std::move(texture)),
           device_(std::move(device)),
           adapted_w_(adapted_w),
@@ -2452,7 +2518,9 @@ public:
           crop_y_(crop_y),
           retain_token_(retain_token),
           release_fn_(release_fn),
-          parent_ref_(std::move(parent_ref)) {}
+          parent_ref_(std::move(parent_ref)),
+          subresource_index_(subresource_index),
+          retained_sample_(std::move(retained_sample)) {}
 
     Type type() const override { return Type::kNative; }
     int width() const override { return adapted_w_; }
@@ -2465,6 +2533,7 @@ public:
     int CropY() const noexcept override { return crop_y_; }
     int CropWidth() const noexcept override { return crop_w_; }
     int CropHeight() const noexcept override { return crop_h_; }
+    UINT D3D11SubresourceIndex() const noexcept override { return subresource_index_; }
 
     ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> CropAndScale(
         int offset_x,
@@ -2484,7 +2553,7 @@ public:
         return ::webrtc::make_ref_counted<WinSdkD3D11VideoFrameBuffer>(
             texture_, device_, scaled_width, scaled_height,
             next_cw, next_ch, next_x, next_y, nullptr, nullptr,
-            ::webrtc::scoped_refptr<const VideoFrameBuffer>(this));
+            ::webrtc::scoped_refptr<const VideoFrameBuffer>(this), subresource_index_, retained_sample_);
     }
 
     ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> GetMappedFrameBuffer(
@@ -2529,7 +2598,7 @@ public:
         if (FAILED(device_->CreateTexture2D(&stg_desc, nullptr, &staging)) || !staging) {
             return nullptr;
         }
-        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), 0, nullptr);
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), subresource_index_, nullptr);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
@@ -2657,7 +2726,33 @@ private:
     void* retain_token_{nullptr};
     void (*release_fn_)(void*){nullptr};
     ::webrtc::scoped_refptr<const VideoFrameBuffer> parent_ref_;
+    UINT subresource_index_{0};
+    ComPtr<IMFSample> retained_sample_;
 };
+
+::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> TryCreateWinMfD3D11FrameBuffer(
+    IMFSample* sample, int width, int height, int crop_x, int crop_y, int crop_width, int crop_height) {
+    if (!sample || width <= 0 || height <= 0) return nullptr;
+    ComPtr<IMFMediaBuffer> media_buffer;
+    ComPtr<IMFDXGIBuffer> dxgi_buffer;
+    if (FAILED(sample->GetBufferByIndex(0, &media_buffer)) || !media_buffer ||
+        FAILED(media_buffer.As(&dxgi_buffer)) || !dxgi_buffer) return nullptr;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(dxgi_buffer->GetResource(IID_PPV_ARGS(&texture))) || !texture) return nullptr;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_NV12) return nullptr;
+    UINT subresource_index = 0;
+    if (FAILED(dxgi_buffer->GetSubresourceIndex(&subresource_index))) return nullptr;
+    ComPtr<ID3D11Device> device;
+    texture->GetDevice(&device);
+    if (!device) return nullptr;
+    ComPtr<IMFSample> retained_sample = sample;
+    return ::webrtc::make_ref_counted<WinSdkD3D11VideoFrameBuffer>(
+        std::move(texture), std::move(device), width, height,
+        crop_width, crop_height, crop_x, crop_y, nullptr, nullptr, nullptr,
+        subresource_index, std::move(retained_sample));
+}
 
 }  // namespace
 
