@@ -120,6 +120,8 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
 @implementation RoccMacHwEncoderFactory {
     id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> _inner;
     BOOL _preferHwCodec;
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *_supportedCodecs;
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *_implementations;
 }
 
 - (instancetype)initWithInner:(id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)inner
@@ -127,6 +129,12 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
     if (self = [super init]) {
         _inner = inner;
         _preferHwCodec = preferHwCodec;
+        _supportedCodecs = AdvertiseSupportedH264Level52Variants(_inner, [_inner supportedCodecs]);
+        if ([_inner respondsToSelector:@selector(implementations)]) {
+            _implementations = AdvertiseSupportedH264Level52Variants(_inner, [_inner implementations]);
+        } else {
+            _implementations = _supportedCodecs;
+        }
     }
     return self;
 }
@@ -140,18 +148,11 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
 }
 
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)supportedCodecs {
-    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs =
-        AdvertiseSupportedH264Level52Variants(_inner, [_inner supportedCodecs]);
-    return _preferHwCodec ? SortCodecsForHw(codecs) : codecs;
+    return _preferHwCodec ? SortCodecsForHw(_supportedCodecs) : _supportedCodecs;
 }
 
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)implementations {
-    if ([_inner respondsToSelector:@selector(implementations)]) {
-        NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *impls =
-            AdvertiseSupportedH264Level52Variants(_inner, [_inner implementations]);
-        return _preferHwCodec ? SortCodecsForHw(impls) : impls;
-    }
-    return [self supportedCodecs];
+    return _preferHwCodec ? SortCodecsForHw(_implementations) : _implementations;
 }
 
 - (nullable id<RTC_OBJC_TYPE(RTCVideoEncoderSelector)>)encoderSelector {
