@@ -807,16 +807,17 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
     PrintRow("6-PC connected tick", tick_stats);
 
     auto print_pc_diag = [](const char* label, Pair& p) {
-        std::promise<DiagnosticsSnapshot> dp;
-        auto df = dp.get_future();
-        p.tx->GetDiagnostics([&](const DiagnosticsSnapshot& d) { dp.set_value(d); });
+        // Keep promises alive if a diagnostics callback arrives after the timeout.
+        auto dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
+        auto df = dp->get_future();
+        p.tx->GetDiagnostics([dp](const DiagnosticsSnapshot& d) { dp->set_value(d); });
         if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return;
         const auto d = df.get();
 
         // Decoder statistics belong to the receiving PeerConnection, not the sender.
-        std::promise<DiagnosticsSnapshot> rx_dp;
-        auto rx_df = rx_dp.get_future();
-        p.rx->GetDiagnostics([&](const DiagnosticsSnapshot& rx_d) { rx_dp.set_value(rx_d); });
+        auto rx_dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
+        auto rx_df = rx_dp->get_future();
+        p.rx->GetDiagnostics([rx_dp](const DiagnosticsSnapshot& rx_d) { rx_dp->set_value(rx_d); });
         DiagnosticsSnapshot rx_d;
         const bool have_rx_diag =
             rx_df.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
