@@ -606,6 +606,11 @@ double GetProcessCpuSeconds() {
     return 0.0;
 }
 
+std::string NormalizeCodecName(std::string name);
+bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceiver,
+                               const std::string& codec_name,
+                               const char* label);
+
 void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                                     int console_w,
                                     int console_h,
