@@ -808,11 +808,20 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
     PrintRow("6-PC connected tick", tick_stats);
 
     auto print_pc_diag = [](const char* label, Pair& p) {
-        std::promise<DiagnosticsSnapshot> dp;
-        auto df = dp.get_future();
-        p.tx->GetDiagnostics([&](const DiagnosticsSnapshot& d) { dp.set_value(d); });
-        if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return;
+        auto dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
+        auto df = dp->get_future();
+        p.tx->GetDiagnostics([dp](const DiagnosticsSnapshot& d) { dp->set_value(d); });
+        if (df.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            std::cout << "  " << label << " sender-diagnostics=timeout\\n";
+            return;
+        }
         const auto d = df.get();
+        auto rx_dp = std::make_shared<std::promise<DiagnosticsSnapshot>>();
+        auto rx_df = rx_dp->get_future();
+        p.rx->GetDiagnostics([rx_dp](const DiagnosticsSnapshot& rx_d) { rx_dp->set_value(rx_d); });
+        DiagnosticsSnapshot rx_d;
+        const bool have_rx_diag = rx_df.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        if (have_rx_diag) rx_d = rx_df.get();
         uint32_t enc_frames = 0;
         uint64_t tx_bytes = 0;
         double target_bps = 0.0;
@@ -828,18 +837,28 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
             impl = v.encoder_implementation.empty() ? "?" : v.encoder_implementation;
             hw = v.is_hardware_encoder;
         }
+        uint32_t dec_frames = 0;
+        std::string decoder_impl = have_rx_diag ? "?" : "diag-timeout";
+        std::string decoder_codec = "?";
+        if (have_rx_diag && !rx_d.inbound_video.empty()) {
+            const auto& v = rx_d.inbound_video[0];
+            dec_frames = v.frames_decoded;
+            decoder_impl = v.decoder_implementation.empty() ? "?" : v.decoder_implementation;
+            decoder_codec = v.codec_name.empty() ? "?" : v.codec_name;
+        }
         uint64_t audio_bytes = d.audio.bytes_sent;
         double rtt_ms = d.transport.current_rtt_ms;
         std::cout << "  " << std::left << std::setw(11) << label
                   << " enc=" << std::setw(4) << enc_frames
-                  << " dec=" << std::setw(4) << p.rx_vsink->frames.load()
+                  << " dec=" << std::setw(4) << (dec_frames != 0 ? dec_frames : p.rx_vsink->frames.load())
                   << " fps=" << std::setw(5) << std::fixed << std::setprecision(1) << fps
                   << " txB=" << std::setw(8) << tx_bytes
                   << " targetKbps=" << std::setw(6) << static_cast<long>(target_bps / 1000.0)
                   << " audB=" << std::setw(6) << audio_bytes
                   << " dcRx=" << std::setw(3) << p.rx_obs->dc_rx_msgs.load()
                   << " rttMs=" << std::setw(5) << std::setprecision(2) << rtt_ms
-                  << " impl=" << impl << " hw=" << (hw ? 1 : 0) << "\n";
+                  << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
+                  << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec << "\\n";
     };
 
     for (int i = 0; i < 3; ++i) {
@@ -872,7 +891,7 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
     const auto send_caps = client.GetSenderCapabilities(MediaKind::Video);
     const auto recv_caps = client.GetReceiverCapabilities(MediaKind::Video);
     if (!send_caps.ok() || !recv_caps.ok()) {
-        std::cerr << "[Matrix] Could not query sender/receiver video capabilities.\\n";
+        std::cerr << "[Matrix] Could not query sender/receiver video capabilities.\n";
         return;
     }
     const auto hw = client.GetHardwareCodecSupport();
@@ -883,11 +902,11 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
 #else
     const char* platform = "Unsupported platform";
 #endif
-    std::cout << "\\n=== Codec Qualification Matrix ===\\n"
+    std::cout << "\n=== Codec Qualification Matrix ===\n"
               << "platform=" << platform
               << " adapter=" << (hw.ok() ? hw.value().adapter_name : "unknown")
               << " durationMs=" << duration_ms
-              << " repeatCount=1 (run at least 3 times for qualification)\\n";
+              << " repeatCount=1 (run at least 3 times for qualification)\n";
 
     const std::vector<std::string> codecs = {"H264", "H265", "VP8", "VP9", "AV1"};
     const std::vector<MatrixCase> cases = {
@@ -900,12 +919,12 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms) {
         const bool rx = HasVideoCodec(recv_caps.value(), codec);
         if (!tx || !rx) {
             std::cout << "[UNSUPPORTED] codec=" << codec << " sender=" << (tx ? "yes" : "no")
-                      << " receiver=" << (rx ? "yes" : "no") << "\\n";
+                      << " receiver=" << (rx ? "yes" : "no") << "\n";
             continue;
         }
         for (const auto& test : cases) {
-            std::cout << "\\n[RUN] codec=" << codec << " case=" << test.label
-                      << " durationMs=" << duration_ms << "\\n";
+            std::cout << "\n[RUN] codec=" << codec << " case=" << test.label
+                      << " durationMs=" << duration_ms << "\n";
             RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
                                            640, 480, duration_ms, codec);
         }
@@ -923,12 +942,12 @@ int main(int argc, char* argv[]) {
         else if (arg == "--duration-ms" && i + 1 < argc)
             matrix_duration_ms = std::max(100, std::atoi(argv[++i]));
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: media_pipeline_benchmark [--matrix] [--duration-ms N]\\n"
-                      << "  --matrix       Run supported codec x resolution x FPS connected matrix\\n"
-                      << "  --duration-ms  Duration per matrix combination (default 1500)\\n";
+            std::cout << "Usage: media_pipeline_benchmark [--matrix] [--duration-ms N]\n"
+                      << "  --matrix       Run supported codec x resolution x FPS connected matrix\n"
+                      << "  --duration-ms  Duration per matrix combination (default 1500)\n";
             return 0;
         } else {
-            std::cerr << "Unknown argument: " << arg << "\\n";
+            std::cerr << "Unknown argument: " << arg << "\n";
             return 2;
         }
     }
