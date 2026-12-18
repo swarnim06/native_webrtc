@@ -1742,6 +1742,9 @@ public:
         info.implementation_name = decoder_name_.empty()
             ? prefix
             : (prefix + " (" + decoder_name_ + ")");
+        if (native_output_active_) {
+            info.implementation_name += " + D3D11-native-output";
+        }
         info.is_hardware_accelerated = is_hardware_;
         return info;
     }
@@ -1758,6 +1761,7 @@ private:
             (void)transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
         }
         d3d_manager_set_ = false;
+        native_output_active_ = false;
         dxgi_manager_.Reset();
         d3d_device_.Reset();
         if (async_pump_) {
@@ -2088,6 +2092,7 @@ private:
                 static_cast<int>(crop_x_), static_cast<int>(crop_y_),
                 static_cast<int>(out_width_), static_cast<int>(out_height_));
             if (native_fb) {
+                native_output_active_ = true;
                 LONGLONG out_pts_100ns = -1;
                 (void)sample->GetSampleTime(&out_pts_100ns);
                 const PendingTimestamp ts = ConsumePendingByPts(pending_timestamps_, out_pts_100ns);
@@ -2283,6 +2288,7 @@ private:
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
     bool d3d_manager_set_{false};
+    bool native_output_active_{false};
 };
 
 class WinHardwareVideoEncoderFactory final : public ::webrtc::VideoEncoderFactory {
