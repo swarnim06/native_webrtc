@@ -217,17 +217,3 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The ROCC agent's vcpkg dependencies still need a dedicated clang-cl/libc++ triplet.
       # Validate the agent separately after that dependency migration.
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          vcpkg install boost-asio:x64-windows boost-system:x64-windows nlohmann-json:x64-windows
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $vcpkgToolchain = Join-Path $env:VCPKG_INSTALLATION_ROOT "scripts\buildsystems\vcpkg.cmake"
-          cmake -S examples/rocc_agent -B build-agent -A x64 -DENABLE_UI=OFF `
-            -DCMAKE_TOOLCHAIN_FILE="$vcpkgToolchain"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-agent --config Release --target NativeWebRtcClient RoccUnitTests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\build-agent\Release\RoccUnitTests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
