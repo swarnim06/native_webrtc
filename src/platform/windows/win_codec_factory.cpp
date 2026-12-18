@@ -1,5 +1,6 @@
 #include "platform/windows/win_codec_factory.h"
 #include "platform/windows/win_d3d11_frame.h"
+#include "platform/windows/win_mft_enumeration.h"
 #include "adapters/libwebrtc/native_enums.h"
 
 #ifdef _WIN32
@@ -452,38 +453,14 @@ std::vector<MftCandidate> EnumerateMftCandidates(MfCodecKind kind, bool is_encod
     }
     const GUID& category = is_encoder ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_VIDEO_DECODER;
     const bool is_input_compressed = !is_encoder;
-    if (prefer_hw) {
-        // Hardware MFTs are their own enumeration category. Do not combine
-        // MFT_ENUM_FLAG_HARDWARE with MFT_ENUM_FLAG_ASYNCMFT: the latter also
-        // selects asynchronous software transforms, which must not be reported
-        // as hardware accelerated.
+    const auto passes = BuildMftEnumerationPasses(prefer_hw, desc.hw_only);
+    for (const auto& pass : passes) {
         AppendMftCandidates(
             category,
             desc.subtype,
             is_input_compressed,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            /*is_hardware=*/true,
-            desc,
-            candidates);
-    }
-    if (!desc.hw_only) {
-        // Enumerate asynchronous software MFTs separately from hardware MFTs.
-        AppendMftCandidates(
-            category,
-            desc.subtype,
-            is_input_compressed,
-            MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            /*is_hardware=*/false,
-            desc,
-            candidates);
-
-        // Synchronous software MFTs (including process-local registrations).
-        AppendMftCandidates(
-            category,
-            desc.subtype,
-            is_input_compressed,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            /*is_hardware=*/false,
+            pass.flags,
+            pass.is_hardware,
             desc,
             candidates);
     }
