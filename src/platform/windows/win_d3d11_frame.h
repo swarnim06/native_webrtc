@@ -14,6 +14,7 @@ class WinD3D11NativeFrameBuffer : public ::webrtc::VideoFrameBuffer {
 public:
     virtual ID3D11Texture2D* D3D11Texture() const noexcept = 0;
     virtual ID3D11Device* D3D11Device() const noexcept = 0;
+    virtual UINT D3D11SubresourceIndex() const noexcept { return 0; }
     virtual int CropX() const noexcept = 0;
     virtual int CropY() const noexcept = 0;
     virtual int CropWidth() const noexcept = 0;
