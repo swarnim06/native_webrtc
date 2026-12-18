@@ -953,11 +953,18 @@ int main(int argc, char* argv[]) {
     }
     WebRtcClientConfig cfg;
     cfg.log.min_level = LogLevel::None;
+    cfg.prefer_hardware_codecs = true;
     auto client = WebRtcClient::Create(cfg);
     auto init_err = client->Initialize();
     if (!init_err.ok()) {
         std::cerr << "Init failed: " << init_err.message << "\n";
         return 1;
+    }
+
+    if (run_matrix) {
+        RunCodecBenchmarkMatrix(*client, matrix_duration_ms);
+        client->Shutdown();
+        return 0;
     }
 
     std::cout << "=== ROCC Native WebRTC Media Pipeline Benchmark ===\n";
@@ -1018,12 +1025,8 @@ int main(int argc, char* argv[]) {
     std::cout << "\n-- 6-PC Source Submit Only (no remote ICE transport) --\n";
     PrintRow("6-PC submit (console+call+audio)", RunSixPcRoccFanoutBenchmark(*client, 1920, 1080, 640, 480, 5, 40));
 
-    if (run_matrix) {
-        RunCodecBenchmarkMatrix(*client, matrix_duration_ms);
-    } else {
-        std::cout << "\n-- 6-PC Connected ROCC Transport (3 Console 1080p@30 + 3 Call 480p+Audio + DC) --\n";
-        RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500, "H264");
-    }
+    std::cout << "\n-- 6-PC Connected ROCC Transport (3 Console 1080p@30 + 3 Call 480p+Audio + DC) --\n";
+    RunConnectedSixPcRoccBenchmark(*client, 1920, 1080, 30, 640, 480, 1500, "H264");
 
     client->Shutdown();
     return 0;
