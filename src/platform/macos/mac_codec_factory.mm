@@ -51,6 +51,51 @@ int RoccCodecRank(RTC_OBJC_TYPE(RTCVideoCodecInfo) * info) {
     return 10;
 }
 
+NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *AdvertiseSupportedH264Level52Variants(
+    id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> inner,
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs) {
+    if (!inner || !VTIsHardwareEncodeSupported(kCMVideoCodecType_H264)) {
+        return codecs;
+    }
+
+    NSMutableArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *result = [codecs mutableCopy];
+    NSMutableSet<NSString *> *knownFormats = [NSMutableSet set];
+    for (RTC_OBJC_TYPE(RTCVideoCodecInfo) *codec in codecs) {
+        NSString *plid = [codec.parameters[@"profile-level-id"] lowercaseString];
+        if ([codec.name caseInsensitiveCompare:@"H264"] == NSOrderedSame && plid.length == 6) {
+            [knownFormats addObject:plid];
+        }
+    }
+
+    // Advertise a higher level as a distinct local capability, rather than
+    // rewriting the codec selected by SDP negotiation. Probe the exact variant
+    // through the wrapped factory; if it cannot create it, do not advertise it.
+    for (RTC_OBJC_TYPE(RTCVideoCodecInfo) *codec in codecs) {
+        if ([codec.name caseInsensitiveCompare:@"H264"] != NSOrderedSame) continue;
+        NSString *plid = [codec.parameters[@"profile-level-id"] lowercaseString];
+        if (plid.length != 6) continue;
+
+        unsigned int level = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:[plid substringFromIndex:4]];
+        if (![scanner scanHexInt:&level] || level >= 0x34) continue;
+
+        NSString *higherPlid = [[plid substringToIndex:4] stringByAppendingString:@"34"];
+        if ([knownFormats containsObject:higherPlid]) continue;
+
+        NSMutableDictionary<NSString *, NSString *> *params =
+            [NSMutableDictionary dictionaryWithDictionary:(codec.parameters ?: @{})];
+        params[@"profile-level-id"] = higherPlid;
+        RTC_OBJC_TYPE(RTCVideoCodecInfo) *candidate =
+            [[RTC_OBJC_TYPE(RTCVideoCodecInfo) alloc] initWithName:codec.name parameters:params];
+        id<RTC_OBJC_TYPE(RTCVideoEncoder)> probe = [inner createEncoder:candidate];
+        if (probe != nil) {
+            [result addObject:candidate];
+            [knownFormats addObject:higherPlid];
+        }
+    }
+    return result;
+}
+
 NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
     NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs) {
     return [codecs sortedArrayWithOptions:NSSortStable
@@ -75,6 +120,8 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
 @implementation RoccMacHwEncoderFactory {
     id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> _inner;
     BOOL _preferHwCodec;
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *_supportedCodecs;
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *_implementations;
 }
 
 - (instancetype)initWithInner:(id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)>)inner
@@ -82,50 +129,30 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
     if (self = [super init]) {
         _inner = inner;
         _preferHwCodec = preferHwCodec;
+        _supportedCodecs = AdvertiseSupportedH264Level52Variants(_inner, [_inner supportedCodecs]);
+        if ([_inner respondsToSelector:@selector(implementations)]) {
+            _implementations = AdvertiseSupportedH264Level52Variants(_inner, [_inner implementations]);
+        } else {
+            _implementations = _supportedCodecs;
+        }
     }
     return self;
 }
 
 - (nullable id<RTC_OBJC_TYPE(RTCVideoEncoder)>)createEncoder:
     (RTC_OBJC_TYPE(RTCVideoCodecInfo) *)info {
-    // RTCDefaultVideoEncoderFactory advertises H.264 at level 3.1 (e.g. 42e01f / 640c1f),
-    // which causes VideoToolbox to fail with kVTParameterErr (-12902) above 720p@30fps
-    // and silently fall back to software VP9. Upgrade the encoder's profile-level-id
-    // level byte to 5.2 (0x34) when instantiating VideoToolbox so 1080p/1440p@60fps work.
-    if (info != nil && [[info.name uppercaseString] isEqualToString:@"H264"]) {
-        NSString* plid = info.parameters[@"profile-level-id"];
-        if (plid != nil && plid.length == 6) {
-            unsigned int levelByte = 0;
-            NSScanner* scanner = [NSScanner scannerWithString:[plid substringFromIndex:4]];
-            if ([scanner scanHexInt:&levelByte] && levelByte < 0x34) {
-                NSMutableDictionary<NSString*, NSString*>* upgradedParams =
-                    [NSMutableDictionary dictionaryWithDictionary:(info.parameters != nil ? info.parameters : @{})];
-                upgradedParams[@"profile-level-id"] =
-                    [[plid substringToIndex:4] stringByAppendingString:@"34"];
-                RTC_OBJC_TYPE(RTCVideoCodecInfo)* upgradedInfo =
-                    [[RTC_OBJC_TYPE(RTCVideoCodecInfo) alloc] initWithName:info.name
-                                                                parameters:upgradedParams];
-                id<RTC_OBJC_TYPE(RTCVideoEncoder)> enc = [_inner createEncoder:upgradedInfo];
-                if (enc != nil) {
-                    return enc;
-                }
-            }
-        }
-    }
+    // Use the exact codec format selected by WebRTC's SDP negotiation. Higher
+    // H.264 levels are advertised as separate capabilities below, so no selected
+    // profile-level-id is silently rewritten at encoder creation time.
     return [_inner createEncoder:info];
 }
 
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)supportedCodecs {
-    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs = [_inner supportedCodecs];
-    return _preferHwCodec ? SortCodecsForHw(codecs) : codecs;
+    return _preferHwCodec ? SortCodecsForHw(_supportedCodecs) : _supportedCodecs;
 }
 
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)implementations {
-    if ([_inner respondsToSelector:@selector(implementations)]) {
-        NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *impls = [_inner implementations];
-        return _preferHwCodec ? SortCodecsForHw(impls) : impls;
-    }
-    return [self supportedCodecs];
+    return _preferHwCodec ? SortCodecsForHw(_implementations) : _implementations;
 }
 
 - (nullable id<RTC_OBJC_TYPE(RTCVideoEncoderSelector)>)encoderSelector {
