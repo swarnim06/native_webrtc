@@ -1937,20 +1937,28 @@ private:
             UINT32 d3d11_aware = 0;
             if (SUCCEEDED(transform_->GetAttributes(&mft_attrs)) && mft_attrs &&
                 SUCCEEDED(mft_attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) && d3d11_aware != 0) {
-                D3D_FEATURE_LEVEL feature_level{};
-                if (SUCCEEDED(::D3D11CreateDevice(
-                        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                        nullptr, 0, D3D11_SDK_VERSION, &d3d_device_, &feature_level, nullptr)) && d3d_device_) {
-                    UINT reset_token = 0;
-                    if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_ &&
-                        SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token)) &&
-                        SUCCEEDED(transform_->ProcessMessage(
-                            MFT_MESSAGE_SET_D3D_MANAGER,
-                            reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())))) {
-                        d3d_manager_set_ = true;
-                    } else {
-                        dxgi_manager_.Reset();
-                        d3d_device_.Reset();
+                // Use the adapter associated with this hardware MFT. A device from a
+                // different adapter can make the decoder reject the manager or force
+                // an avoidable cross-adapter copy. If the MFT LUID cannot be resolved,
+                // retain the existing CPU-backed output path.
+                ComPtr<IDXGIAdapter1> matched_adapter = FindAdapterForMft(cand.activate.Get());
+                if (matched_adapter) {
+                    D3D_FEATURE_LEVEL feature_level{};
+                    if (SUCCEEDED(::D3D11CreateDevice(
+                            matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                            &d3d_device_, &feature_level, nullptr)) && d3d_device_) {
+                        UINT reset_token = 0;
+                        if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_ &&
+                            SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token)) &&
+                            SUCCEEDED(transform_->ProcessMessage(
+                                MFT_MESSAGE_SET_D3D_MANAGER,
+                                reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())))) {
+                            d3d_manager_set_ = true;
+                        } else {
+                            dxgi_manager_.Reset();
+                            d3d_device_.Reset();
+                        }
                     }
                 }
             }
@@ -2685,7 +2693,7 @@ private:
         if (FAILED(device_->CreateTexture2D(&stg_desc, nullptr, &staging)) || !staging) {
             return nullptr;
         }
-        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), 0, nullptr);
+        ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), subresource_index_, nullptr);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
             return nullptr;
@@ -2743,7 +2751,8 @@ private:
     texture->GetDesc(&desc);
     if (desc.Format != DXGI_FORMAT_NV12) return nullptr;
     UINT subresource_index = 0;
-    if (FAILED(dxgi_buffer->GetSubresourceIndex(&subresource_index))) return nullptr;
+    if (FAILED(dxgi_buffer->GetSubresourceIndex(&subresource_index)) ||
+        subresource_index >= desc.MipLevels * desc.ArraySize) return nullptr;
     ComPtr<ID3D11Device> device;
     texture->GetDevice(&device);
     if (!device) return nullptr;
