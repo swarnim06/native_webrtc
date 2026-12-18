@@ -27,8 +27,8 @@ ctest --preset linux-x64-release
 
 ```powershell
 # Windows M161 requires clang-cl + matching Chromium libc++ headers.
-$env:ROCC_WEBRTC_CLANG_CL = "C:/toolchain/clang/bin/clang-cl.exe"
-$env:ROCC_WEBRTC_LIBCXX_INCLUDE_DIR = "C:/toolchain/libcxx/include" # must contain __config_site
+$env:ROCC_WEBRTC_CLANG_CL = "C:/m161-toolchain/clang/bin/clang-cl.exe"
+$env:ROCC_WEBRTC_LIBCXX_INCLUDE_DIR = "C:/m161-toolchain/libcxx/include" # must contain __config_site
 $env:ROCC_NINJA = "C:/toolchain/ninja.exe"
 .\scripts\sync_webrtc.ps1
 # Delete build\windows-x64-release if generated with the old Visual Studio generator.
@@ -46,7 +46,7 @@ ctest --preset windows-x64-release
 | Windows (`x64`) | `m161.8219.0.0` | Requires matching `clang-cl` + Chromium libc++ headers and static CRT (`/MT`); MSVC STL is not compatible. |
 
 ### Windows M161 Toolchain Requirements
-Use the matching Chromium libc++ headers (the directory must contain `__config_site`) and a compatible `clang-cl`. The Windows preset uses Ninja and requires `ROCC_WEBRTC_CLANG_CL`, `ROCC_WEBRTC_LIBCXX_INCLUDE_DIR`, and `ROCC_NINJA`. Delete the build directory when switching generators.
+Use the M161-matched Chromium clang-cl and libc++ headers (the directory must contain `__config_site`); the Visual Studio-bundled compiler or arbitrary LLVM install is not guaranteed to match. The prebuilt archive does not include this toolchain. The Windows preset uses Ninja and requires `ROCC_WEBRTC_CLANG_CL`, `ROCC_WEBRTC_LIBCXX_INCLUDE_DIR`, and `ROCC_NINJA`. Delete the build directory when switching generators.
 
 ### Sanitizer Builds (macOS / Linux)
 Use `-DROCC_SANITIZER_MODE` on non-MSVC targets:

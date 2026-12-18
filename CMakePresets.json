@@ -84,7 +84,8 @@
       "cacheVariables": {
         "CMAKE_CXX_COMPILER": "$env{ROCC_WEBRTC_CLANG_CL}",
         "CMAKE_MAKE_PROGRAM": "$env{ROCC_NINJA}",
-        "ROCC_WEBRTC_LIBCXX_INCLUDE_DIR": "$env{ROCC_WEBRTC_LIBCXX_INCLUDE_DIR}"
+        "ROCC_WEBRTC_LIBCXX_INCLUDE_DIR": "$env{ROCC_WEBRTC_LIBCXX_INCLUDE_DIR}",
+        "CMAKE_BUILD_TYPE": "Release"
       }
     }
   ],

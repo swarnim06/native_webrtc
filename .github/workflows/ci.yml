@@ -184,12 +184,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake --install build/windows-x64-release --config Release --prefix "${{ runner.temp }}\rocc-sdk-install"
+          cmake --install build/windows-x64-release --prefix "$env:RUNNER_TEMP\rocc-sdk-install"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $consumerDir = "${{ runner.temp }}\consumer"
+          $consumerDir = "$env:RUNNER_TEMP\consumer"
           New-Item -ItemType Directory -Force -Path $consumerDir | Out-Null
           @(
             'cmake_minimum_required(VERSION 3.21)',
+            'set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")',
             'project(consumer LANGUAGES CXX)',
             'set(CMAKE_CXX_STANDARD 20)',
             'find_package(rocc-webrtc-sdk CONFIG REQUIRED)',
@@ -203,14 +204,19 @@ jobs:
             '    return (version != nullptr && version[0] != ''\0'') ? 0 : 1;',
             '}'
           ) | Set-Content "$consumerDir\main.cpp"
-          cmake -S $consumerDir -B "$consumerDir\build" -A x64 -DCMAKE_PREFIX_PATH="${{ runner.temp }}\rocc-sdk-install"
+          cmake -S $consumerDir -B "$consumerDir\build" -G Ninja `
+            -DCMAKE_CXX_COMPILER="$env:ROCC_WEBRTC_CLANG_CL" `
+            -DCMAKE_MAKE_PROGRAM="$env:ROCC_NINJA" `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP\rocc-sdk-install"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build "$consumerDir\build" --config Release
+          cmake --build "$consumerDir\build"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "${{ runner.temp }}\rocc-sdk-install\bin\*.dll" "$consumerDir\build\Release\"
-          & "$consumerDir\build\Release\app.exe"
+          Copy-Item "$env:RUNNER_TEMP\rocc-sdk-install\bin\*.dll" "$consumerDir\build\"
+          & "$consumerDir\build\app.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build rocc_agent (headless) and run RoccUnitTests
+      # The ROCC agent's vcpkg dependencies still need a dedicated clang-cl/libc++ triplet.
+      # Validate the agent separately after that dependency migration.
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
