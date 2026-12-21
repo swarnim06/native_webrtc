@@ -498,12 +498,7 @@ BenchStats RunActivePcVideoSubmit(WebRtcClient& client, bool use_gpu_cvpixel, in
         }
         void OnConnectionStateChanged(PeerConnectionState s) override {
             std::lock_guard<std::mutex> lock(mu);
-            if (s == PeerConnectionState::Connected && !connected) {
-                connected = true;
-                if (setup_started != Clock::time_point{}) {
-                    setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - setup_started).count();
-                }
-            }
+            if (s == PeerConnectionState::Connected) connected = true;
             cv.notify_all();
         }
         void WaitConnected() {
@@ -778,7 +773,12 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         }
         void OnConnectionStateChanged(PeerConnectionState s) override {
             std::lock_guard<std::mutex> lock(mu);
-            if (s == PeerConnectionState::Connected) connected = true;
+            if (s == PeerConnectionState::Connected && !connected) {
+                connected = true;
+                if (setup_started != Clock::time_point{}) {
+                    setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - setup_started).count();
+                }
+            }
             cv.notify_all();
         }
         void OnDataChannelStateChanged(const std::string& label, bool is_open) override {
