@@ -26,6 +26,7 @@
 #include "sdk/objc/native/api/video_decoder_factory.h"
 #include "sdk/objc/native/api/video_encoder_factory.h"
 #include "sdk/objc/native/api/video_frame_buffer.h"
+#include "third_party/libyuv/include/libyuv/planar_functions.h"
 
 namespace {
 
@@ -696,18 +697,14 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
         const uint8_t* src_uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 1));
         const int src_suv = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(px, 1));
         if (src_y && src_uv) {
-            for (int r = 0; r < h; ++r) {
-                std::memcpy(static_cast<uint8_t*>(dst_nv12_y) + static_cast<size_t>(r) * dst_nv12_sy,
-                            src_y + static_cast<size_t>(r) * src_sy,
-                            static_cast<size_t>(w));
-            }
+            libyuv::CopyPlane(src_y, src_sy,
+                              static_cast<uint8_t*>(dst_nv12_y), dst_nv12_sy,
+                              w, h);
             const int uv_h = (h + 1) / 2;
             const int uv_row = ((w + 1) / 2) * 2;
-            for (int r = 0; r < uv_h; ++r) {
-                std::memcpy(static_cast<uint8_t*>(dst_nv12_uv) + static_cast<size_t>(r) * dst_nv12_suv,
-                            src_uv + static_cast<size_t>(r) * src_suv,
-                            static_cast<size_t>(uv_row));
-            }
+            libyuv::CopyPlane(src_uv, src_suv,
+                              static_cast<uint8_t*>(dst_nv12_uv), dst_nv12_suv,
+                              uv_row, uv_h);
             if (out_is_nv12) *out_is_nv12 = 1;
             ok = true;
         }
@@ -715,11 +712,9 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
         const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(px));
         const int src_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(px));
         if (src) {
-            for (int r = 0; r < h; ++r) {
-                std::memcpy(static_cast<uint8_t*>(dst_bgra) + static_cast<size_t>(r) * dst_bgra_stride,
-                            src + static_cast<size_t>(r) * src_stride,
-                            static_cast<size_t>(w) * 4u);
-            }
+            libyuv::CopyPlane(src, src_stride,
+                              static_cast<uint8_t*>(dst_bgra), dst_bgra_stride,
+                              w * 4, h);
             if (out_is_nv12) *out_is_nv12 = 0;
             ok = true;
         }
