@@ -86,3 +86,18 @@ Measured over `1.75s` connected localhost ICE loopback (`Console-1` capped indep
 
 ## 3. Release Qualification Status Notes
 - Windows x64 EC2 (`t3.large`, no hardware GPU encoder) previously verified `rocc_media_benchmark` submission/fan-out microbenchmarks (`m155.8059.1.0`), `MediaFoundation-SW`, and `RoccUnitTests`; extended 1h–8h soak tiers (`rocc_6pc_soak --tier extended|prerelease|release`) and Windows connected 6-PC + hardware GPU encoder runs require dedicated target hardware / release-qualification runs using the commands in Section 1.
+
+
+## 4. Push-to-Receiver Latency Instrumentation
+
+The connected 6-PC benchmark reports per-receiver frame delivery latency using a 32-bit sequence marker encoded into the luma plane of each measured input frame. The sender records a monotonic submission timestamp for each sequence; the receiver sink decodes the marker and matches it to that timestamp.
+
+Reported values:
+- `e2eP50Ms`, `e2eP95Ms`, and `e2eMaxMs`: measured `VideoSource::PushFrame()` submission to remote `VideoSink::OnFrame()` callback latency.
+- `ttffMs`: start of the measured submission window to the first matched frame at that receiver.
+- `setupMs`: start of offer creation to the first Connected state on the sending PeerConnection.
+- `samples` and `markerMisses`: matched latency samples and non-zero markers that could not be matched to a submitted sequence.
+
+**Interpretation:** this is push-to-receiver-sink latency in the same process using local loopback PeerConnections. It is not physical capture-to-display glass-to-glass latency and does not include an external capture device, remote network path, or final renderer presentation. The sequence marker modifies the first 16 luma rows and can affect encoder behaviour; validate marker recovery and compare repeated runs before treating the values as a stable baseline.
+
+No new E2E latency baseline values are recorded here until the updated benchmark has been built and run on the target platforms. Append verified per-platform results with codec, resolution, FPS, duration, repeat count, and hardware/software encoder details.
