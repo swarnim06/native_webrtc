@@ -85,6 +85,7 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             winmm.lib
             ole32.lib
             oleaut32.lib
+            synchronization.lib
         )
     elseif(APPLE)
         list(APPEND _rocc_webrtc_defs WEBRTC_POSIX WEBRTC_MAC)
@@ -110,7 +111,8 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             find_library(_fw_path_${_fw} ${_fw} REQUIRED)
             list(APPEND _rocc_webrtc_links "${_fw_path_${_fw}}")
         endforeach()
-        list(APPEND _rocc_webrtc_links pthread dl)
+        # M161's prebuilt libwebrtc.a references __cxa_rethrow_primary_exception from libc++abi.
+        list(APPEND _rocc_webrtc_links c++abi pthread dl)
         set_target_properties(LibWebRTC::LibWebRTC PROPERTIES
             INTERFACE_LINK_OPTIONS "-Wl,-ObjC"
         )

@@ -35,6 +35,10 @@ if(NOT GTest_FOUND)
                 set_target_properties(${_gtest_tgt} PROPERTIES
                     MSVC_RUNTIME_LIBRARY "${_rocc_test_gtest_runtime}"
                 )
+                if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+                    # Clang 24 promotes char8_t -> char32_t conversion in GoogleTest 1.15.2 under -WX.
+                    target_compile_options(${_gtest_tgt} PRIVATE /clang:-Wno-character-conversion)
+                endif()
             endif()
         endforeach()
     endif()

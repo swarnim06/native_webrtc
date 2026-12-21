@@ -291,9 +291,9 @@ bool CreateMacPeerConnectionFactory(RoccNativeFactory* out_factory,
         }
         out_factory->factory = objcFactory.nativeFactory;
         out_factory->objc_factory = (__bridge_retained void*)objcFactory;
-        out_factory->worker_thread_raw = objcFactory.workerThread;
+        out_factory->worker_thread_raw = objcFactory.networkThread;
         if (auto* net = objcFactory.networkThread) net->BlockingCall([] {});
-        if (auto* wrk = objcFactory.workerThread) wrk->BlockingCall([] {});
+        // M160+ no longer exposes a dedicated worker thread; ADM operations use networkThread.
         if (auto* sig = objcFactory.signalingThread) sig->BlockingCall([] {});
         return true;
     }
@@ -306,8 +306,8 @@ void DestroyMacPeerConnectionFactory(RoccNativeFactory* factory) {
             (__bridge_transfer RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)factory->objc_factory;
         factory->objc_factory = nullptr;
         if (factory->adm) {
-            if (objcFactory && objcFactory.workerThread) {
-                objcFactory.workerThread->BlockingCall([&] { (void)factory->adm->Terminate(); });
+            if (objcFactory && objcFactory.networkThread) {
+                objcFactory.networkThread->BlockingCall([&] { (void)factory->adm->Terminate(); });
             } else {
                 (void)factory->adm->Terminate();
             }
@@ -315,9 +315,6 @@ void DestroyMacPeerConnectionFactory(RoccNativeFactory* factory) {
         }
         if (objcFactory && objcFactory.signalingThread) {
             objcFactory.signalingThread->BlockingCall([] {});
-        }
-        if (objcFactory && objcFactory.workerThread) {
-            objcFactory.workerThread->BlockingCall([] {});
         }
         if (objcFactory && objcFactory.networkThread) {
             objcFactory.networkThread->BlockingCall([] {});

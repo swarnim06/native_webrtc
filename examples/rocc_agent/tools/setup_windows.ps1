@@ -22,6 +22,8 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectRoot = Split-Path -Parent $scriptDir
 Set-Location $projectRoot
 
+throw "The Windows ROCC agent build is not yet migrated to the M161 clang-cl/libc++ toolchain and compatible vcpkg triplet. Use the repository-root scripts/build_sdk.ps1 to validate the SDK; do not use this agent setup script until its vcpkg toolchain migration is complete."
+
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " ROCC Native WebRTC - Windows Build and Test Setup" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -108,12 +110,12 @@ if (-not (Test-Path $toolchainFile)) {
 # 2. Download precompiled WebRTC SDK if missing or mismatched version
 $webrtcLib = Join-Path $projectRoot "third_party\webrtc\lib\webrtc.lib"
 $versionsFile = Join-Path $projectRoot "third_party\webrtc\VERSIONS"
-$versionMatches = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=155\.8059\.1\.0$" -Quiet)
+$versionMatches = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=161\.8219\.0\.0$" -Quiet)
 if ($ForceWebRtcDownload -or (-not (Test-Path $webrtcLib)) -or (-not $versionMatches)) {
-    Write-Host "--> Setting up precompiled WebRTC SDK (m155.8059.1.0)..." -ForegroundColor Yellow
+    Write-Host "--> Setting up precompiled WebRTC SDK (m161.8219.0.0)..." -ForegroundColor Yellow
     & (Join-Path $scriptDir "setup_webrtc.ps1")
 } else {
-    Write-Host "--> Found existing WebRTC SDK (m155.8059.1.0) at $webrtcLib (skipping download)." -ForegroundColor Green
+    Write-Host "--> Found existing WebRTC SDK (m161.8219.0.0) at $webrtcLib (skipping download)." -ForegroundColor Green
 }
 
 # 3. Auto-detect Visual Studio generator if not specified

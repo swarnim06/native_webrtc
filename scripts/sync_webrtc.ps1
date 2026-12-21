@@ -1,5 +1,5 @@
 # ==============================================================================
-# Downloads pinned prebuilt libwebrtc (Shiguredo m155.8059.1.0) for Windows x64.
+# Downloads pinned prebuilt libwebrtc (Shiguredo m161.8219.0.0) for Windows x64.
 # ==============================================================================
 param(
     [switch]$Force,
@@ -15,7 +15,7 @@ $targetDir = Join-Path $thirdPartyDir "webrtc"
 $webrtcLib = Join-Path $targetDir "lib\webrtc.lib"
 $versionsFile = Join-Path $targetDir "VERSIONS"
 
-$expectedBuildVersion = "155.8059.1.0"
+$expectedBuildVersion = "161.8219.0.0"
 $releaseTag = "m$expectedBuildVersion"
 $archiveName = "webrtc.windows_x86_64.zip"
 
@@ -39,11 +39,22 @@ Write-Host "Downloading $url -> $targetDir" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $thirdPartyDir | Out-Null
 
 $tempZip = Join-Path $env:TEMP $archiveName
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Invoke-WebRequest -Uri $url -OutFile $tempZip -UseBasicParsing
+$curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+if ($curlCmd) {
+    & $curlCmd.Source -fL $url -o $tempZip
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
+        throw "curl.exe failed to download $url (exit code $LASTEXITCODE)"
+    }
+} else {
+    $ProgressPreference = "SilentlyContinue"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -Uri $url -OutFile $tempZip -UseBasicParsing
+}
 $computedSha = (Get-FileHash -Path $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "Downloaded $archiveName (sha256=$computedSha)" -ForegroundColor Cyan
-if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and ($computedSha -ne $ExpectedSha256.ToLowerInvariant())) {
+if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) { $ExpectedSha256 = "213324fe085b06c3a278d427a16a8e86ce5374924fc137f80753d054f191ed8e" }
+if ($computedSha -ne $ExpectedSha256.ToLowerInvariant()) {
     Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
     throw "SHA-256 checksum mismatch! expected=$ExpectedSha256 actual=$computedSha"
 }

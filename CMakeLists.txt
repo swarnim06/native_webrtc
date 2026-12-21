@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
+cmake_policy(SET CMP0091 NEW)
 project(rocc_webrtc_sdk VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -105,6 +106,9 @@ function(rocc_configure_sdk_target target_name is_shared)
             ${ROCC_WEBRTC_ADAPTER_SOURCES}
         )
         # LibWebRTC is linked strictly PRIVATE so no libwebrtc headers/macros leak to consumers.
+        if(WIN32)
+            rocc_apply_windows_libwebrtc_options(${target_name} TRUE)
+        endif()
         target_link_libraries(${target_name} PRIVATE LibWebRTC::LibWebRTC)
     endif()
 endfunction()
@@ -144,6 +148,7 @@ if(ROCC_BUILD_SHARED)
         )
         rocc_apply_compiler_options(rocc_webrtc_native)
         rocc_apply_platform_options(rocc_webrtc_native)
+        rocc_apply_windows_libwebrtc_options(rocc_webrtc_native FALSE)
         target_link_libraries(rocc_webrtc_native PRIVATE LibWebRTC::LibWebRTC)
     endif()
 
