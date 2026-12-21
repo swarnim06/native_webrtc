@@ -119,7 +119,7 @@ struct E2ELatencyTracker {
 
 private:
     friend class E2ELatencySink;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::unordered_map<uint32_t, TimePoint> submitted_;
     TimePoint measurement_start_{};
     bool measuring_{false};
