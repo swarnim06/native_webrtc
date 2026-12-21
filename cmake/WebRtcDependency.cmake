@@ -85,6 +85,7 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             winmm.lib
             ole32.lib
             oleaut32.lib
+            synchronization.lib
         )
     elseif(APPLE)
         list(APPEND _rocc_webrtc_defs WEBRTC_POSIX WEBRTC_MAC)
