@@ -104,18 +104,17 @@ struct E2ELatencyTracker {
         submitted_[sequence] = submitted_at;
     }
 
-    bool RecordReceived(uint32_t sequence, TimePoint received_at, double& latency_ms,
-                        double& time_to_first_frame_ms) {
+    bool RecordReceived(uint32_t sequence, TimePoint received_at, double& latency_ms) {
         std::lock_guard<std::mutex> lock(mu_);
         const auto it = submitted_.find(sequence);
         if (it == submitted_.end() || !measuring_) return false;
         latency_ms = std::chrono::duration<double, std::milli>(received_at - it->second).count();
-        if (first_frame_received_ == TimePoint{}) {
-            first_frame_received_ = received_at;
-            time_to_first_frame_ms =
-                std::chrono::duration<double, std::milli>(received_at - measurement_start_).count();
-        }
         return true;
+    }
+
+    double TimeToFirstFrameMs(TimePoint received_at) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return std::chrono::duration<double, std::milli>(received_at - measurement_start_).count();
     }
 
 private:
@@ -123,7 +122,6 @@ private:
     std::mutex mu_;
     std::unordered_map<uint32_t, TimePoint> submitted_;
     TimePoint measurement_start_{};
-    TimePoint first_frame_received_{};
     bool measuring_{false};
 };
 
@@ -146,14 +144,13 @@ public:
         if (sequence == 0) return;  // Warm-up frames are intentionally unmarked.
         const auto received_at = Clock::now();
         double latency_ms = 0.0;
-        double ttff_ms = -1.0;
-        if (!tracker_->RecordReceived(sequence, received_at, latency_ms, ttff_ms)) {
+        if (!tracker_->RecordReceived(sequence, received_at, latency_ms)) {
             marker_misses_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         std::lock_guard<std::mutex> lock(mu_);
         samples_ms_.push_back(latency_ms);
-        if (ttff_ms >= 0.0 && ttff_ms_ < 0.0) ttff_ms_ = ttff_ms;
+        if (ttff_ms_ < 0.0) ttff_ms_ = tracker_->TimeToFirstFrameMs(received_at);
     }
 
     E2ELatencySummary Summary() const {
@@ -1061,7 +1058,8 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                   << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
                   << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec
                   << " codecMatch=" << codec_match << " decDropped=" << dec_dropped
-                  << " freezes=" << freeze_count << "\n";
+                  << " freezes=" << freeze_count
+                  << " setupMs=" << std::fixed << std::setprecision(1) << p.tx_obs->setup_ms << "\n";
     };
 
     auto print_e2e = [](const char* label, const std::shared_ptr<E2ELatencySink>& sink) {
