@@ -3643,11 +3643,15 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
                                           size_t err_cap) {
     auto t = CopyTransceiverRef(tx);
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+#ifdef __APPLE__
     void* objc_factory = nullptr;
+#endif
     if (tx) {
         std::lock_guard<std::mutex> lock(tx->mutex);
         factory = tx->factory;
+#ifdef __APPLE__
         objc_factory = tx->objc_factory;
+#endif
     }
     if (!t || !factory) {
         WriteNativeErr(err_buf, err_cap, "Transceiver or factory is null");
