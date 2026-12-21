@@ -171,19 +171,40 @@ endif()
 
 function(rocc_copy_windows_runtime_dlls target_name)
     if(WIN32)
-        if(TARGET rocc::webrtc_shared)
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    $<TARGET_FILE:rocc::webrtc_shared>
-                    $<TARGET_FILE_DIR:${target_name}>
-            )
+        if(CMAKE_CONFIGURATION_TYPES)
+            set(_dest_dir "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+        else()
+            set(_dest_dir "${CMAKE_CURRENT_BINARY_DIR}")
         endif()
-        if(TARGET rocc_webrtc_native)
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    $<TARGET_FILE:rocc_webrtc_native>
-                    $<TARGET_FILE_DIR:${target_name}>
-            )
+        string(MD5 _dir_hash "${CMAKE_CURRENT_BINARY_DIR}")
+        set(_copy_target "rocc_copy_dlls_${_dir_hash}")
+        if(NOT TARGET ${_copy_target})
+            set(_copy_cmds)
+            set(_copy_deps)
+            if(TARGET rocc::webrtc_shared)
+                list(APPEND _copy_deps rocc_webrtc_shared)
+                list(APPEND _copy_cmds
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "${_dest_dir}"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:rocc::webrtc_shared>
+                        "${_dest_dir}"
+                )
+            endif()
+            if(TARGET rocc_webrtc_native)
+                list(APPEND _copy_deps rocc_webrtc_native)
+                list(APPEND _copy_cmds
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "${_dest_dir}"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:rocc_webrtc_native>
+                        "${_dest_dir}"
+                )
+            endif()
+            if(_copy_cmds)
+                add_custom_target(${_copy_target} ${_copy_cmds} DEPENDS ${_copy_deps})
+            endif()
+        endif()
+        if(TARGET ${_copy_target})
+            add_dependencies(${target_name} ${_copy_target})
         endif()
     endif()
 endfunction()

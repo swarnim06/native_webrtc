@@ -165,6 +165,7 @@ void ApplyEncodingSpec(const NativeEncodingSpec& spec, ::webrtc::RtpEncodingPara
 
 constexpr size_t kMaxPooledVideoSlots = 12;
 constexpr size_t kMaxPooledVideoBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxTotalPooledVideoBytes = 192u * 1024u * 1024u;
 
 void CopyPlaneRows(const uint8_t* src,
                    int src_stride,
@@ -194,18 +195,20 @@ public:
         std::unique_ptr<SdkPooledSlot> slot;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            // Pick the smallest cached slot that already satisfies required_bytes
+            // so small Call frames never get inflated into 1080p/4K allocations.
             size_t best_idx = slots_.size();
+            size_t best_cap = (std::numeric_limits<size_t>::max)();
             for (size_t i = 0; i < slots_.size(); ++i) {
-                if (slots_[i]->bytes.capacity() >= required_bytes) {
+                const size_t cap = slots_[i]->bytes.capacity();
+                if (cap >= required_bytes && cap < best_cap) {
                     best_idx = i;
-                    break;
+                    best_cap = cap;
                 }
-            }
-            if (best_idx == slots_.size() && !slots_.empty()) {
-                best_idx = 0;
             }
             if (best_idx < slots_.size()) {
                 slot = std::move(slots_[best_idx]);
+                total_pooled_bytes_ -= slot->bytes.capacity();
                 slots_.erase(slots_.begin() + static_cast<ptrdiff_t>(best_idx));
             }
         }
@@ -219,9 +222,13 @@ public:
     }
 
     void Release(std::unique_ptr<SdkPooledSlot> slot) {
-        if (!slot || slot->bytes.capacity() > kMaxPooledVideoBytes) return;
+        if (!slot) return;
+        const size_t cap = slot->bytes.capacity();
+        if (cap == 0 || cap > kMaxPooledVideoBytes) return;
         std::lock_guard<std::mutex> lock(mu_);
-        if (slots_.size() < kMaxPooledVideoSlots) {
+        if (slots_.size() < kMaxPooledVideoSlots &&
+            total_pooled_bytes_ <= kMaxTotalPooledVideoBytes - cap) {
+            total_pooled_bytes_ += cap;
             slots_.push_back(std::move(slot));
         }
     }
@@ -229,6 +236,7 @@ public:
 private:
     std::mutex mu_;
     std::vector<std::unique_ptr<SdkPooledSlot>> slots_;
+    size_t total_pooled_bytes_{0};
 };
 
 class PooledI420Buffer : public ::webrtc::I420BufferInterface {
@@ -893,15 +901,30 @@ public:
                                         nullptr, nullptr, nullptr);
                     }
                 } else {
-                    std::vector<uint8_t> bgra(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+                    const size_t bgra_bytes =
+                        static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+                    auto bgra_slot = frame_pool_
+                        ? frame_pool_->Acquire(bgra_bytes)
+                        : std::make_unique<SdkPooledSlot>();
+                    if (bgra_slot->bytes.size() < bgra_bytes) {
+                        bgra_slot->bytes.resize(bgra_bytes);
+                    }
                     const int bgra_stride = width * 4;
                     if (MacReadCvPixelBufferPlanes(
                             native_handle,
                             nullptr, 0, nullptr, 0,
-                            bgra.data(), bgra_stride, nullptr, nullptr, nullptr)) {
-                        return PushView(width, height, pixel_format, rotation_deg, ts_us,
-                                        bgra.data(), nullptr, nullptr, bgra_stride, 0, 0, bgra.size(),
-                                        nullptr, nullptr, nullptr);
+                            bgra_slot->bytes.data(), bgra_stride, nullptr, nullptr, nullptr)) {
+                        Error err = PushView(width, height, pixel_format, rotation_deg, ts_us,
+                                             bgra_slot->bytes.data(), nullptr, nullptr,
+                                             bgra_stride, 0, 0, bgra_bytes,
+                                             nullptr, nullptr, nullptr);
+                        if (frame_pool_) {
+                            frame_pool_->Release(std::move(bgra_slot));
+                        }
+                        return err;
+                    }
+                    if (frame_pool_) {
+                        frame_pool_->Release(std::move(bgra_slot));
                     }
                 }
             }
@@ -3620,11 +3643,15 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
                                           size_t err_cap) {
     auto t = CopyTransceiverRef(tx);
     ::webrtc::scoped_refptr<::webrtc::PeerConnectionFactoryInterface> factory;
+#ifdef __APPLE__
     void* objc_factory = nullptr;
+#endif
     if (tx) {
         std::lock_guard<std::mutex> lock(tx->mutex);
         factory = tx->factory;
+#ifdef __APPLE__
         objc_factory = tx->objc_factory;
+#endif
     }
     if (!t || !factory) {
         WriteNativeErr(err_buf, err_cap, "Transceiver or factory is null");

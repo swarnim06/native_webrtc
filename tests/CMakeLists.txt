@@ -15,6 +15,7 @@ endif()
 find_package(GTest CONFIG QUIET)
 
 if(NOT GTest_FOUND)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/googletest/CMakeLists.txt")
         set(gtest_force_shared_crt ${_rocc_test_gtest_shared_crt} CACHE BOOL "" FORCE)
         add_subdirectory("${CMAKE_SOURCE_DIR}/third_party/googletest"

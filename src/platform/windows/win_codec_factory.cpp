@@ -53,6 +53,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -582,6 +583,60 @@ std::vector<uint8_t> ExtractSequenceHeaderFromMediaType(IMFMediaType* media_type
     return header;
 }
 
+struct PooledMfSample {
+    ComPtr<IMFSample> sample;
+    ComPtr<IMFMediaBuffer> buffer;
+    size_t capacity{0};
+};
+
+// Reuses an IMFSample + IMFMediaBuffer only when no external consumer or async
+// MFT pipeline still holds a reference (sample refcount == 1, buffer <= 2).
+bool AcquirePooledMfSample(std::vector<PooledMfSample>& pool,
+                           size_t min_bytes,
+                           ComPtr<IMFSample>* out_sample,
+                           ComPtr<IMFMediaBuffer>* out_buffer,
+                           size_t max_slots = 4) {
+    if (min_bytes == 0 || !out_sample || !out_buffer) return false;
+    size_t best_idx = pool.size();
+    size_t best_cap = (std::numeric_limits<size_t>::max)();
+    for (size_t i = 0; i < pool.size(); ++i) {
+        auto& entry = pool[i];
+        if (entry.sample && entry.buffer && entry.capacity >= min_bytes &&
+            entry.capacity < best_cap) {
+            entry.sample->AddRef();
+            const ULONG refs = entry.sample->Release();
+            if (refs == 1) {
+                entry.buffer->AddRef();
+                const ULONG buf_refs = entry.buffer->Release();
+                if (buf_refs <= 2) {
+                    best_idx = i;
+                    best_cap = entry.capacity;
+                }
+            }
+        }
+    }
+    if (best_idx < pool.size()) {
+        *out_sample = pool[best_idx].sample;
+        *out_buffer = pool[best_idx].buffer;
+        return true;
+    }
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(min_bytes), &buf)) || !buf) {
+        return false;
+    }
+    ComPtr<IMFSample> sample;
+    if (FAILED(::MFCreateSample(&sample)) || !sample) {
+        return false;
+    }
+    sample->AddBuffer(buf.Get());
+    if (pool.size() < max_slots) {
+        pool.push_back(PooledMfSample{sample, buf, min_bytes});
+    }
+    *out_sample = std::move(sample);
+    *out_buffer = std::move(buf);
+    return true;
+}
+
 class WinMfVideoEncoder final : public ::webrtc::VideoEncoder {
 public:
     WinMfVideoEncoder(MfCodecKind kind,
@@ -778,7 +833,18 @@ public:
             ::VariantInit(&v);
             v.vt = VT_UI4;
             v.ulVal = target_bitrate_bps_;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+            const HRESULT mean_hr = codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+            ::VariantClear(&v);
+            if (FAILED(mean_hr) && !logged_mean_bitrate_fail_) {
+                logged_mean_bitrate_fail_ = true;
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] SetRates MeanBitRate failed for %s hr=0x%08lx\n",
+                             adapter_name_.c_str(), static_cast<unsigned long>(mean_hr));
+            }
+            ::VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = target_bitrate_bps_;
+            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
             ::VariantClear(&v);
         }
         if (parameters.framerate_fps > 0.5) {
@@ -822,12 +888,6 @@ private:
         int64_t encode_start_ms{0};
     };
 
-    struct PooledInputSample {
-        ComPtr<IMFSample> sample;
-        ComPtr<IMFMediaBuffer> buffer;
-        size_t capacity{0};
-    };
-
     void ReleaseLocked() {
         if (async_pump_) {
             async_pump_->Stop();
@@ -863,10 +923,12 @@ private:
         }
         is_async_ = false;
         input_is_nv12_ = true;
+        logged_mean_bitrate_fail_ = false;
         need_input_count_ = 0;
         next_pts_100ns_ = 0;
         consecutive_async_drain_misses_ = 0;
         input_sample_pool_.clear();
+        output_sample_pool_.clear();
         pending_frames_.clear();
         seq_header_.clear();
         initialized_ = false;
@@ -898,6 +960,8 @@ private:
         supports_d3d11_input_ = false;
         is_async_ = false;
         input_is_nv12_ = true;
+        output_sample_pool_.clear();
+        logged_mean_bitrate_fail_ = false;
         input_stream_id_ = 0;
         output_stream_id_ = 0;
         input_sample_pool_.clear();
@@ -922,6 +986,12 @@ private:
         bool mf_d3d11_aware = false;
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(transform_->GetAttributes(&attrs)) && attrs) {
+            const HRESULT ll_hr = attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            if (FAILED(ll_hr)) {
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] MF_LOW_LATENCY not supported by %s hr=0x%08lx\n",
+                             cand.friendly_name.c_str(), static_cast<unsigned long>(ll_hr));
+            }
             UINT32 d3d11_val = 0;
             if (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_val)) && d3d11_val != 0) {
                 mf_d3d11_aware = true;
@@ -1055,40 +1125,42 @@ private:
         }
 
         if (SUCCEEDED(transform_.As(&codec_api_)) && codec_api_) {
+            auto set_ui4 = [&](const GUID& key, ULONG value, const char* name) {
+                VARIANT v;
+                ::VariantInit(&v);
+                v.vt = VT_UI4;
+                v.ulVal = value;
+                const HRESULT set_hr = codec_api_->SetValue(&key, &v);
+                ::VariantClear(&v);
+                if (FAILED(set_hr)) {
+                    std::fprintf(stderr,
+                                 "[WinMfVideoEncoder] ICodecAPI %s failed for %s hr=0x%08lx\n",
+                                 name, cand.friendly_name.c_str(), static_cast<unsigned long>(set_hr));
+                }
+            };
+
             VARIANT v;
             ::VariantInit(&v);
             v.vt = VT_BOOL;
             v.boolVal = VARIANT_TRUE;
-            (void)codec_api_->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            const HRESULT ll_hr = codec_api_->SetValue(&CODECAPI_AVLowLatencyMode, &v);
             ::VariantClear(&v);
+            if (FAILED(ll_hr)) {
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] ICodecAPI AVLowLatencyMode failed for %s hr=0x%08lx\n",
+                             cand.friendly_name.c_str(), static_cast<unsigned long>(ll_hr));
+            }
 
-            ::VariantInit(&v);
-            v.vt = VT_UI4;
-            v.ulVal = 0;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
-            ::VariantClear(&v);
-
-            ::VariantInit(&v);
-            v.vt = VT_UI4;
-            v.ulVal = eAVEncCommonRateControlMode_CBR;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
-            ::VariantClear(&v);
-
-            ::VariantInit(&v);
-            v.vt = VT_UI4;
-            v.ulVal = start_bps;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            ::VariantClear(&v);
+            set_ui4(CODECAPI_AVEncMPVDefaultBPictureCount, 0, "DefaultBPictureCount");
+            set_ui4(CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_CBR, "RateControlMode");
+            set_ui4(CODECAPI_AVEncCommonMeanBitRate, start_bps, "MeanBitRate");
 
             const int kf_interval =
                 (kind_ == MfCodecKind::kH264 && codec_settings.H264().keyFrameInterval > 0)
                     ? codec_settings.H264().keyFrameInterval
                     : static_cast<int>(fps * 3);
-            ::VariantInit(&v);
-            v.vt = VT_UI4;
-            v.ulVal = static_cast<ULONG>(std::max(1, kf_interval));
-            (void)codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
-            ::VariantClear(&v);
+            set_ui4(CODECAPI_AVEncMPVGOPSize, static_cast<ULONG>(std::max(1, kf_interval)), "GOPSize");
         }
 
         if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
@@ -1125,37 +1197,7 @@ private:
     bool AcquirePooledInputSampleLocked(size_t total_bytes,
                                          ComPtr<IMFSample>* out_sample,
                                          ComPtr<IMFMediaBuffer>* out_buffer) {
-        for (auto& entry : input_sample_pool_) {
-            if (entry.sample && entry.buffer && entry.capacity >= total_bytes) {
-                entry.sample->AddRef();
-                const ULONG refs = entry.sample->Release();
-                if (refs == 1) {
-                    entry.buffer->AddRef();
-                    const ULONG buf_refs = entry.buffer->Release();
-                    // Pool owns 1 ref on buffer plus 1 ref held by IMFSample == 2.
-                    if (buf_refs <= 2) {
-                        *out_sample = entry.sample;
-                        *out_buffer = entry.buffer;
-                        return true;
-                    }
-                }
-            }
-        }
-        ComPtr<IMFMediaBuffer> buf;
-        if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(total_bytes), &buf)) || !buf) {
-            return false;
-        }
-        ComPtr<IMFSample> sample;
-        if (FAILED(::MFCreateSample(&sample)) || !sample) {
-            return false;
-        }
-        sample->AddBuffer(buf.Get());
-        if (input_sample_pool_.size() < 4) {
-            input_sample_pool_.push_back(PooledInputSample{sample, buf, total_bytes});
-        }
-        *out_sample = std::move(sample);
-        *out_buffer = std::move(buf);
-        return true;
+        return AcquirePooledMfSample(input_sample_pool_, total_bytes, out_sample, out_buffer);
     }
 
     struct GpuNv12Surface {
@@ -1442,12 +1484,13 @@ private:
             MFT_OUTPUT_DATA_BUFFER out_buf{};
             out_buf.dwStreamID = output_stream_id_;
             if (!mft_allocates) {
-                if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
-                ComPtr<IMFMediaBuffer> mem;
                 const DWORD min_floor = std::max<DWORD>(256 * 1024, width_ * height_);
                 const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, min_floor);
-                if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
-                local_sample->AddBuffer(mem.Get());
+                ComPtr<IMFMediaBuffer> mem;
+                if (!AcquirePooledMfSample(output_sample_pool_, alloc_sz, &local_sample, &mem)) {
+                    return false;
+                }
+                (void)mem->SetCurrentLength(0);
                 out_buf.pSample = local_sample.Get();
             }
 
@@ -1547,11 +1590,13 @@ private:
 
         ::webrtc::EncodedImage encoded;
         if (is_key && !has_param_header && can_prepend_seq_header) {
-            std::vector<uint8_t> combined;
-            combined.reserve(seq_header_.size() + static_cast<size_t>(cur_len));
-            combined.insert(combined.end(), seq_header_.begin(), seq_header_.end());
-            combined.insert(combined.end(), data, data + cur_len);
-            encoded.SetEncodedData(::webrtc::EncodedImageBuffer::Create(combined.data(), combined.size()));
+            const size_t total_size = seq_header_.size() + static_cast<size_t>(cur_len);
+            auto enc_buf = ::webrtc::EncodedImageBuffer::Create(total_size);
+            if (enc_buf && enc_buf->data()) {
+                std::memcpy(enc_buf->data(), seq_header_.data(), seq_header_.size());
+                std::memcpy(enc_buf->data() + seq_header_.size(), data, static_cast<size_t>(cur_len));
+                encoded.SetEncodedData(std::move(enc_buf));
+            }
         } else {
             encoded.SetEncodedData(::webrtc::EncodedImageBuffer::Create(data, static_cast<size_t>(cur_len)));
         }
@@ -1606,7 +1651,9 @@ private:
     uint32_t target_bitrate_bps_{2'000'000};
     LONGLONG next_pts_100ns_{0};
     int consecutive_async_drain_misses_{0};
-    std::vector<PooledInputSample> input_sample_pool_;
+    std::vector<PooledMfSample> input_sample_pool_;
+    std::vector<PooledMfSample> output_sample_pool_;
+    bool logged_mean_bitrate_fail_{false};
     std::deque<PendingFrameMeta> pending_frames_;
     std::vector<uint8_t> seq_header_;
 
@@ -1695,8 +1742,9 @@ public:
 
         ComMtaScope com;
 
+        ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buf;
-        if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(input_image.size()), &buf)) || !buf) {
+        if (!AcquirePooledMfSample(input_sample_pool_, input_image.size(), &sample, &buf)) {
             return WEBRTC_VIDEO_CODEC_ERROR;
         }
         BYTE* dst = nullptr;
@@ -1709,13 +1757,10 @@ public:
         buf->Unlock();
         buf->SetCurrentLength(static_cast<DWORD>(input_image.size()));
 
-        ComPtr<IMFSample> sample;
-        if (FAILED(::MFCreateSample(&sample)) || !sample) {
-            return WEBRTC_VIDEO_CODEC_ERROR;
-        }
-        sample->AddBuffer(buf.Get());
         if (input_image.frame_type() == ::webrtc::VideoFrameType::kVideoFrameKey) {
             (void)sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        } else {
+            (void)sample->DeleteItem(MFSampleExtension_CleanPoint);
         }
         const LONGLONG pts_100ns = next_pts_100ns_;
         next_pts_100ns_ += 333'333LL;
@@ -1826,6 +1871,8 @@ private:
         out_height_ = 0;
         out_stride_ = 0;
         consecutive_async_drain_misses_ = 0;
+        input_sample_pool_.clear();
+        output_sample_pool_.clear();
     }
 
     void ReleaseLocked() {
@@ -2099,14 +2146,15 @@ private:
             MFT_OUTPUT_DATA_BUFFER out_buf{};
             out_buf.dwStreamID = output_stream_id_;
             if (!mft_allocates) {
-                if (FAILED(::MFCreateSample(&local_sample)) || !local_sample) return false;
                 const DWORD buf_w = std::max<DWORD>(coded_width_, out_width_);
                 const DWORD buf_h = std::max<DWORD>(coded_height_, out_height_);
                 const DWORD fallback_sz = std::max<DWORD>(1, buf_w * buf_h * 3 / 2);
                 const DWORD alloc_sz = std::max<DWORD>(stream_info.cbSize, fallback_sz);
                 ComPtr<IMFMediaBuffer> mem;
-                if (FAILED(::MFCreateMemoryBuffer(alloc_sz, &mem)) || !mem) return false;
-                local_sample->AddBuffer(mem.Get());
+                if (!AcquirePooledMfSample(output_sample_pool_, alloc_sz, &local_sample, &mem)) {
+                    return false;
+                }
+                (void)mem->SetCurrentLength(0);
                 out_buf.pSample = local_sample.Get();
             }
 
@@ -2336,6 +2384,8 @@ private:
     LONGLONG next_pts_100ns_{0};
     int consecutive_async_drain_misses_{0};
     std::deque<PendingTimestamp> pending_timestamps_;
+    std::vector<PooledMfSample> input_sample_pool_;
+    std::vector<PooledMfSample> output_sample_pool_;
 
     ComPtr<IMFActivate> activate_;
     ComPtr<IMFTransform> transform_;

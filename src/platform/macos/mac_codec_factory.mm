@@ -26,6 +26,7 @@
 #include "sdk/objc/native/api/video_decoder_factory.h"
 #include "sdk/objc/native/api/video_encoder_factory.h"
 #include "sdk/objc/native/api/video_frame_buffer.h"
+#include "third_party/libyuv/include/libyuv/planar_functions.h"
 
 namespace {
 
@@ -100,10 +101,11 @@ NSString *H264VariantKey(NSString *plid, NSDictionary<NSString *, NSString *> *p
 }
 
 NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *AdvertiseSupportedH264Level52Variants(
-    id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> inner,
     NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs,
-    NSMutableDictionary<NSString *, NSNumber *> *probeCache) {
-    if (!inner || !HasHardwareVideoEncoder(kCMVideoCodecType_H264)) {
+    BOOL hwSupported,
+    NSMutableDictionary<NSString *, NSNumber *> *probeCache,
+    BOOL (^probeBlock)(RTC_OBJC_TYPE(RTCVideoCodecInfo) *candidate)) {
+    if (!probeBlock || !hwSupported) {
         return codecs;
     }
 
@@ -139,8 +141,7 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *AdvertiseSupportedH264Level52Varian
         if (cached != nil) {
             supported = [cached boolValue];
         } else {
-            id<RTC_OBJC_TYPE(RTCVideoEncoder)> probe = [inner createEncoder:candidate];
-            supported = (probe != nil);
+            supported = probeBlock(candidate);
             probeCache[variantKey] = @(supported);
         }
         if (supported) {
@@ -195,11 +196,15 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
         _inner = inner;
         _preferHwCodec = preferHwCodec;
         NSMutableDictionary<NSString *, NSNumber *> *probeCache = [NSMutableDictionary dictionary];
+        const BOOL hwH264Enc = HasHardwareVideoEncoder(kCMVideoCodecType_H264);
+        BOOL (^probeEnc)(RTC_OBJC_TYPE(RTCVideoCodecInfo) *) = ^BOOL(RTC_OBJC_TYPE(RTCVideoCodecInfo) *candidate) {
+            return [_inner createEncoder:candidate] != nil;
+        };
         _supportedCodecs = AdvertiseSupportedH264Level52Variants(
-            _inner, [_inner supportedCodecs], probeCache);
+            [_inner supportedCodecs], hwH264Enc, probeCache, probeEnc);
         if ([_inner respondsToSelector:@selector(implementations)]) {
             _implementations = AdvertiseSupportedH264Level52Variants(
-                _inner, [_inner implementations], probeCache);
+                [_inner implementations], hwH264Enc, probeCache, probeEnc);
         } else {
             _implementations = _supportedCodecs;
         }
@@ -246,6 +251,44 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
 
 @end
 
+@interface RoccMacHwDecoderFactory : NSObject <RTC_OBJC_TYPE(RTCVideoDecoderFactory)>
+- (instancetype)initWithInner:(id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)inner;
+@end
+
+@implementation RoccMacHwDecoderFactory {
+    id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)> _inner;
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *_supportedCodecs;
+}
+
+- (instancetype)initWithInner:(id<RTC_OBJC_TYPE(RTCVideoDecoderFactory)>)inner {
+    if (self = [super init]) {
+        _inner = inner;
+        NSMutableDictionary<NSString *, NSNumber *> *probeCache = [NSMutableDictionary dictionary];
+        const BOOL hwH264Dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
+        NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *expanded =
+            AdvertiseSupportedH264Level52Variants(
+                [_inner supportedCodecs],
+                hwH264Dec,
+                probeCache,
+                ^BOOL(RTC_OBJC_TYPE(RTCVideoCodecInfo) *candidate) {
+                    return [_inner createDecoder:candidate] != nil;
+                });
+        _supportedCodecs = SortCodecsForHw(expanded);
+    }
+    return self;
+}
+
+- (nullable id<RTC_OBJC_TYPE(RTCVideoDecoder)>)createDecoder:
+    (RTC_OBJC_TYPE(RTCVideoCodecInfo) *)info {
+    return [_inner createDecoder:info];
+}
+
+- (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)supportedCodecs {
+    return _supportedCodecs;
+}
+
+@end
+
 namespace rocc::webrtc::internal {
 
 std::unique_ptr<::webrtc::VideoEncoderFactory> CreateMacVideoEncoderFactory(
@@ -258,7 +301,9 @@ std::unique_ptr<::webrtc::VideoEncoderFactory> CreateMacVideoEncoderFactory(
 }
 
 std::unique_ptr<::webrtc::VideoDecoderFactory> CreateMacVideoDecoderFactory() {
-    return ::webrtc::ObjCToNativeVideoDecoderFactory([[RTCDefaultVideoDecoderFactory alloc] init]);
+    RTCDefaultVideoDecoderFactory* base = [[RTCDefaultVideoDecoderFactory alloc] init];
+    RoccMacHwDecoderFactory* wrapped = [[RoccMacHwDecoderFactory alloc] initWithInner:base];
+    return ::webrtc::ObjCToNativeVideoDecoderFactory(wrapped);
 }
 
 bool CreateMacPeerConnectionFactory(RoccNativeFactory* out_factory,
@@ -652,18 +697,14 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
         const uint8_t* src_uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 1));
         const int src_suv = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(px, 1));
         if (src_y && src_uv) {
-            for (int r = 0; r < h; ++r) {
-                std::memcpy(static_cast<uint8_t*>(dst_nv12_y) + static_cast<size_t>(r) * dst_nv12_sy,
-                            src_y + static_cast<size_t>(r) * src_sy,
-                            static_cast<size_t>(w));
-            }
+            libyuv::CopyPlane(src_y, src_sy,
+                              static_cast<uint8_t*>(dst_nv12_y), dst_nv12_sy,
+                              w, h);
             const int uv_h = (h + 1) / 2;
             const int uv_row = ((w + 1) / 2) * 2;
-            for (int r = 0; r < uv_h; ++r) {
-                std::memcpy(static_cast<uint8_t*>(dst_nv12_uv) + static_cast<size_t>(r) * dst_nv12_suv,
-                            src_uv + static_cast<size_t>(r) * src_suv,
-                            static_cast<size_t>(uv_row));
-            }
+            libyuv::CopyPlane(src_uv, src_suv,
+                              static_cast<uint8_t*>(dst_nv12_uv), dst_nv12_suv,
+                              uv_row, uv_h);
             if (out_is_nv12) *out_is_nv12 = 1;
             ok = true;
         }
@@ -671,11 +712,9 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
         const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(px));
         const int src_stride = static_cast<int>(CVPixelBufferGetBytesPerRow(px));
         if (src) {
-            for (int r = 0; r < h; ++r) {
-                std::memcpy(static_cast<uint8_t*>(dst_bgra) + static_cast<size_t>(r) * dst_bgra_stride,
-                            src + static_cast<size_t>(r) * src_stride,
-                            static_cast<size_t>(w) * 4u);
-            }
+            libyuv::CopyPlane(src, src_stride,
+                              static_cast<uint8_t*>(dst_bgra), dst_bgra_stride,
+                              w * 4, h);
             if (out_is_nv12) *out_is_nv12 = 0;
             ok = true;
         }
@@ -736,12 +775,15 @@ void MacProbeHardwareCodecSupport(void* objc_factory,
 
         const bool vt_h264_dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
         const bool vt_h265_dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+        const bool vt_av1_dec = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
         for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in decCodecs) {
             NSString* upper = [info.name uppercaseString];
             if ([upper isEqualToString:@"H264"] && h264_dec) {
                 *h264_dec = *h264_dec || vt_h264_dec;
             } else if (([upper isEqualToString:@"H265"] || [upper isEqualToString:@"HEVC"]) && h265_dec) {
                 *h265_dec = *h265_dec || vt_h265_dec;
+            } else if ([upper isEqualToString:@"AV1"] && av1_dec) {
+                *av1_dec = *av1_dec || vt_av1_dec;
             }
         }
     }

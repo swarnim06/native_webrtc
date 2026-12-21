@@ -767,7 +767,9 @@ Result<std::shared_ptr<DataChannel>> PeerConnection::OpenDataChannel(
 }
 
 Error PeerConnection::CreateDataChannel(const std::string& label, bool ordered) {
-    return CreateDataChannel(label, DataChannelConfig{.ordered = ordered});
+    DataChannelConfig cfg;
+    cfg.ordered = ordered;
+    return CreateDataChannel(label, cfg);
 }
 
 Error PeerConnection::CreateDataChannel(const std::string& label,
