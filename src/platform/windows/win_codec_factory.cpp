@@ -49,6 +49,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -56,6 +57,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -404,12 +406,43 @@ struct MftProbeInfo {
     bool available() const noexcept { return !name.empty(); }
 };
 
+std::string BuildMftCandidateKey(IMFActivate* activate) {
+    if (!activate) return {};
+    GUID clsid{};
+    if (SUCCEEDED(activate->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid))) {
+        wchar_t buf[64]{};
+        const int chars = ::StringFromGUID2(clsid, buf, 64);
+        if (chars > 0) {
+            std::string key = "clsid:";
+            key.reserve(key.size() + static_cast<size_t>(chars));
+            for (int i = 0; i < chars && buf[i] != L'\0'; ++i) {
+                key.push_back(static_cast<char>(buf[i]));
+            }
+            return key;
+        }
+    }
+    UINT32 len = 0;
+    if (SUCCEEDED(activate->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute, &len)) && len > 0) {
+        std::wstring ws(len + 1, L'\0');
+        if (SUCCEEDED(activate->GetString(MFT_ENUM_HARDWARE_URL_Attribute, ws.data(), len + 1, &len))) {
+            std::string key = "hwurl:";
+            key.reserve(key.size() + len);
+            for (UINT32 i = 0; i < len && ws[i] != L'\0'; ++i) {
+                key.push_back(ws[i] <= 0x7f ? static_cast<char>(ws[i]) : '?');
+            }
+            return key;
+        }
+    }
+    return {};
+}
+
 void AppendMftCandidates(const GUID& category,
                          const GUID& subtype,
                          bool is_input_compressed,
                          UINT32 flags,
                          bool is_hardware,
                          const MfCodecDescriptor& desc,
+                         std::unordered_set<std::string>& seen_keys,
                          std::vector<MftCandidate>& out) {
     MFT_REGISTER_TYPE_INFO type_info{MFMediaType_Video, subtype};
     IMFActivate** activates = nullptr;
@@ -427,14 +460,17 @@ void AppendMftCandidates(const GUID& category,
     }
     for (UINT32 i = 0; i < count; ++i) {
         if (activates[i]) {
-            MftCandidate cand;
-            cand.activate = activates[i];
-            cand.friendly_name = ReadActivateFriendlyName(activates[i]);
-            if (cand.friendly_name.empty()) {
-                cand.friendly_name = is_hardware ? desc.hw_fallback_label : desc.sw_fallback_label;
+            const std::string key = BuildMftCandidateKey(activates[i]);
+            if (key.empty() || seen_keys.insert(key).second) {
+                MftCandidate cand;
+                cand.activate = activates[i];
+                cand.friendly_name = ReadActivateFriendlyName(activates[i]);
+                if (cand.friendly_name.empty()) {
+                    cand.friendly_name = is_hardware ? desc.hw_fallback_label : desc.sw_fallback_label;
+                }
+                cand.is_hardware = is_hardware;
+                out.push_back(std::move(cand));
             }
-            cand.is_hardware = is_hardware;
-            out.push_back(std::move(cand));
             activates[i]->Release();
         }
     }
@@ -448,6 +484,7 @@ std::vector<MftCandidate> EnumerateMftCandidates(MfCodecKind kind, bool is_encod
     }
     ComMtaScope com;
     std::vector<MftCandidate> candidates;
+    std::unordered_set<std::string> seen_keys;
     if (FAILED(::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
         return candidates;
     }
@@ -462,6 +499,7 @@ std::vector<MftCandidate> EnumerateMftCandidates(MfCodecKind kind, bool is_encod
             pass.flags,
             pass.is_hardware,
             desc,
+            seen_keys,
             candidates);
     }
     ::MFShutdown();
@@ -1938,12 +1976,22 @@ private:
                 // an avoidable cross-adapter copy. If the MFT LUID cannot be resolved,
                 // retain the existing CPU-backed output path.
                 ComPtr<IDXGIAdapter1> matched_adapter = FindAdapterForMft(cand.activate.Get());
-                if (matched_adapter) {
+                if (!matched_adapter) {
+                    std::fprintf(stderr,
+                                 "[WinMfVideoDecoder] D3D11 output disabled for %s: no matching DXGI adapter for MFT LUID; falling back to CPU output.\n",
+                                 cand.friendly_name.c_str());
+                } else {
                     D3D_FEATURE_LEVEL feature_level{};
-                    if (SUCCEEDED(::D3D11CreateDevice(
-                            matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
-                            &d3d_device_, &feature_level, nullptr)) && d3d_device_) {
+                    HRESULT d3d_hr = ::D3D11CreateDevice(
+                        matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                        &d3d_device_, &feature_level, nullptr);
+                    if (FAILED(d3d_hr) || !d3d_device_) {
+                        std::fprintf(stderr,
+                                     "[WinMfVideoDecoder] D3D11 output disabled for %s: D3D11CreateDevice failed hr=0x%08lx; falling back to CPU output.\n",
+                                     cand.friendly_name.c_str(), static_cast<unsigned long>(d3d_hr));
+                        d3d_device_.Reset();
+                    } else {
                         // The decoded texture may be consumed/read back on WebRTC
                         // worker threads different from the MFT output thread.
                         ComPtr<ID3D10Multithread> multithread;
@@ -1951,13 +1999,21 @@ private:
                             multithread->SetMultithreadProtected(TRUE);
                         }
                         UINT reset_token = 0;
-                        if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_ &&
-                            SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token)) &&
-                            SUCCEEDED(transform_->ProcessMessage(
+                        HRESULT mgr_hr = ::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_);
+                        if (SUCCEEDED(mgr_hr) && dxgi_manager_) {
+                            mgr_hr = dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token);
+                        }
+                        if (SUCCEEDED(mgr_hr) && dxgi_manager_) {
+                            mgr_hr = transform_->ProcessMessage(
                                 MFT_MESSAGE_SET_D3D_MANAGER,
-                                reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())))) {
+                                reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get()));
+                        }
+                        if (SUCCEEDED(mgr_hr) && dxgi_manager_) {
                             d3d_manager_set_ = true;
                         } else {
+                            std::fprintf(stderr,
+                                         "[WinMfVideoDecoder] D3D11 output disabled for %s: DXGI manager setup failed hr=0x%08lx; falling back to CPU output.\n",
+                                         cand.friendly_name.c_str(), static_cast<unsigned long>(mgr_hr));
                             dxgi_manager_.Reset();
                             d3d_device_.Reset();
                         }
@@ -2105,6 +2161,7 @@ private:
                 return;
             }
         }
+        native_output_active_ = false;
 
         const int w = static_cast<int>(out_width_);
         const int h = static_cast<int>(out_height_);
@@ -2754,6 +2811,14 @@ private:
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     if (desc.Format != DXGI_FORMAT_NV12) return nullptr;
+    if (crop_width <= 0 || crop_height <= 0 || crop_x < 0 || crop_y < 0 ||
+        (crop_x & 1) != 0 || (crop_y & 1) != 0 ||
+        static_cast<UINT>(crop_x) >= desc.Width ||
+        static_cast<UINT>(crop_y) >= desc.Height ||
+        static_cast<UINT>(crop_width) > desc.Width - static_cast<UINT>(crop_x) ||
+        static_cast<UINT>(crop_height) > desc.Height - static_cast<UINT>(crop_y)) {
+        return nullptr;
+    }
     UINT subresource_index = 0;
     if (FAILED(dxgi_buffer->GetSubresourceIndex(&subresource_index)) ||
         subresource_index >= desc.MipLevels * desc.ArraySize) return nullptr;

@@ -614,7 +614,7 @@ bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceive
                                const std::string& codec_name,
                                const char* label);
 
-void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
+bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                                     int console_w,
                                     int console_h,
                                     int console_fps,
@@ -727,8 +727,9 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         c.rx_obs->remote = c.tx;
         (void)c.tx->CreateDataChannel("km");
         c.vsender = c.tx->AddTrack(console_track, {"rocc_console_stream"}).value();
+        bool codec_pref_ok = true;
         for (const auto& tx : c.tx->GetTransceivers()) {
-            (void)ApplyVideoCodecPreference(tx, codec_preference_name, "console sender");
+            codec_pref_ok &= ApplyVideoCodecPreference(tx, codec_preference_name, "console sender");
         }
         RtpEncodingConfig c_enc;
         c_enc.max_bitrate_bps = (i == 1) ? 500'000 : 4'000'000;
@@ -749,7 +750,10 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         a.vsender = a.tx->AddTrack(call_vtrack, {"rocc_call_stream"}).value();
         (void)a.tx->AddTrack(call_atrack, {"rocc_call_stream"});
         for (const auto& tx : a.tx->GetTransceivers()) {
-            (void)ApplyVideoCodecPreference(tx, codec_preference_name, "call sender");
+            codec_pref_ok &= ApplyVideoCodecPreference(tx, codec_preference_name, "call sender");
+        }
+        if (!codec_pref_ok) {
+            return false;
         }
         RtpEncodingConfig a_enc;
         a_enc.max_bitrate_bps = 1'500'000;
@@ -916,6 +920,7 @@ void RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         call_pairs[i].tx->Close();
         call_pairs[i].rx->Close();
     }
+    return all_connected;
 }
 
 
@@ -967,14 +972,14 @@ bool ApplyVideoCodecPreference(const std::shared_ptr<RtpTransceiver>& transceive
 
 struct MatrixCase { const char* label; int width; int height; int fps; };
 
-void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
+bool RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
                              const std::string& codec_filter,
                              const std::string& case_filter) {
     const auto send_caps = client.GetSenderCapabilities(MediaKind::Video);
     const auto recv_caps = client.GetReceiverCapabilities(MediaKind::Video);
     if (!send_caps.ok() || !recv_caps.ok()) {
         std::cerr << "[Matrix] Could not query sender/receiver video capabilities.\n";
-        return;
+        return false;
     }
     const auto hw = client.GetHardwareCodecSupport();
 #if defined(_WIN32) && defined(_M_X64)
@@ -1008,6 +1013,7 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
         {"4K30", 3840, 2160, 30}, {"4K60", 3840, 2160, 60},
     };
     size_t executed_cases = 0;
+    bool all_cases_ok = true;
     const std::string normalized_codec_filter = NormalizeCodecName(codec_filter);
     for (const auto& codec : codecs) {
         if (!normalized_codec_filter.empty() && NormalizeCodecName(codec) != normalized_codec_filter) continue;
@@ -1032,8 +1038,10 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
                 const double cpu_start_sec = GetProcessCpuSeconds();
                 const uint64_t rss_start_bytes = GetProcessRssBytes();
                 const auto wall_start = Clock::now();
-                RunConnectedSixPcRoccBenchmark(client, test.width, test.height, test.fps,
-                                               640, 480, duration_ms, codec, codec_preference_name);
+                const bool case_ok = RunConnectedSixPcRoccBenchmark(
+                    client, test.width, test.height, test.fps,
+                    640, 480, duration_ms, codec, codec_preference_name);
+                all_cases_ok &= case_ok;
                 const auto wall_end = Clock::now();
                 const double cpu_end_sec = GetProcessCpuSeconds();
                 const uint64_t rss_end_bytes = GetProcessRssBytes();
@@ -1049,13 +1057,15 @@ void RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
                           << " rssStartMB=" << rss_start_mb
                           << " rssEndMB=" << rss_end_mb
                           << " rssDeltaMB=" << (rss_end_mb - rss_start_mb)
-                          << " (includes peer/SDP/ICE setup)\\n";
+                          << " (includes peer/SDP/ICE setup)\n";
             }
         }
     }
     if (executed_cases == 0) {
         std::cerr << "[ERROR] No matching supported matrix cases. Check --codec, --case, and local codec capabilities.\n";
+        return false;
     }
+    return all_cases_ok;
 }
 
 }  // namespace
@@ -1101,10 +1111,10 @@ int main(int argc, char* argv[]) {
     }
 
     if (run_matrix) {
-        RunCodecBenchmarkMatrix(*client, matrix_duration_ms, matrix_repeats,
-                                 matrix_codec_filter, matrix_case_filter);
+        const bool ok = RunCodecBenchmarkMatrix(*client, matrix_duration_ms, matrix_repeats,
+                                                matrix_codec_filter, matrix_case_filter);
         client->Shutdown();
-        return 0;
+        return ok ? 0 : 1;
     }
 
     std::cout << "=== ROCC Native WebRTC Media Pipeline Benchmark ===\n";

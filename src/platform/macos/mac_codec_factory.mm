@@ -51,10 +51,59 @@ int RoccCodecRank(RTC_OBJC_TYPE(RTCVideoCodecInfo) * info) {
     return 10;
 }
 
+bool ParseH264LevelByte(NSString *plid, unsigned int *outLevel) {
+    if (!plid || plid.length != 6 || !outLevel) return false;
+    unsigned int level = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:[plid substringFromIndex:4]];
+    if (![scanner scanHexInt:&level] || ![scanner isAtEnd]) return false;
+    *outLevel = level;
+    return true;
+}
+
+bool HasHardwareVideoEncoder(CMVideoCodecType codecType) {
+    if (@available(macOS 10.14, *)) {
+        CFArrayRef encoderList = nullptr;
+        if (VTCopyVideoEncoderList(nullptr, &encoderList) != noErr || !encoderList) {
+            return false;
+        }
+        bool found = false;
+        const CFIndex count = CFArrayGetCount(encoderList);
+        for (CFIndex i = 0; i < count; ++i) {
+            CFDictionaryRef entry = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(encoderList, i));
+            if (!entry || CFGetTypeID(entry) != CFDictionaryGetTypeID()) continue;
+            CFNumberRef typeNum = static_cast<CFNumberRef>(
+                CFDictionaryGetValue(entry, kVTVideoEncoderList_CodecType));
+            int32_t entryCodecType = 0;
+            if (!typeNum || CFGetTypeID(typeNum) != CFNumberGetTypeID() ||
+                !CFNumberGetValue(typeNum, kCFNumberSInt32Type, &entryCodecType) ||
+                static_cast<CMVideoCodecType>(entryCodecType) != codecType) {
+                continue;
+            }
+            CFBooleanRef isHw = static_cast<CFBooleanRef>(
+                CFDictionaryGetValue(entry, kVTVideoEncoderList_IsHardwareAccelerated));
+            if (isHw && CFGetTypeID(isHw) == CFBooleanGetTypeID() && CFBooleanGetValue(isHw)) {
+                found = true;
+                break;
+            }
+        }
+        CFRelease(encoderList);
+        return found;
+    }
+    return false;
+}
+
+NSString *H264VariantKey(NSString *plid, NSDictionary<NSString *, NSString *> *params) {
+    NSString *packetizationMode = params[@"packetization-mode"];
+    return [NSString stringWithFormat:@"%@|pm=%@",
+                                      [plid lowercaseString],
+                                      packetizationMode != nil ? packetizationMode : @""];
+}
+
 NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *AdvertiseSupportedH264Level52Variants(
     id<RTC_OBJC_TYPE(RTCVideoEncoderFactory)> inner,
-    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs) {
-    if (!inner || !VTIsHardwareEncodeSupported(kCMVideoCodecType_H264)) {
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *codecs,
+    NSMutableDictionary<NSString *, NSNumber *> *probeCache) {
+    if (!inner || !HasHardwareVideoEncoder(kCMVideoCodecType_H264)) {
         return codecs;
     }
 
@@ -63,34 +112,40 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *AdvertiseSupportedH264Level52Varian
     for (RTC_OBJC_TYPE(RTCVideoCodecInfo) *codec in codecs) {
         NSString *plid = [codec.parameters[@"profile-level-id"] lowercaseString];
         if ([codec.name caseInsensitiveCompare:@"H264"] == NSOrderedSame && plid.length == 6) {
-            [knownFormats addObject:plid];
+            [knownFormats addObject:H264VariantKey(plid, codec.parameters)];
         }
     }
 
     // Advertise a higher level as a distinct local capability, rather than
-    // rewriting the codec selected by SDP negotiation. Probe the exact variant
-    // through the wrapped factory; if it cannot create it, do not advertise it.
+    // rewriting the codec selected by SDP negotiation. Probe each exact variant
+    // once through the wrapped factory; if it cannot create it, do not advertise it.
     for (RTC_OBJC_TYPE(RTCVideoCodecInfo) *codec in codecs) {
         if ([codec.name caseInsensitiveCompare:@"H264"] != NSOrderedSame) continue;
         NSString *plid = [codec.parameters[@"profile-level-id"] lowercaseString];
-        if (plid.length != 6) continue;
-
         unsigned int level = 0;
-        NSScanner *scanner = [NSScanner scannerWithString:[plid substringFromIndex:4]];
-        if (![scanner scanHexInt:&level] || level >= 0x34) continue;
+        if (!ParseH264LevelByte(plid, &level) || level >= 0x34) continue;
 
         NSString *higherPlid = [[plid substringToIndex:4] stringByAppendingString:@"34"];
-        if ([knownFormats containsObject:higherPlid]) continue;
+        NSString *variantKey = H264VariantKey(higherPlid, codec.parameters);
+        if ([knownFormats containsObject:variantKey]) continue;
 
         NSMutableDictionary<NSString *, NSString *> *params =
-            [NSMutableDictionary dictionaryWithDictionary:(codec.parameters ?: @{})];
+            [NSMutableDictionary dictionaryWithDictionary:(codec.parameters != nil ? codec.parameters : @{})];
         params[@"profile-level-id"] = higherPlid;
         RTC_OBJC_TYPE(RTCVideoCodecInfo) *candidate =
             [[RTC_OBJC_TYPE(RTCVideoCodecInfo) alloc] initWithName:codec.name parameters:params];
-        id<RTC_OBJC_TYPE(RTCVideoEncoder)> probe = [inner createEncoder:candidate];
-        if (probe != nil) {
+        NSNumber *cached = probeCache[variantKey];
+        BOOL supported = NO;
+        if (cached != nil) {
+            supported = [cached boolValue];
+        } else {
+            id<RTC_OBJC_TYPE(RTCVideoEncoder)> probe = [inner createEncoder:candidate];
+            supported = (probe != nil);
+            probeCache[variantKey] = @(supported);
+        }
+        if (supported) {
             [result addObject:candidate];
-            [knownFormats addObject:higherPlid];
+            [knownFormats addObject:variantKey];
         }
     }
     return result;
@@ -106,6 +161,16 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
                               const int rb = RoccCodecRank(b);
                               if (ra < rb) return NSOrderedAscending;
                               if (ra > rb) return NSOrderedDescending;
+                              if ([a.name caseInsensitiveCompare:@"H264"] == NSOrderedSame &&
+                                  [b.name caseInsensitiveCompare:@"H264"] == NSOrderedSame) {
+                                  unsigned int la = 0;
+                                  unsigned int lb = 0;
+                                  const bool hasA = ParseH264LevelByte(a.parameters[@"profile-level-id"], &la);
+                                  const bool hasB = ParseH264LevelByte(b.parameters[@"profile-level-id"], &lb);
+                                  if (hasA && hasB && la != lb) {
+                                      return (la > lb) ? NSOrderedAscending : NSOrderedDescending;
+                                  }
+                              }
                               return NSOrderedSame;
                           }];
 }
@@ -129,9 +194,12 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *SortCodecsForHw(
     if (self = [super init]) {
         _inner = inner;
         _preferHwCodec = preferHwCodec;
-        _supportedCodecs = AdvertiseSupportedH264Level52Variants(_inner, [_inner supportedCodecs]);
+        NSMutableDictionary<NSString *, NSNumber *> *probeCache = [NSMutableDictionary dictionary];
+        _supportedCodecs = AdvertiseSupportedH264Level52Variants(
+            _inner, [_inner supportedCodecs], probeCache);
         if ([_inner respondsToSelector:@selector(implementations)]) {
-            _implementations = AdvertiseSupportedH264Level52Variants(_inner, [_inner implementations]);
+            _implementations = AdvertiseSupportedH264Level52Variants(
+                _inner, [_inner implementations], probeCache);
         } else {
             _implementations = _supportedCodecs;
         }
