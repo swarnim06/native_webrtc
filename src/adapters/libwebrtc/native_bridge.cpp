@@ -43,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -702,8 +703,8 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
     f->worker_thread_raw = nullptr;
 #else
     if (f->adm) {
-        if (f->worker_thread) {
-            f->worker_thread->BlockingCall([&] { (void)f->adm->Terminate(); });
+        if (f->worker_thread_raw) {
+            f->worker_thread_raw->BlockingCall([&] { (void)f->adm->Terminate(); });
         } else {
             (void)f->adm->Terminate();
         }
@@ -1289,7 +1290,9 @@ int NativePc_SendData(RoccNativePc* pc,
         WriteErr(err_buf, err_cap, std::string("DataChannel not found: ") + label);
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
-    ::webrtc::CopyOnWriteBuffer buf(data ? reinterpret_cast<const uint8_t*>(data) : nullptr, len);
+    ::webrtc::CopyOnWriteBuffer buf = (data && len > 0)
+        ? ::webrtc::CopyOnWriteBuffer(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data), len))
+        : ::webrtc::CopyOnWriteBuffer();
     if (!dc->Send(::webrtc::DataBuffer(std::move(buf), binary))) {
         WriteErr(err_buf, err_cap, "DataChannel Send failed");
         return static_cast<int>(ErrorCode::OperationFailed);
@@ -1417,7 +1420,9 @@ int NativeDataChannel_Send(RoccNativeDataChannel* dc,
         WriteErr(err_buf, err_cap, "DataChannel is closed or null");
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    ::webrtc::CopyOnWriteBuffer buf(data, len);
+    ::webrtc::CopyOnWriteBuffer buf = (data && len > 0)
+        ? ::webrtc::CopyOnWriteBuffer(std::span<const uint8_t>(data, len))
+        : ::webrtc::CopyOnWriteBuffer();
     if (!ref->Send(::webrtc::DataBuffer(std::move(buf), binary))) {
         WriteErr(err_buf, err_cap, "DataChannel Send failed");
         return static_cast<int>(ErrorCode::OperationFailed);

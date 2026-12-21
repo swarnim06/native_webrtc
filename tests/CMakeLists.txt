@@ -55,6 +55,7 @@ if(DEFINED _rocc_unit_sdk_target)
         unit/sdp_ice_conversion_test.cpp
         unit/media_api_test.cpp
         unit/factory_registry_test.cpp
+        unit/windows_mft_enumeration_test.cpp
     )
     target_include_directories(rocc_sdk_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(rocc_sdk_unit_tests PRIVATE
@@ -82,7 +83,6 @@ if(TARGET rocc::webrtc_shared)
     add_executable(rocc_sdk_integration_tests
         integration/sdk_integration_tests.cpp
     )
-    target_include_directories(rocc_sdk_integration_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(rocc_sdk_integration_tests PRIVATE
         rocc::webrtc_shared
         GTest::gtest_main
@@ -105,7 +105,6 @@ elseif(TARGET rocc::webrtc_static)
     add_executable(rocc_sdk_integration_tests
         integration/sdk_integration_tests.cpp
     )
-    target_include_directories(rocc_sdk_integration_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(rocc_sdk_integration_tests PRIVATE
         rocc::webrtc_static
         GTest::gtest_main

@@ -110,7 +110,7 @@ if (-not (Test-Path $toolchainFile)) {
 # 2. Download precompiled WebRTC SDK if missing or mismatched version
 $webrtcLib = Join-Path $projectRoot "third_party\webrtc\lib\webrtc.lib"
 $versionsFile = Join-Path $projectRoot "third_party\webrtc\VERSIONS"
-$versionMatches = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=155\.8059\.1\.0$" -Quiet)
+$versionMatches = (Test-Path $versionsFile) -and [bool](Select-String -Path $versionsFile -Pattern "^WEBRTC_BUILD_VERSION=161\.8219\.0\.0$" -Quiet)
 if ($ForceWebRtcDownload -or (-not (Test-Path $webrtcLib)) -or (-not $versionMatches)) {
     Write-Host "--> Setting up precompiled WebRTC SDK (m161.8219.0.0)..." -ForegroundColor Yellow
     & (Join-Path $scriptDir "setup_webrtc.ps1")

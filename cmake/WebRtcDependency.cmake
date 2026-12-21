@@ -110,7 +110,8 @@ if(NOT TARGET LibWebRTC::LibWebRTC)
             find_library(_fw_path_${_fw} ${_fw} REQUIRED)
             list(APPEND _rocc_webrtc_links "${_fw_path_${_fw}}")
         endforeach()
-        list(APPEND _rocc_webrtc_links pthread dl)
+        # M161's prebuilt libwebrtc.a references __cxa_rethrow_primary_exception from libc++abi.
+        list(APPEND _rocc_webrtc_links c++abi pthread dl)
         set_target_properties(LibWebRTC::LibWebRTC PROPERTIES
             INTERFACE_LINK_OPTIONS "-Wl,-ObjC"
         )
