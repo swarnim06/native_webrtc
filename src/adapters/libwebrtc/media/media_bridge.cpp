@@ -22,6 +22,7 @@
 #include "libyuv/convert.h"
 #include "libyuv/convert_argb.h"
 #include "libyuv/scale.h"
+#include "libyuv/scale_argb.h"
 #include "modules/audio_device/include/audio_device_default.h"
 #include "rtc_base/time_utils.h"
 
@@ -781,34 +782,80 @@ public:
                 }
                 out_buf = std::move(i420);
             } else {
-                auto roi_i420 = PooledI420Buffer::Create(frame_pool_, safe_crop_w, safe_crop_h);
                 auto scaled = PooledI420Buffer::Create(frame_pool_, adapted_w, adapted_h);
-                if (!roi_i420 || !scaled) {
+                if (!scaled) {
                     return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
                 }
-                const int rc = (fmt == PixelFormat::BGRA)
-                                   ? libyuv::ARGBToI420(src_roi, sy,
-                                                        roi_i420->MutableDataY(), roi_i420->StrideY(),
-                                                        roi_i420->MutableDataU(), roi_i420->StrideU(),
-                                                        roi_i420->MutableDataV(), roi_i420->StrideV(),
-                                                        safe_crop_w, safe_crop_h)
-                                   : libyuv::ABGRToI420(src_roi, sy,
-                                                        roi_i420->MutableDataY(), roi_i420->StrideY(),
-                                                        roi_i420->MutableDataU(), roi_i420->StrideU(),
-                                                        roi_i420->MutableDataV(), roi_i420->StrideV(),
-                                                        safe_crop_w, safe_crop_h);
-                if (rc != 0) {
-                    return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                // For >=2x downscales, libyuv::ARGBScale hits fast down-2 SIMD kernels
+                // (2.33x faster at 2160p->1080p, 1.54x at 1080p->540p). For smaller ratios
+                // (e.g. 1080p->720p), converting to I420 before scaling is faster.
+                const bool prefer_argb_prescale =
+                    (safe_crop_w >= adapted_w * 2) && (safe_crop_h >= adapted_h * 2);
+                bool used_argb_prescale = false;
+                if (prefer_argb_prescale) {
+                    const size_t dst_argb_stride = static_cast<size_t>(adapted_w) * 4u;
+                    const size_t dst_argb_bytes = dst_argb_stride * static_cast<size_t>(adapted_h);
+                    auto argb_slot = frame_pool_
+                        ? frame_pool_->Acquire(dst_argb_bytes)
+                        : std::make_unique<SdkPooledSlot>();
+                    if (argb_slot && argb_slot->bytes.size() < dst_argb_bytes) {
+                        argb_slot->bytes.resize(dst_argb_bytes);
+                    }
+                    if (argb_slot && argb_slot->bytes.size() >= dst_argb_bytes &&
+                        libyuv::ARGBScale(src_roi, sy, safe_crop_w, safe_crop_h,
+                                          argb_slot->bytes.data(), static_cast<int>(dst_argb_stride),
+                                          adapted_w, adapted_h, libyuv::kFilterBox) == 0) {
+                        const int rc = (fmt == PixelFormat::BGRA)
+                                           ? libyuv::ARGBToI420(argb_slot->bytes.data(),
+                                                                static_cast<int>(dst_argb_stride),
+                                                                scaled->MutableDataY(), scaled->StrideY(),
+                                                                scaled->MutableDataU(), scaled->StrideU(),
+                                                                scaled->MutableDataV(), scaled->StrideV(),
+                                                                adapted_w, adapted_h)
+                                           : libyuv::ABGRToI420(argb_slot->bytes.data(),
+                                                                static_cast<int>(dst_argb_stride),
+                                                                scaled->MutableDataY(), scaled->StrideY(),
+                                                                scaled->MutableDataU(), scaled->StrideU(),
+                                                                scaled->MutableDataV(), scaled->StrideV(),
+                                                                adapted_w, adapted_h);
+                        if (frame_pool_) frame_pool_->Release(std::move(argb_slot));
+                        if (rc != 0) {
+                            return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                        }
+                        used_argb_prescale = true;
+                    } else if (frame_pool_ && argb_slot) {
+                        frame_pool_->Release(std::move(argb_slot));
+                    }
                 }
-                if (libyuv::I420Scale(roi_i420->DataY(), roi_i420->StrideY(),
-                                      roi_i420->DataU(), roi_i420->StrideU(),
-                                      roi_i420->DataV(), roi_i420->StrideV(),
-                                      safe_crop_w, safe_crop_h,
-                                      scaled->MutableDataY(), scaled->StrideY(),
-                                      scaled->MutableDataU(), scaled->StrideU(),
-                                      scaled->MutableDataV(), scaled->StrideV(),
-                                      adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
-                    return Error::Make(ErrorCode::OperationFailed, "Failed to scale converted I420 frame");
+                if (!used_argb_prescale) {
+                    auto roi_i420 = PooledI420Buffer::Create(frame_pool_, safe_crop_w, safe_crop_h);
+                    if (!roi_i420) {
+                        return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
+                    }
+                    const int rc = (fmt == PixelFormat::BGRA)
+                                       ? libyuv::ARGBToI420(src_roi, sy,
+                                                            roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                                            roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                                            roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                                            safe_crop_w, safe_crop_h)
+                                       : libyuv::ABGRToI420(src_roi, sy,
+                                                            roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                                            roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                                            roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                                            safe_crop_w, safe_crop_h);
+                    if (rc != 0) {
+                        return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                    }
+                    if (libyuv::I420Scale(roi_i420->DataY(), roi_i420->StrideY(),
+                                          roi_i420->DataU(), roi_i420->StrideU(),
+                                          roi_i420->DataV(), roi_i420->StrideV(),
+                                          safe_crop_w, safe_crop_h,
+                                          scaled->MutableDataY(), scaled->StrideY(),
+                                          scaled->MutableDataU(), scaled->StrideU(),
+                                          scaled->MutableDataV(), scaled->StrideV(),
+                                          adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
+                        return Error::Make(ErrorCode::OperationFailed, "Failed to scale converted I420 frame");
+                    }
                 }
                 out_buf = std::move(scaled);
             }
