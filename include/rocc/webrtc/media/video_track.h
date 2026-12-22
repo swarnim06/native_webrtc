@@ -37,6 +37,19 @@ public:
     virtual void OnFrame(const VideoFrame& frame) = 0;
 };
 
+/**
+ * @brief Zero-copy sink receiving borrowed VideoFrameView planes synchronously.
+ *
+ * The plane pointers in @p view are valid only for the duration of OnFrameView().
+ * Consumers that need to retain pixels asynchronously must copy them before returning.
+ * Exceptions thrown by OnFrameView() are caught and logged by the SDK.
+ */
+class ROCC_WEBRTC_API VideoFrameViewSink {
+public:
+    virtual ~VideoFrameViewSink() = default;
+    virtual void OnFrameView(const VideoFrameView& view) = 0;
+};
+
 class ROCC_WEBRTC_API VideoTrack final : public MediaTrack {
 public:
     class Impl;
@@ -60,6 +73,8 @@ public:
 
     void AddSink(std::shared_ptr<VideoSink> sink);
     void RemoveSink(const std::shared_ptr<VideoSink>& sink);
+    void AddViewSink(std::shared_ptr<VideoFrameViewSink> sink);
+    void RemoveViewSink(const std::shared_ptr<VideoFrameViewSink>& sink);
     void ClearSinks();
 
 private:

@@ -859,4 +859,65 @@ TEST(MediaApiTest, SinkDispatchHandlesReentrantAddRemoveAndExpiredSinks) {
     client->Shutdown();
 }
 
+TEST(MediaApiTest, VideoFrameViewSinkReceivesZeroCopyFramesAndCoexistsWithOwningSink) {
+    class RecordingViewSink : public VideoFrameViewSink {
+    public:
+        void OnFrameView(const VideoFrameView& view) override {
+            ASSERT_TRUE(view.IsValid());
+            last_w.store(view.width);
+            last_h.store(view.height);
+            last_fmt.store(static_cast<int>(view.format));
+            count.fetch_add(1);
+        }
+        std::atomic<int> count{0};
+        std::atomic<int> last_w{0};
+        std::atomic<int> last_h{0};
+        std::atomic<int> last_fmt{-1};
+    };
+    class ThrowingViewSink : public VideoFrameViewSink {
+    public:
+        void OnFrameView(const VideoFrameView&) override {
+            calls.fetch_add(1);
+            throw std::runtime_error("boom-view-sink");
+        }
+        std::atomic<int> calls{0};
+    };
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("view-v0", vsrc).value();
+
+    auto view_sink = std::make_shared<RecordingViewSink>();
+    auto bad_view_sink = std::make_shared<ThrowingViewSink>();
+    vtrack->AddViewSink(bad_view_sink);
+    vtrack->AddViewSink(view_sink);
+
+    // View-sink-only path must deliver valid frames without any owning VideoSink.
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 48, 1000)).ok());
+    EXPECT_EQ(bad_view_sink->calls.load(), 1);
+    EXPECT_EQ(view_sink->count.load(), 1);
+    EXPECT_EQ(view_sink->last_w.load(), 64);
+    EXPECT_EQ(view_sink->last_h.load(), 48);
+
+    // Coexistence with an owning VideoSink.
+    auto owning_sink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(owning_sink);
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 48, 34000)).ok());
+    EXPECT_EQ(view_sink->count.load(), 2);
+    EXPECT_EQ(owning_sink->Count(), 1);
+
+    // Removing the owning sink must keep the view sink attached.
+    vtrack->RemoveSink(owning_sink);
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 48, 67000)).ok());
+    EXPECT_EQ(view_sink->count.load(), 3);
+    EXPECT_EQ(owning_sink->Count(), 1);
+
+    vtrack->ClearSinks();
+    client->Shutdown();
+}
+
 }  // namespace
