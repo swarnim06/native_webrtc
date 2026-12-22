@@ -699,7 +699,14 @@ public:
         target_bitrate_bps_ = std::max<uint32_t>(
             150'000,
             (codec_settings->startBitrate > 0 ? codec_settings->startBitrate : 2'000) * 1000u);
-        next_pts_100ns_ = 0;
+        {
+            std::lock_guard<std::mutex> rate_lock(rate_mutex_);
+            pending_bitrate_bps_ = target_bitrate_bps_;
+            pending_fps_ = 0;
+            pending_rate_dirty_ = false;
+            paused_ = false;
+        }
+        pts_state_ = {};
         consecutive_async_drain_misses_ = 0;
         pending_frames_.clear();
         initialized_ = true;
@@ -720,7 +727,28 @@ public:
 
     int32_t Encode(const ::webrtc::VideoFrame& frame,
                    const std::vector<::webrtc::VideoFrameType>* frame_types) override {
-        std::lock_guard<std::mutex> lock(mutex_);
+        bool is_paused = false;
+        bool has_pending_bitrate = false;
+        uint32_t pending_bitrate_bps = 0;
+        uint32_t pending_fps = 0;
+        {
+            std::lock_guard<std::mutex> rate_lock(rate_mutex_);
+            is_paused = paused_;
+            if (pending_rate_dirty_) {
+                has_pending_bitrate = true;
+                pending_bitrate_bps = pending_bitrate_bps_;
+                pending_rate_dirty_ = false;
+            }
+            if (pending_fps_ > 0) {
+                pending_fps = pending_fps_;
+                pending_fps_ = 0;
+            }
+        }
+        if (is_paused) {
+            return WEBRTC_VIDEO_CODEC_OK;
+        }
+
+        std::unique_lock<std::mutex> lock(mutex_);
         if (!initialized_ || !transform_ || !callback_) {
             return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
         }
@@ -729,6 +757,43 @@ public:
         }
 
         ComMtaScope com;
+
+        if (pending_fps > 0) {
+            fps_ = pending_fps;
+        }
+        if (has_pending_bitrate && pending_bitrate_bps > 0 &&
+            pending_bitrate_bps != target_bitrate_bps_ && codec_api_) {
+            ComPtr<ICodecAPI> api = codec_api_;
+            const bool should_log_fail = !logged_mean_bitrate_fail_;
+            const std::string adapter_name = adapter_name_;
+            lock.unlock();
+
+            VARIANT v;
+            ::VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = pending_bitrate_bps;
+            const HRESULT mean_hr = api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+            ::VariantClear(&v);
+            if (FAILED(mean_hr) && should_log_fail) {
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] SetRates MeanBitRate failed for %s hr=0x%08lx\n",
+                             adapter_name.c_str(), static_cast<unsigned long>(mean_hr));
+            }
+            ::VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = pending_bitrate_bps;
+            (void)api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+            ::VariantClear(&v);
+
+            lock.lock();
+            if (!initialized_ || !transform_ || !callback_) {
+                return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+            }
+            target_bitrate_bps_ = pending_bitrate_bps;
+            if (FAILED(mean_hr)) {
+                logged_mean_bitrate_fail_ = true;
+            }
+        }
 
         if (frame_types) {
             for (const auto ft : *frame_types) {
@@ -739,10 +804,10 @@ public:
             }
         }
 
-        const LONGLONG dur_100ns =
-            10'000'000LL / static_cast<LONGLONG>(std::max<uint32_t>(1, fps_));
-        const LONGLONG pts_100ns = next_pts_100ns_;
-        next_pts_100ns_ += dur_100ns;
+        const uint32_t safe_fps = std::max<uint32_t>(1, fps_);
+        const LONGLONG dur_100ns = 10'000'000LL / static_cast<LONGLONG>(safe_fps);
+        const LONGLONG pts_100ns =
+            ComputeSamplePts100ns(pts_state_, frame.timestamp_us(), safe_fps);
         bool used_d3d_sample = false;
         ComPtr<IMFSample> input_sample;
         if (supports_d3d11_input_ &&
@@ -823,32 +888,21 @@ public:
     }
 
     void SetRates(const RateControlParameters& parameters) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!initialized_ || !codec_api_) return;
-
+        std::lock_guard<std::mutex> rate_lock(rate_mutex_);
         const uint32_t sum_bps = parameters.bitrate.get_sum_bps();
-        if (sum_bps > 0 && sum_bps != target_bitrate_bps_) {
-            target_bitrate_bps_ = sum_bps;
-            VARIANT v;
-            ::VariantInit(&v);
-            v.vt = VT_UI4;
-            v.ulVal = target_bitrate_bps_;
-            const HRESULT mean_hr = codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            ::VariantClear(&v);
-            if (FAILED(mean_hr) && !logged_mean_bitrate_fail_) {
-                logged_mean_bitrate_fail_ = true;
-                std::fprintf(stderr,
-                             "[WinMfVideoEncoder] SetRates MeanBitRate failed for %s hr=0x%08lx\n",
-                             adapter_name_.c_str(), static_cast<unsigned long>(mean_hr));
+        if (sum_bps == 0) {
+            paused_ = true;
+            pending_bitrate_bps_ = 0;
+            pending_rate_dirty_ = false;
+        } else {
+            paused_ = false;
+            if (sum_bps != pending_bitrate_bps_) {
+                pending_bitrate_bps_ = sum_bps;
+                pending_rate_dirty_ = true;
             }
-            ::VariantInit(&v);
-            v.vt = VT_UI4;
-            v.ulVal = target_bitrate_bps_;
-            (void)codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
-            ::VariantClear(&v);
         }
-        if (parameters.framerate_fps > 0.5) {
-            fps_ = static_cast<uint32_t>(parameters.framerate_fps + 0.5);
+        if (parameters.framerate_fps > 0.0) {
+            pending_fps_ = ClampEncoderFps(parameters.framerate_fps);
         }
     }
 
@@ -925,7 +979,14 @@ private:
         input_is_nv12_ = true;
         logged_mean_bitrate_fail_ = false;
         need_input_count_ = 0;
-        next_pts_100ns_ = 0;
+        pts_state_ = {};
+        {
+            std::lock_guard<std::mutex> rate_lock(rate_mutex_);
+            pending_bitrate_bps_ = 0;
+            pending_fps_ = 0;
+            pending_rate_dirty_ = false;
+            paused_ = false;
+        }
         consecutive_async_drain_misses_ = 0;
         input_sample_pool_.clear();
         output_sample_pool_.clear();
@@ -1649,7 +1710,12 @@ private:
     uint32_t height_{0};
     uint32_t fps_{30};
     uint32_t target_bitrate_bps_{2'000'000};
-    LONGLONG next_pts_100ns_{0};
+    SamplePtsState pts_state_{};
+    mutable std::mutex rate_mutex_;
+    uint32_t pending_bitrate_bps_{0};
+    uint32_t pending_fps_{0};
+    bool pending_rate_dirty_{false};
+    bool paused_{false};
     int consecutive_async_drain_misses_{0};
     std::vector<PooledMfSample> input_sample_pool_;
     std::vector<PooledMfSample> output_sample_pool_;
