@@ -262,7 +262,7 @@ uint8_t* VideoFrame::MutablePlaneV() noexcept {
     return data.data() + y_bytes + u_bytes;
 }
 
-bool VideoFrame::CopyToBGRA(uint8_t* dst_bgra, int dst_stride_bytes) const noexcept {
+bool VideoFrameView::CopyToBGRA(uint8_t* dst_bgra, int dst_stride_bytes) const noexcept {
     if (!IsValid() || !dst_bgra || width > (std::numeric_limits<int>::max)() / 4 ||
         dst_stride_bytes < width * 4) {
         return false;
@@ -284,14 +284,18 @@ bool VideoFrame::CopyToBGRA(uint8_t* dst_bgra, int dst_stride_bytes) const noexc
         static_cast<int>(format),
         width,
         height,
-        PlaneY(),
+        plane_y,
         sy,
-        PlaneU(),
+        plane_u,
         su,
-        PlaneV(),
+        plane_v,
         sv,
         dst_bgra,
         dst_stride_bytes);
+}
+
+bool VideoFrame::CopyToBGRA(uint8_t* dst_bgra, int dst_stride_bytes) const noexcept {
+    return VideoFrameView::FromFrame(*this).CopyToBGRA(dst_bgra, dst_stride_bytes);
 }
 
 namespace {

@@ -60,6 +60,7 @@ struct ROCC_WEBRTC_API VideoFrameView {
     size_t data_size{0};
 
     [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool CopyToBGRA(uint8_t* dst_bgra, int dst_stride_bytes) const noexcept;
     [[nodiscard]] static VideoFrameView FromFrame(const VideoFrame& frame) noexcept;
     [[nodiscard]] static VideoFrameView FromBuffer(
         const VideoFrameBuffer& buffer,

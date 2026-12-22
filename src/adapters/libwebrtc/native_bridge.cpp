@@ -562,7 +562,7 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     f->log_fn = log_fn;
     f->log_ctx = log_ctx;
 
-    f->adm = enable_audio ? CreateSdkAudioDeviceModule() : nullptr;
+    f->adm = enable_audio ? CreateSdkAudioDeviceModule(log_fn, log_ctx) : nullptr;
 
 #ifdef __APPLE__
     if (!CreateMacPeerConnectionFactory(f, enable_video, prefer_hw_codecs)) {
@@ -732,6 +732,7 @@ void NativeFactory_Destroy(RoccNativeFactory* f) {
         } else {
             (void)f->adm->Terminate();
         }
+        ClearSdkAudioDeviceModuleLog(f->adm.get());
         f->adm = nullptr;
     }
     f->worker_thread_raw = nullptr;
