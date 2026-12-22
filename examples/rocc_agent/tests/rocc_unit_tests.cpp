@@ -300,6 +300,63 @@ void TestSplitSessionRoleWireCompatibility() {
     }
 }
 
+void TestIceRecoveryPolicy() {
+    using webrtc_demo::IceRecoveryAction;
+    using webrtc_demo::IceRecoveryPolicy;
+    using rocc::webrtc::IceConnectionState;
+    using Clock = std::chrono::steady_clock;
+
+    IceRecoveryPolicy::Config cfg;
+    cfg.max_restarts = 3;
+    cfg.base_backoff = std::chrono::milliseconds(1000);
+    cfg.max_backoff = std::chrono::milliseconds(4000);
+    cfg.disconnected_grace = std::chrono::milliseconds(5000);
+    IceRecoveryPolicy policy(cfg);
+
+    auto t = Clock::now();
+
+    // First failure restarts immediately.
+    EXPECT_EQ(policy.OnIceStateChanged(IceConnectionState::Failed, t),
+              IceRecoveryAction::RestartIce);
+    EXPECT_EQ(policy.AttemptCount(), 1);
+
+    // Repeated failure before backoff expires is suppressed.
+    EXPECT_EQ(policy.OnIceStateChanged(IceConnectionState::Failed, t + std::chrono::milliseconds(500)),
+              IceRecoveryAction::None);
+
+    // After 1s backoff, second attempt fires (next backoff = 2s).
+    t += std::chrono::milliseconds(1000);
+    EXPECT_EQ(policy.Poll(t), IceRecoveryAction::RestartIce);
+    EXPECT_EQ(policy.AttemptCount(), 2);
+    EXPECT_EQ(policy.Poll(t + std::chrono::milliseconds(1500)), IceRecoveryAction::None);
+
+    // After 2s backoff, third attempt fires (next backoff = 4s).
+    t += std::chrono::milliseconds(2000);
+    EXPECT_EQ(policy.Poll(t), IceRecoveryAction::RestartIce);
+    EXPECT_EQ(policy.AttemptCount(), 3);
+
+    // After 4s backoff, budget is exhausted -> GiveUp once, then None.
+    t += std::chrono::milliseconds(4000);
+    EXPECT_EQ(policy.Poll(t), IceRecoveryAction::GiveUp);
+    EXPECT_TRUE(policy.Exhausted());
+    EXPECT_EQ(policy.OnIceStateChanged(IceConnectionState::Failed, t + std::chrono::seconds(10)),
+              IceRecoveryAction::None);
+
+    // Recovery resets budget and timers.
+    EXPECT_EQ(policy.OnIceStateChanged(IceConnectionState::Connected, t + std::chrono::seconds(11)),
+              IceRecoveryAction::None);
+    EXPECT_EQ(policy.AttemptCount(), 0);
+    EXPECT_FALSE(policy.Exhausted());
+
+    // Disconnected waits for grace period before escalating to RestartIce.
+    t += std::chrono::seconds(20);
+    EXPECT_EQ(policy.OnIceStateChanged(IceConnectionState::Disconnected, t),
+              IceRecoveryAction::None);
+    EXPECT_EQ(policy.Poll(t + std::chrono::milliseconds(4999)), IceRecoveryAction::None);
+    EXPECT_EQ(policy.Poll(t + std::chrono::milliseconds(5000)), IceRecoveryAction::RestartIce);
+    EXPECT_EQ(policy.AttemptCount(), 1);
+}
+
 } // namespace
 
 int main() {
@@ -309,6 +366,7 @@ int main() {
     TestPerfectNegotiationState();
     TestUrlAndSdpValidation();
     TestSplitSessionRoleWireCompatibility();
+    TestIceRecoveryPolicy();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All ROCC protocol & Perfect Negotiation unit tests passed." << std::endl;

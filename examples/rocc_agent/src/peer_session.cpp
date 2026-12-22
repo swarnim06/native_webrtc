@@ -78,6 +78,87 @@ bool PerfectNegotiationState::OnIceCandidateReceived(const rocc::IceCandidateInf
 }
 
 // -----------------------------------------------------------------------------
+// IceRecoveryPolicy
+// -----------------------------------------------------------------------------
+
+IceRecoveryPolicy::IceRecoveryPolicy() : config_(Config{}) {}
+
+IceRecoveryPolicy::IceRecoveryPolicy(Config config) : config_(config) {}
+
+std::chrono::milliseconds IceRecoveryPolicy::BackoffForAttempt(int attempt) const noexcept {
+    if (attempt <= 1) return config_.base_backoff;
+    std::chrono::milliseconds delay = config_.base_backoff;
+    for (int i = 1; i < attempt; ++i) {
+        if (delay >= config_.max_backoff / 2) {
+            return config_.max_backoff;
+        }
+        delay *= 2;
+    }
+    return (std::min)(delay, config_.max_backoff);
+}
+
+IceRecoveryAction IceRecoveryPolicy::TryScheduleRestart(std::chrono::steady_clock::time_point now) {
+    if (exhausted_) return IceRecoveryAction::None;
+    if (next_retry_at_.has_value() && now < *next_retry_at_) {
+        return IceRecoveryAction::None;
+    }
+    if (attempts_ >= config_.max_restarts) {
+        exhausted_ = true;
+        next_retry_at_.reset();
+        return IceRecoveryAction::GiveUp;
+    }
+    ++attempts_;
+    next_retry_at_ = now + BackoffForAttempt(attempts_);
+    return IceRecoveryAction::RestartIce;
+}
+
+IceRecoveryAction IceRecoveryPolicy::OnIceStateChanged(
+    rocc::webrtc::IceConnectionState state,
+    std::chrono::steady_clock::time_point now) {
+    last_state_ = state;
+    switch (state) {
+        case rocc::webrtc::IceConnectionState::Connected:
+        case rocc::webrtc::IceConnectionState::Completed:
+            Reset();
+            return IceRecoveryAction::None;
+        case rocc::webrtc::IceConnectionState::Disconnected:
+            if (!disconnected_since_.has_value()) {
+                disconnected_since_ = now;
+            }
+            return IceRecoveryAction::None;
+        case rocc::webrtc::IceConnectionState::Failed:
+            disconnected_since_.reset();
+            return TryScheduleRestart(now);
+        case rocc::webrtc::IceConnectionState::Closed:
+            disconnected_since_.reset();
+            next_retry_at_.reset();
+            return IceRecoveryAction::None;
+        default:
+            return IceRecoveryAction::None;
+    }
+}
+
+IceRecoveryAction IceRecoveryPolicy::Poll(std::chrono::steady_clock::time_point now) {
+    if (exhausted_) return IceRecoveryAction::None;
+    if (last_state_ == rocc::webrtc::IceConnectionState::Failed) {
+        return TryScheduleRestart(now);
+    }
+    if (last_state_ == rocc::webrtc::IceConnectionState::Disconnected &&
+        disconnected_since_.has_value() &&
+        (now - *disconnected_since_) >= config_.disconnected_grace) {
+        return TryScheduleRestart(now);
+    }
+    return IceRecoveryAction::None;
+}
+
+void IceRecoveryPolicy::Reset() noexcept {
+    attempts_ = 0;
+    exhausted_ = false;
+    disconnected_since_.reset();
+    next_retry_at_.reset();
+}
+
+// -----------------------------------------------------------------------------
 // PeerSession::ObserverAdapter
 // -----------------------------------------------------------------------------
 
@@ -98,17 +179,25 @@ public:
     void OnIceConnectionStateChanged(rocc::webrtc::IceConnectionState new_state) override {
         auto self = session_.lock();
         if (!self || self->closed_) return;
-        if (new_state == rocc::webrtc::IceConnectionState::Failed) {
+        IceRecoveryAction action = IceRecoveryAction::None;
+        int attempt = 0;
+        std::shared_ptr<rocc::webrtc::PeerConnection> pc;
+        {
+            std::lock_guard<std::mutex> lock(self->state_mutex_);
+            action = self->ice_recovery_.OnIceStateChanged(
+                new_state, std::chrono::steady_clock::now());
+            attempt = self->ice_recovery_.AttemptCount();
+            pc = self->pc_;
+        }
+        if (action == IceRecoveryAction::RestartIce && pc) {
             std::cerr << "[Peer:" << self->SessionTag()
-                      << "] ICE connection failed; triggering ICE restart" << std::endl;
-            std::shared_ptr<rocc::webrtc::PeerConnection> pc;
-            {
-                std::lock_guard<std::mutex> lock(self->state_mutex_);
-                pc = self->pc_;
-            }
-            if (pc) {
-                (void)pc->RestartIce();
-            }
+                      << "] ICE connection failed; triggering ICE restart (attempt "
+                      << attempt << ")" << std::endl;
+            (void)pc->RestartIce();
+        } else if (action == IceRecoveryAction::GiveUp) {
+            std::cerr << "[Peer:" << self->SessionTag()
+                      << "] ICE recovery exhausted after " << attempt
+                      << " restart attempt(s)" << std::endl;
         }
     }
 
@@ -734,12 +823,26 @@ void PeerSession::SendHeartbeatDataChannelMessage(const std::string& payload) {
 
 void PeerSession::CollectStats() {
     if (closed_) return;
+    IceRecoveryAction action = IceRecoveryAction::None;
+    int attempt = 0;
     std::shared_ptr<rocc::webrtc::PeerConnection> pc;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        action = ice_recovery_.Poll(std::chrono::steady_clock::now());
+        attempt = ice_recovery_.AttemptCount();
         pc = pc_;
     }
     if (!pc) return;
+    if (action == IceRecoveryAction::RestartIce) {
+        std::cerr << "[Peer:" << SessionTag()
+                  << "] ICE recovery timer elapsed; triggering ICE restart (attempt "
+                  << attempt << ")" << std::endl;
+        (void)pc->RestartIce();
+    } else if (action == IceRecoveryAction::GiveUp) {
+        std::cerr << "[Peer:" << SessionTag()
+                  << "] ICE recovery exhausted after " << attempt
+                  << " restart attempt(s)" << std::endl;
+    }
 
     std::weak_ptr<PeerSession> weak_self = weak_from_this();
     pc->GetStatsSummary([weak_self](const rocc::webrtc::PeerStatsSummary& stats) {
