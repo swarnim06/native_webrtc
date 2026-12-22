@@ -1,6 +1,7 @@
 #include "adapters/libwebrtc/native_bridge.h"
 #include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
+#include "adapters/libwebrtc/native_rtc_error.h"
 #include "platform/common/abi_compat.h"
 
 #include "api/audio/audio_device.h"
@@ -3296,7 +3297,7 @@ int NativePc_RemoveTrack(
     auto err = snap.pc->RemoveTrackOrError(native_sender);
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 }
@@ -3503,7 +3504,7 @@ int NativeSender_SetEncodingConfig(RoccNativeSender* sender,
     ::webrtc::RTCError err = s->SetParameters(params);
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 #endif
@@ -3586,7 +3587,7 @@ int NativeTransceiver_SetDirection(
     auto err = t->SetDirectionWithError(ToNativeDirection(direction));
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 }
@@ -3614,7 +3615,7 @@ int NativeTransceiver_Stop(RoccNativeTransceiver* tx, char* err_buf, size_t err_
     auto err = t->StopStandard();
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 }
@@ -3712,7 +3713,7 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
 
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 #endif

@@ -1,6 +1,7 @@
 #include "adapters/libwebrtc/native_bridge.h"
 #include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
+#include "adapters/libwebrtc/native_rtc_error.h"
 #include "adapters/libwebrtc/peer/native_observer_bridge.h"
 #include "signaling/sdp_ice_utils.h"
 
@@ -98,7 +99,7 @@ public:
         auto cb = cb_;
         cb_ = nullptr;
         if (!cb) return;
-        cb(ctx_, false, static_cast<int>(ErrorCode::OperationFailed), error.message(), 0, "");
+        cb(ctx_, false, FromNativeRtcErrorType(error.type()), error.message(), 0, "");
     }
 
 private:
@@ -461,7 +462,7 @@ public:
             cb(ctx_, static_cast<int>(ErrorCode::InvalidState), "PeerConnection closed");
             return;
         }
-        cb(ctx_, error.ok() ? 0 : static_cast<int>(ErrorCode::OperationFailed),
+        cb(ctx_, error.ok() ? 0 : FromNativeRtcErrorType(error.type()),
            error.ok() ? "" : error.message());
     }
 
@@ -494,7 +495,7 @@ public:
             cb(ctx_, static_cast<int>(ErrorCode::InvalidState), "PeerConnection closed");
             return;
         }
-        cb(ctx_, error.ok() ? 0 : static_cast<int>(ErrorCode::OperationFailed),
+        cb(ctx_, error.ok() ? 0 : FromNativeRtcErrorType(error.type()),
            error.ok() ? "" : error.message());
     }
 
@@ -1115,7 +1116,7 @@ int NativePc_SetConfiguration(RoccNativePc* pc,
     ::webrtc::RTCError rtc_err = snap.pc->SetConfiguration(rtc_cfg);
     if (!rtc_err.ok()) {
         WriteErr(err_buf, err_cap, rtc_err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(rtc_err.type());
     }
     return 0;
 }

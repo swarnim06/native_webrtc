@@ -130,4 +130,25 @@ TEST_F(SdpIceTestFixture, RejectsInvalidSdpEnumAndOversizedInputs) {
     EXPECT_EQ(ice_err.code, ErrorCode::InvalidArgument);
 }
 
+TEST_F(SdpIceTestFixture, PreservesSpecificNativeRtcErrorCodes) {
+    // Calling SetLocalDescription(Answer) while in Stable state must yield
+    // ErrorCode::InvalidState rather than generic OperationFailed.
+    ASSERT_TRUE(pc_->CreateDataChannel("test").ok());
+    std::promise<Result<SessionDescription>> offer_p;
+    auto offer_f = offer_p.get_future();
+    pc_->CreateOffer([&](Result<SessionDescription> res) { offer_p.set_value(std::move(res)); });
+    ASSERT_EQ(offer_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto offer_res = offer_f.get();
+    ASSERT_TRUE(offer_res.ok());
+
+    std::promise<Error> set_p;
+    auto set_f = set_p.get_future();
+    SessionDescription wrong_type{SdpType::Answer, offer_res.value().sdp};
+    pc_->SetLocalDescription(wrong_type, [&](Error err) { set_p.set_value(std::move(err)); });
+    ASSERT_EQ(set_f.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    Error err = set_f.get();
+    EXPECT_FALSE(err.ok());
+    EXPECT_EQ(err.code, ErrorCode::InvalidState);
+}
+
 }  // namespace
