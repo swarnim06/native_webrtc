@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adapters/libwebrtc/native_bridge.h"
+#include "common/callback_guard.h"
 #include "core/native_access_internal.h"
 #include "rocc/webrtc/media/audio_source.h"
 #include "rocc/webrtc/media/audio_track.h"
@@ -68,77 +69,94 @@ public:
             }
         }
         sinks_.push_back(std::move(sink));
+        RebuildSnapshotLocked();
         return sinks_.size();
     }
 
     size_t Remove(const std::shared_ptr<SinkT>& sink) {
         std::lock_guard<std::mutex> lock(mutex_);
+        bool changed = false;
         auto it = sinks_.begin();
         while (it != sinks_.end()) {
             auto locked = it->lock();
             if (!locked || (sink && locked.get() == sink.get())) {
                 it = sinks_.erase(it);
+                changed = true;
             } else {
                 ++it;
             }
         }
+        if (changed) RebuildSnapshotLocked();
         return sinks_.size();
     }
 
     void Clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         sinks_.clear();
+        snapshot_.reset();
     }
 
     bool Empty() {
         std::lock_guard<std::mutex> lock(mutex_);
-        PruneExpiredLocked();
+        if (PruneExpiredLocked()) RebuildSnapshotLocked();
         return sinks_.empty();
     }
 
     size_t Count() {
         std::lock_guard<std::mutex> lock(mutex_);
-        PruneExpiredLocked();
+        if (PruneExpiredLocked()) RebuildSnapshotLocked();
         return sinks_.size();
     }
 
     template <typename Fn>
     void Dispatch(Fn&& fn) {
-        std::vector<std::shared_ptr<SinkT>> snapshot;
-        bool need_prune = false;
+        std::shared_ptr<const std::vector<std::weak_ptr<SinkT>>> snap;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            snapshot.reserve(sinks_.size());
-            for (const auto& weak : sinks_) {
-                if (auto locked = weak.lock()) {
-                    snapshot.push_back(std::move(locked));
-                } else {
-                    need_prune = true;
-                }
-            }
-            if (need_prune) {
-                PruneExpiredLocked();
+            snap = snapshot_;
+        }
+        if (!snap || snap->empty()) return;
+
+        bool need_prune = false;
+        for (const auto& weak : *snap) {
+            if (auto locked = weak.lock()) {
+                InvokeUserCallback("SinkDispatch", [&] { fn(*locked); });
+            } else {
+                need_prune = true;
             }
         }
-        for (const auto& sink : snapshot) {
-            fn(*sink);
+        if (need_prune) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (PruneExpiredLocked()) RebuildSnapshotLocked();
         }
     }
 
 private:
-    void PruneExpiredLocked() {
+    bool PruneExpiredLocked() {
+        bool pruned = false;
         auto it = sinks_.begin();
         while (it != sinks_.end()) {
             if (it->expired()) {
                 it = sinks_.erase(it);
+                pruned = true;
             } else {
                 ++it;
             }
+        }
+        return pruned;
+    }
+
+    void RebuildSnapshotLocked() {
+        if (sinks_.empty()) {
+            snapshot_.reset();
+        } else {
+            snapshot_ = std::make_shared<const std::vector<std::weak_ptr<SinkT>>>(sinks_);
         }
     }
 
     std::mutex mutex_;
     std::vector<std::weak_ptr<SinkT>> sinks_;
+    std::shared_ptr<const std::vector<std::weak_ptr<SinkT>>> snapshot_;
 };
 
 [[nodiscard]] Result<std::shared_ptr<VideoSource>> CreateVideoSourceInstance(

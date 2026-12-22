@@ -141,4 +141,37 @@ TEST(ConfigValidationTest, RejectsOversizedIceServerListAndCleansFailurePaths) {
     client->Shutdown();
 }
 
+TEST(ConfigValidationTest, ValidatesAndAppliesIceTimingAndContinualGathering) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    PeerConnectionConfig bad_timeout;
+    bad_timeout.network.ice_connection_receiving_timeout_ms = 500;
+    EXPECT_EQ(client->CreatePeerConnection(bad_timeout).error().code, ErrorCode::InvalidArgument);
+
+    PeerConnectionConfig bad_backup;
+    bad_backup.network.ice_backup_candidate_pair_ping_interval_ms = 200;
+    EXPECT_EQ(client->CreatePeerConnection(bad_backup).error().code, ErrorCode::InvalidArgument);
+
+    PeerConnectionConfig bad_min_interval;
+    bad_min_interval.network.ice_check_min_interval_ms = 10;
+    EXPECT_EQ(client->CreatePeerConnection(bad_min_interval).error().code,
+              ErrorCode::InvalidArgument);
+
+    PeerConnectionConfig valid;
+    valid.network.continual_gathering_policy = ContinualGatheringPolicy::GatherContinually;
+    valid.network.ice_connection_receiving_timeout_ms = 10000;
+    valid.network.ice_backup_candidate_pair_ping_interval_ms = 5000;
+    valid.network.ice_check_min_interval_ms = 200;
+    valid.network.disable_ipv6_on_wifi = true;
+    auto pc_res = client->CreatePeerConnection(valid);
+    ASSERT_TRUE(pc_res.ok()) << pc_res.error().message;
+    EXPECT_TRUE(pc_res.value()->SetConfiguration(valid).ok());
+    pc_res.value()->Close();
+
+    client->Shutdown();
+}
+
 }  // namespace

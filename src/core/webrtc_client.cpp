@@ -67,15 +67,25 @@ public:
         return Error::Ok();
     }
 
-    void Shutdown() {
+    Error TryShutdown() {
         std::vector<std::shared_ptr<PeerConnection>> active_peers;
         internal::RoccNativeFactory* factory_to_destroy = nullptr;
         {
             std::unique_lock<std::mutex> lock(lifecycle_mutex);
+            if (internal::NativeFactory_IsOnLibWebRtcThread(native_factory) ||
+                internal::NativeFactory_IsOnLibWebRtcThread(shutting_down_factory)) {
+                const char* msg =
+                    "Shutdown() called from a libwebrtc thread; refusing to avoid deadlock";
+                if (logger) {
+                    logger->Log(LogLevel::Error, msg);
+                }
+                return Error::Make(ErrorCode::InvalidState, msg);
+            }
             lifecycle_cv.wait(lock, [this] { return !transitioning; });
             shutting_down.store(true, std::memory_order_release);
             factory_to_destroy = native_factory;
             native_factory = nullptr;
+            shutting_down_factory = factory_to_destroy;
             {
                 std::lock_guard<std::mutex> peers_lock(peers_mutex);
                 for (const auto& wp : peers) {
@@ -86,7 +96,8 @@ public:
                 peers.clear();
             }
             if (!factory_to_destroy && active_peers.empty()) {
-                return;
+                shutting_down_factory = nullptr;
+                return Error::Ok();
             }
             transitioning = true;
         }
@@ -104,9 +115,15 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
+            shutting_down_factory = nullptr;
             transitioning = false;
         }
         lifecycle_cv.notify_all();
+        return Error::Ok();
+    }
+
+    void Shutdown() {
+        (void)TryShutdown();
     }
 
     Result<std::shared_ptr<PeerConnection>> CreatePeerConnection(
@@ -350,6 +367,7 @@ public:
     bool transitioning{false};
     std::atomic<bool> shutting_down{false};
     internal::RoccNativeFactory* native_factory{nullptr};
+    internal::RoccNativeFactory* shutting_down_factory{nullptr};
     mutable std::mutex peers_mutex;
     std::vector<std::weak_ptr<PeerConnection>> peers;
 };
@@ -365,6 +383,10 @@ WebRtcClient::~WebRtcClient() = default;
 
 Error WebRtcClient::Initialize() {
     return impl_->Initialize();
+}
+
+Error WebRtcClient::TryShutdown() {
+    return impl_->TryShutdown();
 }
 
 void WebRtcClient::Shutdown() {

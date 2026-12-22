@@ -1,9 +1,13 @@
 #include "rocc/webrtc/peer/peer_connection.h"
 #include "rocc/webrtc/peer/peer_connection_config.h"
 #include "adapters/libwebrtc/native_bridge.h"
+#include "common/callback_guard.h"
 #include "media/media_internal.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -12,8 +16,29 @@
 namespace rocc::webrtc {
 namespace {
 
+struct ObserverState;
+
+struct ActiveCallbackNode {
+    const ObserverState* state{nullptr};
+    ActiveCallbackNode* prev{nullptr};
+};
+
+inline ActiveCallbackNode*& CurrentCallbackStack() noexcept {
+    thread_local ActiveCallbackNode* top = nullptr;
+    return top;
+}
+
+inline bool IsOnCallbackThreadFor(const ObserverState* state) noexcept {
+    for (auto* node = CurrentCallbackStack(); node != nullptr; node = node->prev) {
+        if (node->state == state) return true;
+    }
+    return false;
+}
+
 struct ObserverState {
     mutable std::mutex obs_mutex;
+    std::condition_variable drain_cv;
+    size_t in_flight{0};
     std::weak_ptr<PeerConnectionObserver> observer;
     std::atomic<bool> closed{false};
     std::atomic<SignalingState> signaling_state{SignalingState::Stable};
@@ -21,12 +46,101 @@ struct ObserverState {
     std::atomic<IceGatheringState> ice_gathering_state{IceGatheringState::New};
     std::atomic<PeerConnectionState> connection_state{PeerConnectionState::New};
 
-    std::shared_ptr<PeerConnectionObserver> LockObserver() const {
-        if (closed.load(std::memory_order_acquire)) return nullptr;
-        std::lock_guard<std::mutex> lock(obs_mutex);
-        if (closed.load(std::memory_order_relaxed)) return nullptr;
-        return observer.lock();
+    void EndCallback() noexcept {
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lock(obs_mutex);
+            if (in_flight > 0) --in_flight;
+            notify = (in_flight == 0);
+        }
+        if (notify) drain_cv.notify_all();
     }
+
+    void WaitForCallbacksToDrain(std::chrono::milliseconds timeout) {
+        if (IsOnCallbackThreadFor(this)) return;
+        std::unique_lock<std::mutex> lock(obs_mutex);
+        const bool drained =
+            drain_cv.wait_for(lock, timeout, [this] { return in_flight == 0; });
+        if (!drained) {
+            std::fprintf(stderr,
+                         "[rocc-webrtc][WARN] PeerConnection::Close() timed out waiting for %zu "
+                         "in-flight callback(s) to finish\n",
+                         in_flight);
+        }
+    }
+};
+
+class ScopedCallbackGuard {
+public:
+    explicit ScopedCallbackGuard(std::shared_ptr<ObserverState> state)
+        : state_(std::move(state)) {
+        if (!state_) return;
+        {
+            std::lock_guard<std::mutex> lock(state_->obs_mutex);
+            if (state_->closed.load(std::memory_order_relaxed)) return;
+            ++state_->in_flight;
+        }
+        active_ = true;
+        node_.state = state_.get();
+        node_.prev = CurrentCallbackStack();
+        CurrentCallbackStack() = &node_;
+    }
+
+    ScopedCallbackGuard(const ScopedCallbackGuard&) = delete;
+    ScopedCallbackGuard& operator=(const ScopedCallbackGuard&) = delete;
+
+    ~ScopedCallbackGuard() {
+        if (active_) {
+            CurrentCallbackStack() = node_.prev;
+            state_->EndCallback();
+        }
+    }
+
+    explicit operator bool() const noexcept { return active_; }
+
+private:
+    std::shared_ptr<ObserverState> state_;
+    ActiveCallbackNode node_{};
+    bool active_{false};
+};
+
+class ScopedObserverLease {
+public:
+    explicit ScopedObserverLease(std::shared_ptr<ObserverState> state)
+        : state_(std::move(state)) {
+        if (!state_) return;
+        {
+            std::lock_guard<std::mutex> lock(state_->obs_mutex);
+            if (state_->closed.load(std::memory_order_relaxed)) return;
+            observer_ = state_->observer.lock();
+            if (!observer_) return;
+            ++state_->in_flight;
+        }
+        active_ = true;
+        node_.state = state_.get();
+        node_.prev = CurrentCallbackStack();
+        CurrentCallbackStack() = &node_;
+    }
+
+    ScopedObserverLease(const ScopedObserverLease&) = delete;
+    ScopedObserverLease& operator=(const ScopedObserverLease&) = delete;
+
+    ~ScopedObserverLease() {
+        observer_.reset();
+        if (active_) {
+            CurrentCallbackStack() = node_.prev;
+            state_->EndCallback();
+        }
+    }
+
+    PeerConnectionObserver* operator->() const noexcept { return observer_.get(); }
+    explicit operator bool() const noexcept { return active_; }
+
+private:
+    std::shared_ptr<ObserverState> state_;
+    std::shared_ptr<PeerConnectionObserver> observer_;
+    ActiveCallbackNode node_{};
+    bool active_{false};
 };
 
 struct PendingSdpCtx {
@@ -52,9 +166,10 @@ struct PendingDiagnosticsCtx {
 void HandleNativeStatsSummary(void* raw_ctx, const internal::NativeStatsSummary* stats) {
     std::unique_ptr<PendingStatsCtx> ctx(static_cast<PendingStatsCtx*>(raw_ctx));
     if (!ctx || !ctx->cb) return;
+    ScopedCallbackGuard guard(ctx->state.lock());
+    if (!guard) return;
     PeerStatsSummary out;
-    auto state = ctx->state.lock();
-    if (state && !state->closed.load(std::memory_order_acquire) && stats) {
+    if (stats) {
         out.bytes_sent = stats->bytes_sent;
         out.frames_encoded = stats->frames_encoded;
         out.frames_per_second = stats->frames_per_second;
@@ -73,15 +188,16 @@ void HandleNativeStatsSummary(void* raw_ctx, const internal::NativeStatsSummary*
         out.audio_bytes_received = stats->audio_bytes_received;
         out.audio_packets_received = stats->audio_packets_received;
     }
-    ctx->cb(out);
+    internal::InvokeUserCallback("StatsSummaryCallback", [&] { ctx->cb(out); });
 }
 
 void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSnapshot* snap) {
     std::unique_ptr<PendingDiagnosticsCtx> ctx(static_cast<PendingDiagnosticsCtx*>(raw_ctx));
     if (!ctx || !ctx->cb) return;
+    ScopedCallbackGuard guard(ctx->state.lock());
+    if (!guard) return;
     DiagnosticsSnapshot out;
-    auto state = ctx->state.lock();
-    if (state && !state->closed.load(std::memory_order_acquire) && snap) {
+    if (snap) {
         out.timestamp_us = snap->timestamp_us;
         out.outbound_video.reserve(snap->outbound_video_count);
         for (size_t i = 0; i < snap->outbound_video_count; ++i) {
@@ -160,7 +276,7 @@ void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSna
             out.data_channels.push_back(std::move(entry));
         }
     }
-    ctx->cb(out);
+    internal::InvokeUserCallback("DiagnosticsCallback", [&] { ctx->cb(out); });
 }
 
 void HandleNativeSdpResult(void* raw_ctx,
@@ -170,72 +286,95 @@ void HandleNativeSdpResult(void* raw_ctx,
                            int sdp_type,
                            const char* sdp) {
     std::unique_ptr<PendingSdpCtx> ctx(static_cast<PendingSdpCtx*>(raw_ctx));
-    auto state = ctx->state.lock();
-    if (!state || state->closed.load(std::memory_order_acquire) || !ctx->cb) return;
+    if (!ctx || !ctx->cb) return;
+    ScopedCallbackGuard guard(ctx->state.lock());
+    if (!guard) return;
     if (ok) {
-        ctx->cb(Result<SessionDescription>::Ok(
-            SessionDescription{static_cast<SdpType>(sdp_type), sdp ? sdp : ""}));
+        SessionDescription desc{static_cast<SdpType>(sdp_type), sdp ? sdp : ""};
+        internal::InvokeUserCallback("CreateSdpCallback", [&] {
+            ctx->cb(Result<SessionDescription>::Ok(std::move(desc)));
+        });
     } else {
-        ctx->cb(Result<SessionDescription>::Err(
-            static_cast<ErrorCode>(err_code), err_msg ? err_msg : "Operation failed"));
+        auto err = Result<SessionDescription>::Err(
+            static_cast<ErrorCode>(err_code), err_msg ? err_msg : "Operation failed");
+        internal::InvokeUserCallback("CreateSdpCallback", [&] { ctx->cb(std::move(err)); });
     }
 }
 
 void HandleNativeCompletion(void* raw_ctx, int err_code, const char* err_msg) {
     std::unique_ptr<PendingCompletionCtx> ctx(static_cast<PendingCompletionCtx*>(raw_ctx));
-    auto state = ctx->state.lock();
-    if (!state || state->closed.load(std::memory_order_acquire) || !ctx->cb) return;
-    ctx->cb(err_code == 0 ? Error::Ok()
-                          : Error::Make(static_cast<ErrorCode>(err_code),
-                                        err_msg ? err_msg : "Operation failed"));
+    if (!ctx || !ctx->cb) return;
+    ScopedCallbackGuard guard(ctx->state.lock());
+    if (!guard) return;
+    Error err = err_code == 0 ? Error::Ok()
+                              : Error::Make(static_cast<ErrorCode>(err_code),
+                                            err_msg ? err_msg : "Operation failed");
+    internal::InvokeUserCallback("CompletionCallback", [&] { ctx->cb(std::move(err)); });
 }
 
 void ReleaseObserverStateHolder(void* raw_holder) {
     delete static_cast<std::shared_ptr<ObserverState>*>(raw_holder);
 }
 
-ObserverState* UnwrapObserverState(void* raw_holder) {
+std::shared_ptr<ObserverState> CopyObserverState(void* raw_holder) {
     if (!raw_holder) return nullptr;
-    return static_cast<std::shared_ptr<ObserverState>*>(raw_holder)->get();
+    return *static_cast<std::shared_ptr<ObserverState>*>(raw_holder);
 }
 
 void OnNativeSignalingState(void* user_data, int s) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
     const auto mapped = static_cast<SignalingState>(s);
     state->signaling_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnSignalingStateChanged(mapped);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnSignalingStateChanged", [&] {
+            obs->OnSignalingStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeIceConnectionState(void* user_data, int s) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
     const auto mapped = static_cast<IceConnectionState>(s);
     state->ice_connection_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnIceConnectionStateChanged(mapped);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnIceConnectionStateChanged", [&] {
+            obs->OnIceConnectionStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeIceGatheringState(void* user_data, int s) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
     const auto mapped = static_cast<IceGatheringState>(s);
     state->ice_gathering_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnIceGatheringStateChanged(mapped);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnIceGatheringStateChanged", [&] {
+            obs->OnIceGatheringStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeConnectionState(void* user_data, int s) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
     const auto mapped = static_cast<PeerConnectionState>(s);
     state->connection_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnConnectionStateChanged(mapped);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnConnectionStateChanged", [&] {
+            obs->OnConnectionStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeIceCandidate(void* user_data, const char* mid, int mline, const char* cand) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) {
-        obs->OnIceCandidate(IceCandidate{mid ? mid : "", mline, cand ? cand : ""});
+    if (ScopedObserverLease obs{state}) {
+        IceCandidate candidate{mid ? mid : "", mline, cand ? cand : ""};
+        internal::InvokeUserCallback("OnIceCandidate", [&] { obs->OnIceCandidate(candidate); });
     }
 }
 
@@ -245,21 +384,27 @@ void OnNativeIceCandidateError(void* user_data,
                                const char* url,
                                int error_code,
                                const char* error_text) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) {
-        obs->OnIceCandidateError(address ? address : "",
-                                 port,
-                                 url ? url : "",
-                                 error_code,
-                                 error_text ? error_text : "");
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnIceCandidateError", [&] {
+            obs->OnIceCandidateError(address ? address : "",
+                                     port,
+                                     url ? url : "",
+                                     error_code,
+                                     error_text ? error_text : "");
+        });
     }
 }
 
 void OnNativeRenegotiationNeeded(void* user_data) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) obs->OnRenegotiationNeeded();
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnRenegotiationNeeded", [&] {
+            obs->OnRenegotiationNeeded();
+        });
+    }
 }
 
 void OnNativeTrack(void* user_data,
@@ -269,8 +414,8 @@ void OnNativeTrack(void* user_data,
                    internal::RoccNativeTrack* track,
                    internal::RoccNativeReceiver* receiver,
                    internal::RoccNativeTransceiver* transceiver) {
-    auto* state = UnwrapObserverState(user_data);
-    auto obs = state ? state->LockObserver() : nullptr;
+    auto state = CopyObserverState(user_data);
+    ScopedObserverLease obs{state};
     if (!obs) {
         if (track) internal::NativeTrack_Destroy(track);
         if (receiver) internal::NativeReceiver_Destroy(receiver);
@@ -286,17 +431,18 @@ void OnNativeTrack(void* user_data,
     info.audio_track = std::dynamic_pointer_cast<AudioTrack>(info.track);
     info.receiver = internal::WrapNativeReceiver(receiver);
     info.transceiver = internal::WrapNativeTransceiver(transceiver);
-    obs->OnTrack(info);
+    internal::InvokeUserCallback("OnTrack", [&] { obs->OnTrack(info); });
 }
 
 void OnNativeRemoveTrack(void* user_data, internal::RoccNativeReceiver* receiver) {
-    auto* state = UnwrapObserverState(user_data);
-    auto obs = state ? state->LockObserver() : nullptr;
+    auto state = CopyObserverState(user_data);
+    ScopedObserverLease obs{state};
     if (!obs) {
         if (receiver) internal::NativeReceiver_Destroy(receiver);
         return;
     }
-    obs->OnRemoveTrack(internal::WrapNativeReceiver(receiver));
+    auto wrapped = internal::WrapNativeReceiver(receiver);
+    internal::InvokeUserCallback("OnRemoveTrack", [&] { obs->OnRemoveTrack(wrapped); });
 }
 
 struct PcConfigStorage {
@@ -327,6 +473,14 @@ PcConfigStorage BuildNativePcConfigStorage(const PeerConnectionConfig& config) {
     out.native_cfg.bundle_policy = static_cast<int>(config.network.bundle_policy);
     out.native_cfg.rtcp_mux_policy = static_cast<int>(config.network.rtcp_mux_policy);
     out.native_cfg.ice_candidate_pool_size = config.network.ice_candidate_pool_size;
+    out.native_cfg.continual_gathering_policy =
+        static_cast<int>(config.network.continual_gathering_policy);
+    out.native_cfg.ice_connection_receiving_timeout_ms =
+        config.network.ice_connection_receiving_timeout_ms;
+    out.native_cfg.ice_backup_candidate_pair_ping_interval_ms =
+        config.network.ice_backup_candidate_pair_ping_interval_ms;
+    out.native_cfg.ice_check_min_interval_ms = config.network.ice_check_min_interval_ms;
+    out.native_cfg.disable_ipv6_on_wifi = config.network.disable_ipv6_on_wifi;
     return out;
 }
 
@@ -363,28 +517,33 @@ void CollectWrappedItem(void* ctx, NativeT* native_item) {
 }
 
 void OnNativeDataChannel(void* user_data, internal::RoccNativeDataChannel* channel) {
-    auto* state = UnwrapObserverState(user_data);
-    auto obs = state ? state->LockObserver() : nullptr;
+    auto state = CopyObserverState(user_data);
+    ScopedObserverLease obs{state};
     if (!obs) {
         if (channel) internal::NativeDataChannel_Destroy(channel);
         return;
     }
-    obs->OnDataChannel(internal::WrapNativeDataChannel(channel));
+    auto wrapped = internal::WrapNativeDataChannel(channel);
+    internal::InvokeUserCallback("OnDataChannel", [&] { obs->OnDataChannel(wrapped); });
 }
 
 void OnNativeDcState(void* user_data, const char* label, bool is_open) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) {
-        obs->OnDataChannelStateChanged(label ? label : "", is_open);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnDataChannelStateChanged", [&] {
+            obs->OnDataChannelStateChanged(label ? label : "", is_open);
+        });
     }
 }
 
 void OnNativeDcMessage(void* user_data, const char* label, const char* data, size_t len) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) {
-        obs->OnDataChannelMessage(label ? label : "", std::string(data ? data : "", len));
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnDataChannelMessage", [&] {
+            obs->OnDataChannelMessage(label ? label : "", std::string(data ? data : "", len));
+        });
     }
 }
 
@@ -394,14 +553,16 @@ void OnNativeDcData(void* user_data,
                     const uint8_t* data,
                     size_t len,
                     bool binary) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) {
-        std::vector<uint8_t> payload;
-        if (data && len > 0) {
-            payload.assign(data, data + len);
-        }
-        obs->OnDataChannelData(channel_id, label ? label : "", payload, binary);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnDataChannelData", [&] {
+            std::vector<uint8_t> payload;
+            if (data && len > 0) {
+                payload.assign(data, data + len);
+            }
+            obs->OnDataChannelData(channel_id, label ? label : "", payload, binary);
+        });
     }
 }
 
@@ -409,11 +570,13 @@ void OnNativeDcBufferedAmount(void* user_data,
                               int channel_id,
                               const char* label,
                               uint64_t previous_amount) {
-    auto* state = UnwrapObserverState(user_data);
+    auto state = CopyObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) {
-        obs->OnDataChannelBufferedAmountChanged(
-            channel_id, label ? label : "", previous_amount);
+    if (ScopedObserverLease obs{state}) {
+        internal::InvokeUserCallback("OnDataChannelBufferedAmountChanged", [&] {
+            obs->OnDataChannelBufferedAmountChanged(
+                channel_id, label ? label : "", previous_amount);
+        });
     }
 }
 
@@ -433,11 +596,12 @@ public:
     }
 
     void Close() {
-        state_->closed.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(state_->obs_mutex);
+            state_->closed.store(true, std::memory_order_release);
             state_->observer.reset();
         }
+        state_->WaitForCallbacksToDrain(std::chrono::seconds(2));
         state_->signaling_state.store(SignalingState::Closed, std::memory_order_release);
         state_->ice_connection_state.store(IceConnectionState::Closed, std::memory_order_release);
         state_->connection_state.store(PeerConnectionState::Closed, std::memory_order_release);

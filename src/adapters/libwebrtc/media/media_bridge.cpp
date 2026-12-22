@@ -1,6 +1,7 @@
 #include "adapters/libwebrtc/native_bridge.h"
 #include "adapters/libwebrtc/native_enums.h"
 #include "adapters/libwebrtc/native_internal_handles.h"
+#include "adapters/libwebrtc/native_rtc_error.h"
 #include "platform/common/abi_compat.h"
 
 #include "api/audio/audio_device.h"
@@ -21,6 +22,7 @@
 #include "libyuv/convert.h"
 #include "libyuv/convert_argb.h"
 #include "libyuv/scale.h"
+#include "libyuv/scale_argb.h"
 #include "modules/audio_device/include/audio_device_default.h"
 #include "rtc_base/time_utils.h"
 
@@ -780,34 +782,80 @@ public:
                 }
                 out_buf = std::move(i420);
             } else {
-                auto roi_i420 = PooledI420Buffer::Create(frame_pool_, safe_crop_w, safe_crop_h);
                 auto scaled = PooledI420Buffer::Create(frame_pool_, adapted_w, adapted_h);
-                if (!roi_i420 || !scaled) {
+                if (!scaled) {
                     return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
                 }
-                const int rc = (fmt == PixelFormat::BGRA)
-                                   ? libyuv::ARGBToI420(src_roi, sy,
-                                                        roi_i420->MutableDataY(), roi_i420->StrideY(),
-                                                        roi_i420->MutableDataU(), roi_i420->StrideU(),
-                                                        roi_i420->MutableDataV(), roi_i420->StrideV(),
-                                                        safe_crop_w, safe_crop_h)
-                                   : libyuv::ABGRToI420(src_roi, sy,
-                                                        roi_i420->MutableDataY(), roi_i420->StrideY(),
-                                                        roi_i420->MutableDataU(), roi_i420->StrideU(),
-                                                        roi_i420->MutableDataV(), roi_i420->StrideV(),
-                                                        safe_crop_w, safe_crop_h);
-                if (rc != 0) {
-                    return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                // For >=2x downscales, libyuv::ARGBScale hits fast down-2 SIMD kernels
+                // (2.33x faster at 2160p->1080p, 1.54x at 1080p->540p). For smaller ratios
+                // (e.g. 1080p->720p), converting to I420 before scaling is faster.
+                const bool prefer_argb_prescale =
+                    (safe_crop_w >= adapted_w * 2) && (safe_crop_h >= adapted_h * 2);
+                bool used_argb_prescale = false;
+                if (prefer_argb_prescale) {
+                    const size_t dst_argb_stride = static_cast<size_t>(adapted_w) * 4u;
+                    const size_t dst_argb_bytes = dst_argb_stride * static_cast<size_t>(adapted_h);
+                    auto argb_slot = frame_pool_
+                        ? frame_pool_->Acquire(dst_argb_bytes)
+                        : std::make_unique<SdkPooledSlot>();
+                    if (argb_slot && argb_slot->bytes.size() < dst_argb_bytes) {
+                        argb_slot->bytes.resize(dst_argb_bytes);
+                    }
+                    if (argb_slot && argb_slot->bytes.size() >= dst_argb_bytes &&
+                        libyuv::ARGBScale(src_roi, sy, safe_crop_w, safe_crop_h,
+                                          argb_slot->bytes.data(), static_cast<int>(dst_argb_stride),
+                                          adapted_w, adapted_h, libyuv::kFilterBox) == 0) {
+                        const int rc = (fmt == PixelFormat::BGRA)
+                                           ? libyuv::ARGBToI420(argb_slot->bytes.data(),
+                                                                static_cast<int>(dst_argb_stride),
+                                                                scaled->MutableDataY(), scaled->StrideY(),
+                                                                scaled->MutableDataU(), scaled->StrideU(),
+                                                                scaled->MutableDataV(), scaled->StrideV(),
+                                                                adapted_w, adapted_h)
+                                           : libyuv::ABGRToI420(argb_slot->bytes.data(),
+                                                                static_cast<int>(dst_argb_stride),
+                                                                scaled->MutableDataY(), scaled->StrideY(),
+                                                                scaled->MutableDataU(), scaled->StrideU(),
+                                                                scaled->MutableDataV(), scaled->StrideV(),
+                                                                adapted_w, adapted_h);
+                        if (frame_pool_) frame_pool_->Release(std::move(argb_slot));
+                        if (rc != 0) {
+                            return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                        }
+                        used_argb_prescale = true;
+                    } else if (frame_pool_ && argb_slot) {
+                        frame_pool_->Release(std::move(argb_slot));
+                    }
                 }
-                if (libyuv::I420Scale(roi_i420->DataY(), roi_i420->StrideY(),
-                                      roi_i420->DataU(), roi_i420->StrideU(),
-                                      roi_i420->DataV(), roi_i420->StrideV(),
-                                      safe_crop_w, safe_crop_h,
-                                      scaled->MutableDataY(), scaled->StrideY(),
-                                      scaled->MutableDataU(), scaled->StrideU(),
-                                      scaled->MutableDataV(), scaled->StrideV(),
-                                      adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
-                    return Error::Make(ErrorCode::OperationFailed, "Failed to scale converted I420 frame");
+                if (!used_argb_prescale) {
+                    auto roi_i420 = PooledI420Buffer::Create(frame_pool_, safe_crop_w, safe_crop_h);
+                    if (!roi_i420) {
+                        return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
+                    }
+                    const int rc = (fmt == PixelFormat::BGRA)
+                                       ? libyuv::ARGBToI420(src_roi, sy,
+                                                            roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                                            roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                                            roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                                            safe_crop_w, safe_crop_h)
+                                       : libyuv::ABGRToI420(src_roi, sy,
+                                                            roi_i420->MutableDataY(), roi_i420->StrideY(),
+                                                            roi_i420->MutableDataU(), roi_i420->StrideU(),
+                                                            roi_i420->MutableDataV(), roi_i420->StrideV(),
+                                                            safe_crop_w, safe_crop_h);
+                    if (rc != 0) {
+                        return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
+                    }
+                    if (libyuv::I420Scale(roi_i420->DataY(), roi_i420->StrideY(),
+                                          roi_i420->DataU(), roi_i420->StrideU(),
+                                          roi_i420->DataV(), roi_i420->StrideV(),
+                                          safe_crop_w, safe_crop_h,
+                                          scaled->MutableDataY(), scaled->StrideY(),
+                                          scaled->MutableDataU(), scaled->StrideU(),
+                                          scaled->MutableDataV(), scaled->StrideV(),
+                                          adapted_w, adapted_h, libyuv::kFilterBox) != 0) {
+                        return Error::Make(ErrorCode::OperationFailed, "Failed to scale converted I420 frame");
+                    }
                 }
                 out_buf = std::move(scaled);
             }
@@ -2413,6 +2461,35 @@ public:
                 return;
             }
         }
+#ifdef __APPLE__
+        if (buf->type() == ::webrtc::VideoFrameBuffer::Type::kNative) {
+            struct MappedCtx {
+                NativeVideoFrameFn cb;
+                void* ctx;
+                int rotation;
+                int64_t ts_us;
+            } mapped{cb_, ctx_, static_cast<int>(frame.rotation()), frame.timestamp_us()};
+            const bool ok = MacTryMapCvPixelBufferNV12(
+                buf,
+                [](void* raw, int w, int h, const uint8_t* y, int sy, const uint8_t* uv, int suv) {
+                    auto* m = static_cast<MappedCtx*>(raw);
+                    m->cb(m->ctx,
+                          static_cast<int>(PixelFormat::NV12),
+                          w,
+                          h,
+                          m->rotation,
+                          m->ts_us,
+                          y,
+                          sy,
+                          uv,
+                          suv,
+                          nullptr,
+                          0);
+                },
+                &mapped);
+            if (ok) return;
+        }
+#endif
         auto i420 = buf->ToI420();
         if (!i420) return;
         cb_(ctx_,
@@ -3296,7 +3373,7 @@ int NativePc_RemoveTrack(
     auto err = snap.pc->RemoveTrackOrError(native_sender);
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 }
@@ -3503,7 +3580,7 @@ int NativeSender_SetEncodingConfig(RoccNativeSender* sender,
     ::webrtc::RTCError err = s->SetParameters(params);
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 #endif
@@ -3586,7 +3663,7 @@ int NativeTransceiver_SetDirection(
     auto err = t->SetDirectionWithError(ToNativeDirection(direction));
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 }
@@ -3614,7 +3691,7 @@ int NativeTransceiver_Stop(RoccNativeTransceiver* tx, char* err_buf, size_t err_
     auto err = t->StopStandard();
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 }
@@ -3712,7 +3789,7 @@ int NativeTransceiver_SetCodecPreferences(RoccNativeTransceiver* tx,
 
     if (!err.ok()) {
         WriteNativeErr(err_buf, err_cap, err.message());
-        return static_cast<int>(ErrorCode::OperationFailed);
+        return FromNativeRtcErrorType(err.type());
     }
     return 0;
 #endif

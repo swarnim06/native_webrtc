@@ -27,6 +27,7 @@ bool CreateMacPeerConnectionFactory(RoccNativeFactory* out_factory,
                                     bool enable_video,
                                     bool prefer_hw_codecs);
 void DestroyMacPeerConnectionFactory(RoccNativeFactory* factory);
+bool MacIsOnLibWebRtcThread(void* objc_factory);
 
 int MacSetTransceiverCodecPreferences(void* objc_factory,
                                       ::webrtc::RtpTransceiverInterface* transceiver,
@@ -85,6 +86,18 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
                                 int* out_is_nv12,
                                 int* out_width,
                                 int* out_height);
+
+using MacMappedNV12Fn = void (*)(void* ctx,
+                                 int width,
+                                 int height,
+                                 const uint8_t* y,
+                                 int stride_y,
+                                 const uint8_t* uv,
+                                 int stride_uv);
+
+bool MacTryMapCvPixelBufferNV12(const ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer>& buf,
+                                MacMappedNV12Fn cb,
+                                void* ctx);
 
 void MacProbeHardwareCodecSupport(void* objc_factory,
                                   bool* h264_enc,

@@ -142,6 +142,7 @@ public:
         : tracker_(std::move(tracker)) {}
 
     void OnFrame(const VideoFrame& frame) override {
+        frames.fetch_add(1, std::memory_order_relaxed);
         const uint32_t sequence = DecodeSequence(frame);
         if (sequence == 0) return;  // Warm-up frames are intentionally unmarked.
         const auto received_at = Clock::now();
@@ -174,6 +175,8 @@ public:
         out.max_ms = sorted.back();
         return out;
     }
+
+    std::atomic<uint64_t> frames{0};
 
 private:
     static uint32_t DecodeSequence(const VideoFrame& frame) {

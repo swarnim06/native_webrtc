@@ -62,6 +62,7 @@ public:
     [[nodiscard]] static std::unique_ptr<WebRtcClient> Create(const WebRtcClientConfig& config = {});
 
     [[nodiscard]] Error Initialize();
+    [[nodiscard]] Error TryShutdown();
     void Shutdown();
 
     [[nodiscard]] Result<std::shared_ptr<PeerConnection>> CreatePeerConnection(

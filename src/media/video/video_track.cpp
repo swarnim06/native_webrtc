@@ -61,7 +61,31 @@ public:
                      const uint8_t* v,
                      int sv) {
         if (width <= 0 || height <= 0 || !y || !u || sy <= 0 || su <= 0) return;
-        if (sinks_.Empty()) return;
+        const bool have_owning_sinks = !sinks_.Empty();
+        const bool have_view_sinks = !view_sinks_.Empty();
+        if (!have_owning_sinks && !have_view_sinks) return;
+
+        const auto fmt = static_cast<PixelFormat>(pixel_format);
+        if (fmt != PixelFormat::NV12 && (!v || sv <= 0)) return;
+
+        if (have_view_sinks) {
+            VideoFrameView view;
+            view.width = width;
+            view.height = height;
+            view.format = (fmt == PixelFormat::NV12) ? PixelFormat::NV12 : PixelFormat::I420;
+            view.rotation = static_cast<VideoRotation>(rotation_deg);
+            view.timestamp_us = timestamp_us;
+            view.plane_y = y;
+            view.plane_u = u;
+            view.plane_v = (fmt == PixelFormat::NV12) ? nullptr : v;
+            view.stride_y = sy;
+            view.stride_u = su;
+            view.stride_v = (fmt == PixelFormat::NV12) ? 0 : sv;
+            view.data_size = 0;
+            view_sinks_.Dispatch([&view](VideoFrameViewSink& sink) { sink.OnFrameView(view); });
+        }
+
+        if (!have_owning_sinks) return;
 
         VideoFrame frame;
         {
@@ -72,7 +96,6 @@ public:
             }
         }
 
-        const auto fmt = static_cast<PixelFormat>(pixel_format);
         if (fmt == PixelFormat::NV12) {
             frame.PrepareNV12(width, height, timestamp_us);
             if (!frame.IsValid()) return;
@@ -151,6 +174,7 @@ public:
     std::mutex frame_mutex_;
     std::vector<std::vector<uint8_t>> recycled_buffers_;
     internal::WeakSinkList<VideoSink> sinks_;
+    internal::WeakSinkList<VideoFrameViewSink> view_sinks_;
 };
 
 namespace {
@@ -237,7 +261,21 @@ void VideoTrack::AddSink(std::shared_ptr<VideoSink> sink) {
 
 void VideoTrack::RemoveSink(const std::shared_ptr<VideoSink>& sink) {
     if (!impl_) return;
-    if (impl_->sinks_.Remove(sink) == 0) {
+    if (impl_->sinks_.Remove(sink) == 0 && impl_->view_sinks_.Empty()) {
+        impl_->DetachNativeSink();
+    }
+}
+
+void VideoTrack::AddViewSink(std::shared_ptr<VideoFrameViewSink> sink) {
+    if (!impl_ || !sink) return;
+    if (impl_->view_sinks_.Add(std::move(sink)) > 0) {
+        impl_->AttachNativeSink();
+    }
+}
+
+void VideoTrack::RemoveViewSink(const std::shared_ptr<VideoFrameViewSink>& sink) {
+    if (!impl_) return;
+    if (impl_->view_sinks_.Remove(sink) == 0 && impl_->sinks_.Empty()) {
         impl_->DetachNativeSink();
     }
 }
@@ -245,6 +283,7 @@ void VideoTrack::RemoveSink(const std::shared_ptr<VideoSink>& sink) {
 void VideoTrack::ClearSinks() {
     if (!impl_) return;
     impl_->sinks_.Clear();
+    impl_->view_sinks_.Clear();
     impl_->DetachNativeSink();
 }
 

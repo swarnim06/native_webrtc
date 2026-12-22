@@ -56,6 +56,11 @@ struct NativePcConfig {
     int bundle_policy{1};
     int rtcp_mux_policy{1};
     int ice_candidate_pool_size{0};
+    int continual_gathering_policy{0};
+    int ice_connection_receiving_timeout_ms{-1};
+    int ice_backup_candidate_pair_ping_interval_ms{-1};
+    int ice_check_min_interval_ms{-1};
+    bool disable_ipv6_on_wifi{false};
 };
 
 struct NativeEncodingSpec {
@@ -269,6 +274,7 @@ ROCC_NATIVE_API RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                                         char* err_buf,
                                                         size_t err_cap);
 ROCC_NATIVE_API void NativeFactory_Destroy(RoccNativeFactory* factory);
+ROCC_NATIVE_API bool NativeFactory_IsOnLibWebRtcThread(RoccNativeFactory* factory);
 ROCC_NATIVE_API ::webrtc::PeerConnectionFactoryInterface* NativeFactory_Raw(
     RoccNativeFactory* factory);
 ROCC_NATIVE_API int NativeFactory_ListAudioDevices(RoccNativeFactory* factory,

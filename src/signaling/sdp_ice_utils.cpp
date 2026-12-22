@@ -9,6 +9,28 @@ NativeStatus ValidateNativePcConfig(const NativePcConfig& config) {
         return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
                                   "ice_candidate_pool_size must be in range [0, 255]");
     }
+    if (config.continual_gathering_policy != 0 && config.continual_gathering_policy != 1) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "continual_gathering_policy must be GatherOnce (0) or GatherContinually (1)");
+    }
+    if (config.ice_connection_receiving_timeout_ms != -1 &&
+        (config.ice_connection_receiving_timeout_ms < 1000 ||
+         config.ice_connection_receiving_timeout_ms > 120000)) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "ice_connection_receiving_timeout_ms must be -1 or in range [1000, 120000]");
+    }
+    if (config.ice_backup_candidate_pair_ping_interval_ms != -1 &&
+        (config.ice_backup_candidate_pair_ping_interval_ms < 1000 ||
+         config.ice_backup_candidate_pair_ping_interval_ms > 120000)) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "ice_backup_candidate_pair_ping_interval_ms must be -1 or in range [1000, 120000]");
+    }
+    if (config.ice_check_min_interval_ms != -1 &&
+        (config.ice_check_min_interval_ms < 50 ||
+         config.ice_check_min_interval_ms > 60000)) {
+        return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
+                                  "ice_check_min_interval_ms must be -1 or in range [50, 60000]");
+    }
     if (config.server_count > 32) {
         return NativeStatus::Make(static_cast<int>(NativeErrorCode::InvalidArgument),
                                   "ice_servers count exceeds maximum of 32");
@@ -38,6 +60,21 @@ NativeStatus ValidateNativePcConfig(const NativePcConfig& config) {
     ::webrtc::PeerConnectionInterface::RTCConfiguration rtc_cfg;
     rtc_cfg.sdp_semantics = ::webrtc::SdpSemantics::kUnifiedPlan;
     rtc_cfg.ice_candidate_pool_size = config.ice_candidate_pool_size;
+    rtc_cfg.continual_gathering_policy =
+        config.continual_gathering_policy == 1
+            ? ::webrtc::PeerConnectionInterface::GATHER_CONTINUALLY
+            : ::webrtc::PeerConnectionInterface::GATHER_ONCE;
+    if (config.ice_connection_receiving_timeout_ms >= 0) {
+        rtc_cfg.ice_connection_receiving_timeout = config.ice_connection_receiving_timeout_ms;
+    }
+    if (config.ice_backup_candidate_pair_ping_interval_ms >= 0) {
+        rtc_cfg.ice_backup_candidate_pair_ping_interval =
+            config.ice_backup_candidate_pair_ping_interval_ms;
+    }
+    if (config.ice_check_min_interval_ms >= 0) {
+        rtc_cfg.ice_check_min_interval = config.ice_check_min_interval_ms;
+    }
+    rtc_cfg.disable_ipv6_on_wifi = config.disable_ipv6_on_wifi;
 
     switch (static_cast<NativeIceTransportPolicy>(config.ice_transport_policy)) {
         case NativeIceTransportPolicy::Relay:

@@ -4,14 +4,58 @@
 #include "rocc_signaling_types.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace webrtc_demo {
+
+enum class IceRecoveryAction {
+    None,
+    RestartIce,
+    GiveUp
+};
+
+// Pure-C++ bounded ICE recovery policy with exponential backoff and Disconnected grace period.
+class IceRecoveryPolicy {
+public:
+    struct Config {
+        int max_restarts{3};
+        std::chrono::milliseconds base_backoff{1000};
+        std::chrono::milliseconds max_backoff{15000};
+        std::chrono::milliseconds disconnected_grace{5000};
+    };
+
+    IceRecoveryPolicy();
+    explicit IceRecoveryPolicy(Config config);
+
+    IceRecoveryAction OnIceStateChanged(rocc::webrtc::IceConnectionState state,
+                                        std::chrono::steady_clock::time_point now);
+    IceRecoveryAction Poll(std::chrono::steady_clock::time_point now);
+    void Reset() noexcept;
+
+    int AttemptCount() const noexcept { return attempts_; }
+    bool Exhausted() const noexcept { return exhausted_; }
+    std::optional<std::chrono::steady_clock::time_point> NextRetryAt() const noexcept {
+        return next_retry_at_;
+    }
+
+private:
+    IceRecoveryAction TryScheduleRestart(std::chrono::steady_clock::time_point now);
+    std::chrono::milliseconds BackoffForAttempt(int attempt) const noexcept;
+
+    Config config_;
+    rocc::webrtc::IceConnectionState last_state_{rocc::webrtc::IceConnectionState::New};
+    int attempts_{0};
+    bool exhausted_{false};
+    std::optional<std::chrono::steady_clock::time_point> disconnected_since_;
+    std::optional<std::chrono::steady_clock::time_point> next_retry_at_;
+};
 
 enum class IncomingSdpDecision {
     IgnoreGlare,
@@ -156,6 +200,7 @@ private:
 
     mutable std::mutex state_mutex_;
     PerfectNegotiationState negotiation_;
+    IceRecoveryPolicy ice_recovery_;
     std::atomic<bool> auto_negotiate_{false};
     std::atomic<bool> closed_{false};
     std::atomic<bool> heartbeat_open_{false};

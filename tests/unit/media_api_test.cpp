@@ -12,6 +12,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -663,6 +664,259 @@ TEST(MediaApiTest, VideoFrameBufferNativeHandleLifecycleAndInvalidInputs) {
     }
     vtrack->ClearSinks();
     EXPECT_EQ(released_count, 3);
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, ThrowingCallbacksAndSinksAreContained) {
+    class ThrowingVideoSink : public VideoSink {
+    public:
+        std::atomic<int> calls{0};
+        void OnFrame(const VideoFrame&) override {
+            ++calls;
+            throw std::runtime_error("boom-video");
+        }
+    };
+    class ThrowingAudioSink : public AudioSink {
+    public:
+        std::atomic<int> calls{0};
+        void OnAudioData(const int16_t*, int, size_t, size_t) override {
+            ++calls;
+            throw 123;  // non-std exception
+        }
+    };
+    class ThrowingObserver : public PeerConnectionObserver {
+    public:
+        std::atomic<int> sig_calls{0};
+        std::atomic<int> ice_calls{0};
+        void OnSignalingStateChanged(SignalingState) override {
+            ++sig_calls;
+            throw std::runtime_error("boom-sig");
+        }
+        void OnIceGatheringStateChanged(IceGatheringState) override {
+            ++ice_calls;
+            throw std::runtime_error("boom-ice-gather");
+        }
+    };
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    // Video sink exception must not block sibling sink or subsequent frame.
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("throw-v0", vsrc).value();
+    auto bad_vsink = std::make_shared<ThrowingVideoSink>();
+    auto good_vsink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(bad_vsink);
+    vtrack->AddSink(good_vsink);
+    auto frame = VideoFrame::CreateI420(64, 64, 1000);
+    ASSERT_TRUE(vsrc->PushFrame(frame).ok());
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 64, 34000)).ok());
+    EXPECT_EQ(bad_vsink->calls.load(), 2);
+    EXPECT_TRUE(good_vsink->WaitFrames(2, std::chrono::milliseconds(500)));
+
+    // Audio sink exception must not block sibling sink or subsequent chunk.
+    auto asrc = client->CreateAudioSource(
+                          {.echo_cancellation = false, .input_mode = AudioInputMode::ExternalPcm})
+                    .value();
+    auto atrack = client->CreateAudioTrack("throw-a0", asrc).value();
+    auto bad_asink = std::make_shared<ThrowingAudioSink>();
+    auto good_asink = std::make_shared<CountingAudioSink>();
+    atrack->AddSink(bad_asink);
+    atrack->AddSink(good_asink);
+    std::vector<int16_t> pcm(480, 0);
+    ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+    ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+    EXPECT_EQ(bad_asink->calls.load(), 2);
+    EXPECT_EQ(good_asink->Calls(), 2);
+
+    // Observer & SDP/completion callback exceptions must not crash or drop later callbacks.
+    auto obs = std::make_shared<ThrowingObserver>();
+    auto pc = client->CreatePeerConnection(PeerConnectionConfig{}, obs).value();
+    ASSERT_TRUE(pc->AddTrack(vtrack, {"s0"}).ok());
+    std::promise<std::string> offer_sdp;
+    std::atomic<int> offer_calls{0};
+    pc->CreateOffer([&](Result<SessionDescription> res) {
+        if (++offer_calls == 1) {
+            ASSERT_TRUE(res.ok()) << res.error().message;
+            offer_sdp.set_value(res.value().sdp);
+        }
+        throw std::runtime_error("boom-offer");
+    });
+    const std::string sdp = offer_sdp.get_future().get();
+
+    std::promise<void> first_set_done;
+    pc->SetLocalDescription({SdpType::Offer, sdp}, [&](Error err) {
+        EXPECT_TRUE(err.ok()) << err.message;
+        first_set_done.set_value();
+        throw std::runtime_error("boom-set-local");
+    });
+    first_set_done.get_future().get();
+
+    // A subsequent async callback on the same PC must still be delivered.
+    std::promise<bool> second_done;
+    pc->CreateOffer([&](Result<SessionDescription> res) {
+        second_done.set_value(res.ok());
+    });
+    EXPECT_TRUE(second_done.get_future().get());
+    EXPECT_GE(obs->sig_calls.load(), 1);
+
+    pc->Close();
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, CloseWaitsForInFlightCallbackAndAllowsReentrantClose) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("close-drain-v0", vsrc).value();
+
+    // Case 1: Close() from another thread blocks until a sleeping callback completes.
+    {
+        auto pc = client->CreatePeerConnection(PeerConnectionConfig{}).value();
+        ASSERT_TRUE(pc->AddTrack(vtrack, {"s0"}).ok());
+
+        std::promise<void> entered;
+        auto entered_f = entered.get_future();
+        std::atomic<bool> callback_done{false};
+
+        pc->CreateOffer([&](Result<SessionDescription>) {
+            entered.set_value();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            callback_done.store(true, std::memory_order_release);
+        });
+
+        ASSERT_EQ(entered_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        const auto t0 = std::chrono::steady_clock::now();
+        pc->Close();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_TRUE(callback_done.load(std::memory_order_acquire));
+        EXPECT_GE(elapsed, std::chrono::milliseconds(80));
+    }
+
+    // Case 2: Reentrant Close() from inside the PC's own callback must not deadlock.
+    {
+        auto pc = client->CreatePeerConnection(PeerConnectionConfig{}).value();
+        ASSERT_TRUE(pc->AddTrack(vtrack, {"s0"}).ok());
+
+        std::promise<void> done;
+        auto done_f = done.get_future();
+        pc->CreateOffer([&](Result<SessionDescription>) {
+            pc->Close();
+            done.set_value();
+        });
+
+        ASSERT_EQ(done_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        EXPECT_TRUE(pc->IsClosed());
+    }
+
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, SinkDispatchHandlesReentrantAddRemoveAndExpiredSinks) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("reent-v0", vsrc).value();
+
+    auto extra = std::make_shared<CountingVideoSink>();
+    class MutatingSink : public VideoSink {
+    public:
+        MutatingSink(std::shared_ptr<VideoTrack> t, std::shared_ptr<VideoSink> e)
+            : track_(std::move(t)), extra_(std::move(e)) {}
+        void OnFrame(const VideoFrame&) override {
+            if (calls.fetch_add(1) == 0) {
+                track_->AddSink(extra_);
+                track_->RemoveSink(self_.lock());
+            }
+        }
+        std::atomic<int> calls{0};
+        std::weak_ptr<VideoSink> self_;
+        std::shared_ptr<VideoTrack> track_;
+        std::shared_ptr<VideoSink> extra_;
+    };
+
+    auto mut = std::make_shared<MutatingSink>(vtrack, extra);
+    mut->self_ = mut;
+    auto ephemeral = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(mut);
+    vtrack->AddSink(ephemeral);
+    ephemeral.reset();  // expires before dispatch
+
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 64, 1000)).ok());
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 64, 34000)).ok());
+    EXPECT_EQ(mut->calls.load(), 1);
+    EXPECT_TRUE(extra->WaitFrames(1, std::chrono::milliseconds(500)));
+
+    vtrack->ClearSinks();
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, VideoFrameViewSinkReceivesZeroCopyFramesAndCoexistsWithOwningSink) {
+    class RecordingViewSink : public VideoFrameViewSink {
+    public:
+        void OnFrameView(const VideoFrameView& view) override {
+            ASSERT_TRUE(view.IsValid());
+            last_w.store(view.width);
+            last_h.store(view.height);
+            last_fmt.store(static_cast<int>(view.format));
+            count.fetch_add(1);
+        }
+        std::atomic<int> count{0};
+        std::atomic<int> last_w{0};
+        std::atomic<int> last_h{0};
+        std::atomic<int> last_fmt{-1};
+    };
+    class ThrowingViewSink : public VideoFrameViewSink {
+    public:
+        void OnFrameView(const VideoFrameView&) override {
+            calls.fetch_add(1);
+            throw std::runtime_error("boom-view-sink");
+        }
+        std::atomic<int> calls{0};
+    };
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("view-v0", vsrc).value();
+
+    auto view_sink = std::make_shared<RecordingViewSink>();
+    auto bad_view_sink = std::make_shared<ThrowingViewSink>();
+    vtrack->AddViewSink(bad_view_sink);
+    vtrack->AddViewSink(view_sink);
+
+    // View-sink-only path must deliver valid frames without any owning VideoSink.
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 48, 1000)).ok());
+    EXPECT_EQ(bad_view_sink->calls.load(), 1);
+    EXPECT_EQ(view_sink->count.load(), 1);
+    EXPECT_EQ(view_sink->last_w.load(), 64);
+    EXPECT_EQ(view_sink->last_h.load(), 48);
+
+    // Coexistence with an owning VideoSink.
+    auto owning_sink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(owning_sink);
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 48, 34000)).ok());
+    EXPECT_EQ(view_sink->count.load(), 2);
+    EXPECT_EQ(owning_sink->Count(), 1);
+
+    // Removing the owning sink must keep the view sink attached.
+    vtrack->RemoveSink(owning_sink);
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 48, 67000)).ok());
+    EXPECT_EQ(view_sink->count.load(), 3);
+    EXPECT_EQ(owning_sink->Count(), 1);
+
+    vtrack->ClearSinks();
     client->Shutdown();
 }
 
