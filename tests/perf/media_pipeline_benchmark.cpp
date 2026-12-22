@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cctype>
 #include <cstdint>
@@ -12,10 +13,12 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __APPLE__
@@ -87,6 +90,137 @@ struct BenchStats {
     double allocs_per_op{0.0};
     double bytes_per_op{0.0};
 };
+
+
+struct E2ELatencyTracker {
+    using TimePoint = Clock::time_point;
+
+    void BeginMeasurement() {
+        std::lock_guard<std::mutex> lock(mu_);
+        measurement_start_ = Clock::now();
+        measuring_ = true;
+    }
+
+    void MarkSubmitted(uint32_t sequence, TimePoint submitted_at) {
+        std::lock_guard<std::mutex> lock(mu_);
+        submitted_[sequence] = submitted_at;
+    }
+
+    bool RecordReceived(uint32_t sequence, TimePoint received_at, double& latency_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = submitted_.find(sequence);
+        if (it == submitted_.end() || !measuring_) return false;
+        latency_ms = std::chrono::duration<double, std::milli>(received_at - it->second).count();
+        return true;
+    }
+
+    double TimeToFirstFrameMs(TimePoint received_at) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return std::chrono::duration<double, std::milli>(received_at - measurement_start_).count();
+    }
+
+private:
+    friend class E2ELatencySink;
+    mutable std::mutex mu_;
+    std::unordered_map<uint32_t, TimePoint> submitted_;
+    TimePoint measurement_start_{};
+    bool measuring_{false};
+};
+
+struct E2ELatencySummary {
+    size_t samples{0};
+    double p50_ms{0.0};
+    double p95_ms{0.0};
+    double max_ms{0.0};
+    double ttff_ms{-1.0};
+    uint64_t marker_misses{0};
+};
+
+class E2ELatencySink final : public VideoSink {
+public:
+    explicit E2ELatencySink(std::shared_ptr<E2ELatencyTracker> tracker)
+        : tracker_(std::move(tracker)) {}
+
+    void OnFrame(const VideoFrame& frame) override {
+        const uint32_t sequence = DecodeSequence(frame);
+        if (sequence == 0) return;  // Warm-up frames are intentionally unmarked.
+        const auto received_at = Clock::now();
+        double latency_ms = 0.0;
+        if (!tracker_->RecordReceived(sequence, received_at, latency_ms)) {
+            marker_misses_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        samples_ms_.push_back(latency_ms);
+        if (ttff_ms_ < 0.0) ttff_ms_ = tracker_->TimeToFirstFrameMs(received_at);
+    }
+
+    E2ELatencySummary Summary() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        E2ELatencySummary out;
+        out.samples = samples_ms_.size();
+        out.ttff_ms = ttff_ms_;
+        out.marker_misses = marker_misses_.load(std::memory_order_relaxed);
+        if (samples_ms_.empty()) return out;
+        auto sorted = samples_ms_;
+        std::sort(sorted.begin(), sorted.end());
+        const auto percentile = [&sorted](double p) {
+            const size_t rank = static_cast<size_t>(std::ceil(p * static_cast<double>(sorted.size())));
+            const size_t index = (std::min)(sorted.size() - 1, rank == 0 ? 0 : rank - 1);
+            return sorted[index];
+        };
+        out.p50_ms = percentile(0.50);
+        out.p95_ms = percentile(0.95);
+        out.max_ms = sorted.back();
+        return out;
+    }
+
+private:
+    static uint32_t DecodeSequence(const VideoFrame& frame) {
+        constexpr int kBits = 32;
+        constexpr int kCellWidth = 16;
+        constexpr int kCellHeight = 16;
+        const uint8_t* y = frame.PlaneY();
+        const int stride = frame.stride_y;
+        if (!y || stride < frame.width || frame.width < kBits * kCellWidth ||
+            frame.height < kCellHeight) return 0;
+        uint32_t sequence = 0;
+        for (int bit = 0; bit < kBits; ++bit) {
+            uint64_t sum = 0;
+            for (int row = 4; row < 12; ++row) {
+                for (int col = 4; col < 12; ++col) {
+                    sum += y[static_cast<size_t>(row) * static_cast<size_t>(stride) +
+                             static_cast<size_t>(bit * kCellWidth + col)];
+                }
+            }
+            if ((sum / 64u) >= 128u) sequence |= (1u << bit);
+        }
+        return sequence;
+    }
+
+    std::shared_ptr<E2ELatencyTracker> tracker_;
+    mutable std::mutex mu_;
+    std::vector<double> samples_ms_;
+    double ttff_ms_{-1.0};
+    std::atomic<uint64_t> marker_misses_{0};
+};
+
+void StampSequence(VideoFrameBuffer& buffer, uint32_t sequence, uint8_t background) {
+    std::memset(buffer.MutablePlaneY(), background, buffer.DataSize());
+    constexpr int kBits = 32;
+    constexpr int kCellWidth = 16;
+    constexpr int kCellHeight = 16;
+    uint8_t* y = buffer.MutablePlaneY();
+    const int stride = buffer.stride_y();
+    for (int bit = 0; bit < kBits; ++bit) {
+        const uint8_t value = (sequence & (1u << bit)) ? 220u : 32u;
+        for (int row = 0; row < kCellHeight; ++row) {
+            std::memset(y + static_cast<size_t>(row) * static_cast<size_t>(stride) +
+                            static_cast<size_t>(bit * kCellWidth),
+                        value, kCellWidth);
+        }
+    }
+}
 
 class NullSink final : public VideoSink {
 public:
@@ -625,10 +759,12 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                                     const std::string& codec_preference_name) {
     struct BenchObs final : public PeerConnectionObserver {
         std::weak_ptr<PeerConnection> remote;
-        std::shared_ptr<NullSink> vsink;
+        std::shared_ptr<E2ELatencySink> vsink;
         std::mutex mu;
         std::condition_variable cv;
         bool connected{false};
+        Clock::time_point setup_started{};
+        double setup_ms{-1.0};
         bool dc_open{false};
         std::atomic<uint64_t> dc_rx_msgs{0};
         std::atomic<uint64_t> dc_rx_bytes{0};
@@ -639,7 +775,12 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         }
         void OnConnectionStateChanged(PeerConnectionState s) override {
             std::lock_guard<std::mutex> lock(mu);
-            if (s == PeerConnectionState::Connected) connected = true;
+            if (s == PeerConnectionState::Connected && !connected) {
+                connected = true;
+                if (setup_started != Clock::time_point{}) {
+                    setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - setup_started).count();
+                }
+            }
             cv.notify_all();
         }
         void OnDataChannelStateChanged(const std::string& label, bool is_open) override {
@@ -671,7 +812,7 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         std::shared_ptr<PeerConnection> rx;
         std::shared_ptr<BenchObs> tx_obs;
         std::shared_ptr<BenchObs> rx_obs;
-        std::shared_ptr<NullSink> rx_vsink;
+        std::shared_ptr<E2ELatencySink> rx_vsink;
         std::shared_ptr<RtpSender> vsender;
     };
 
@@ -713,13 +854,14 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                                                 .input_mode = AudioInputMode::ExternalPcm}).value();
     auto call_atrack = client.CreateAudioTrack("conn-6pc-call-a", call_asrc).value();
 
+    auto latency_tracker = std::make_shared<E2ELatencyTracker>();
     std::vector<Pair> console_pairs(3);
     std::vector<Pair> call_pairs(3);
     for (int i = 0; i < 3; ++i) {
         auto& c = console_pairs[i];
         c.tx_obs = std::make_shared<BenchObs>();
         c.rx_obs = std::make_shared<BenchObs>();
-        c.rx_vsink = std::make_shared<NullSink>();
+        c.rx_vsink = std::make_shared<E2ELatencySink>(latency_tracker);
         c.rx_obs->vsink = c.rx_vsink;
         c.tx = client.CreatePeerConnection(PeerConnectionConfig{}, c.tx_obs).value();
         c.rx = client.CreatePeerConnection(PeerConnectionConfig{}, c.rx_obs).value();
@@ -727,6 +869,8 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         c.rx_obs->remote = c.tx;
         (void)c.tx->CreateDataChannel("km");
         c.vsender = c.tx->AddTrack(console_track, {"rocc_console_stream"}).value();
+        c.tx_obs->setup_started = Clock::now();
+        c.rx_obs->setup_started = c.tx_obs->setup_started;
         bool codec_pref_ok = true;
         for (const auto& tx : c.tx->GetTransceivers()) {
             codec_pref_ok &= ApplyVideoCodecPreference(tx, codec_preference_name, "console sender");
@@ -741,13 +885,15 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
         auto& a = call_pairs[i];
         a.tx_obs = std::make_shared<BenchObs>();
         a.rx_obs = std::make_shared<BenchObs>();
-        a.rx_vsink = std::make_shared<NullSink>();
+        a.rx_vsink = std::make_shared<E2ELatencySink>(latency_tracker);
         a.rx_obs->vsink = a.rx_vsink;
         a.tx = client.CreatePeerConnection(PeerConnectionConfig{}, a.tx_obs).value();
         a.rx = client.CreatePeerConnection(PeerConnectionConfig{}, a.rx_obs).value();
         a.tx_obs->remote = a.rx;
         a.rx_obs->remote = a.tx;
         a.vsender = a.tx->AddTrack(call_vtrack, {"rocc_call_stream"}).value();
+        a.tx_obs->setup_started = Clock::now();
+        a.rx_obs->setup_started = a.tx_obs->setup_started;
         (void)a.tx->AddTrack(call_atrack, {"rocc_call_stream"});
         for (const auto& tx : a.tx->GetTransceivers()) {
             codec_pref_ok &= ApplyVideoCodecPreference(tx, codec_preference_name, "call sender");
@@ -790,6 +936,9 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
     const auto wall_start = Clock::now();
     const int frame_period_us = 1'000'000 / (std::max)(1, console_fps);
     const int total_ticks = (std::max)(10, (duration_ms * (std::max)(1, console_fps)) / 1000);
+    VideoFrameBufferPool console_frame_pool(16);
+    VideoFrameBufferPool call_frame_pool(16);
+    latency_tracker->BeginMeasurement();
 
     std::vector<double> tick_samples;
     tick_samples.reserve(static_cast<size_t>(total_ticks));
@@ -799,9 +948,16 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
 
     for (int i = 0; i < total_ticks; ++i) {
         const int64_t ts = static_cast<int64_t>(6 + i) * frame_period_us;
-        const auto t0 = Clock::now();
-        (void)console_src->PushFrame(console_buf, ts);
-        (void)call_vsrc->PushFrame(call_buf, ts);
+        const uint32_t sequence = static_cast<uint32_t>(i + 1);
+        auto stamped_console = console_frame_pool.Acquire(PixelFormat::NV12, console_w, console_h);
+        auto stamped_call = call_frame_pool.Acquire(PixelFormat::I420, call_w, call_h);
+        StampSequence(*stamped_console, sequence, 0x52);
+        StampSequence(*stamped_call, sequence, 0x67);
+        const auto submitted_at = Clock::now();
+        latency_tracker->MarkSubmitted(sequence, submitted_at);
+        const auto t0 = submitted_at;
+        (void)console_src->PushFrame(stamped_console, ts);
+        (void)call_vsrc->PushFrame(stamped_call, ts);
         for (int a = 0; a < 3; ++a) {
             (void)call_asrc->PushPcm16(pcm.data(), 48000, 1, 480);
         }
@@ -904,14 +1060,27 @@ bool RunConnectedSixPcRoccBenchmark(WebRtcClient& client,
                   << " encImpl=" << impl << " encHw=" << (hw ? 1 : 0)
                   << " decImpl=" << decoder_impl << " decCodec=" << decoder_codec
                   << " codecMatch=" << codec_match << " decDropped=" << dec_dropped
-                  << " freezes=" << freeze_count << "\n";
+                  << " freezes=" << freeze_count
+                  << " setupMs=" << std::fixed << std::setprecision(1) << p.tx_obs->setup_ms << "\n";
     };
 
+    auto print_e2e = [](const char* label, const std::shared_ptr<E2ELatencySink>& sink) {
+        const auto s = sink->Summary();
+        std::cout << "  E2E " << std::left << std::setw(10) << label
+                  << " e2eP50Ms=" << std::fixed << std::setprecision(2) << s.p50_ms
+                  << " e2eP95Ms=" << s.p95_ms
+                  << " e2eMaxMs=" << s.max_ms
+                  << " ttffMs=" << s.ttff_ms
+                  << " samples=" << s.samples
+                  << " markerMisses=" << s.marker_misses << "\n";
+    };
     for (int i = 0; i < 3; ++i) {
         print_pc_diag(("Console-" + std::to_string(i)).c_str(), console_pairs[i]);
+        print_e2e(("Console-" + std::to_string(i)).c_str(), console_pairs[i].rx_vsink);
     }
     for (int i = 0; i < 3; ++i) {
         print_pc_diag(("Call-" + std::to_string(i)).c_str(), call_pairs[i]);
+        print_e2e(("Call-" + std::to_string(i)).c_str(), call_pairs[i].rx_vsink);
     }
 
     for (int i = 0; i < 3; ++i) {
