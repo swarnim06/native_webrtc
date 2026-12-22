@@ -734,6 +734,67 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
     return ok;
 }
 
+bool MacTryMapCvPixelBufferNV12(const ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer>& buf,
+                                MacMappedNV12Fn cb,
+                                void* ctx) {
+    if (!buf || !cb || buf->type() != ::webrtc::VideoFrameBuffer::Type::kNative) {
+        return false;
+    }
+    @autoreleasepool {
+        id<RTC_OBJC_TYPE(RTCVideoFrameBuffer)> objcBuf =
+            ::webrtc::NativeToObjCVideoFrameBuffer(buf);
+        if (![objcBuf isKindOfClass:[RTC_OBJC_TYPE(RTCCVPixelBuffer) class]]) {
+            return false;
+        }
+        auto* cvBuf = static_cast<RTC_OBJC_TYPE(RTCCVPixelBuffer)*>(objcBuf);
+        CVPixelBufferRef px = cvBuf.pixelBuffer;
+        if (!px || CVPixelBufferGetPlaneCount(px) < 2) {
+            return false;
+        }
+        const OSType fmt = CVPixelBufferGetPixelFormatType(px);
+        if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+            fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+            return false;
+        }
+        const int buf_w = static_cast<int>(CVPixelBufferGetWidth(px));
+        const int buf_h = static_cast<int>(CVPixelBufferGetHeight(px));
+        const int crop_x = cvBuf.cropX;
+        const int crop_y = cvBuf.cropY;
+        const int crop_w = cvBuf.cropWidth;
+        const int crop_h = cvBuf.cropHeight;
+        const int out_w = cvBuf.width;
+        const int out_h = cvBuf.height;
+        // Skip scaling or odd crop offsets so plane pointers remain chroma-aligned.
+        if (out_w <= 0 || out_h <= 0 || crop_w != out_w || crop_h != out_h ||
+            crop_x < 0 || crop_y < 0 || (crop_x & 1) != 0 || (crop_y & 1) != 0 ||
+            crop_x + crop_w > buf_w || crop_y + crop_h > buf_h) {
+            return false;
+        }
+        if (CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+            return false;
+        }
+        struct CvReadLockGuard {
+            CVPixelBufferRef px;
+            ~CvReadLockGuard() { CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly); }
+        } lock_guard{px};
+
+        const uint8_t* base_y =
+            static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 0));
+        const int sy = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(px, 0));
+        const uint8_t* base_uv =
+            static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(px, 1));
+        const int suv = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(px, 1));
+        if (!base_y || !base_uv || sy <= 0 || suv <= 0) {
+            return false;
+        }
+        const uint8_t* src_y = base_y + static_cast<size_t>(crop_y) * static_cast<size_t>(sy) + crop_x;
+        const uint8_t* src_uv =
+            base_uv + static_cast<size_t>(crop_y / 2) * static_cast<size_t>(suv) + crop_x;
+        cb(ctx, out_w, out_h, src_y, sy, src_uv, suv);
+        return true;
+    }
+}
+
 void MacProbeHardwareCodecSupport(void* objc_factory,
                                   bool* h264_enc,
                                   bool* h264_dec,

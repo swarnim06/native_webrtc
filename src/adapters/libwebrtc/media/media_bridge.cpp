@@ -2414,6 +2414,35 @@ public:
                 return;
             }
         }
+#ifdef __APPLE__
+        if (buf->type() == ::webrtc::VideoFrameBuffer::Type::kNative) {
+            struct MappedCtx {
+                NativeVideoFrameFn cb;
+                void* ctx;
+                int rotation;
+                int64_t ts_us;
+            } mapped{cb_, ctx_, static_cast<int>(frame.rotation()), frame.timestamp_us()};
+            const bool ok = MacTryMapCvPixelBufferNV12(
+                buf,
+                [](void* raw, int w, int h, const uint8_t* y, int sy, const uint8_t* uv, int suv) {
+                    auto* m = static_cast<MappedCtx*>(raw);
+                    m->cb(m->ctx,
+                          static_cast<int>(PixelFormat::NV12),
+                          w,
+                          h,
+                          m->rotation,
+                          m->ts_us,
+                          y,
+                          sy,
+                          uv,
+                          suv,
+                          nullptr,
+                          0);
+                },
+                &mapped);
+            if (ok) return;
+        }
+#endif
         auto i420 = buf->ToI420();
         if (!i420) return;
         cb_(ctx_,

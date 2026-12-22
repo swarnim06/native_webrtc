@@ -87,6 +87,18 @@ bool MacReadCvPixelBufferPlanes(void* cv_pixel_buffer,
                                 int* out_width,
                                 int* out_height);
 
+using MacMappedNV12Fn = void (*)(void* ctx,
+                                 int width,
+                                 int height,
+                                 const uint8_t* y,
+                                 int stride_y,
+                                 const uint8_t* uv,
+                                 int stride_uv);
+
+bool MacTryMapCvPixelBufferNV12(const ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer>& buf,
+                                MacMappedNV12Fn cb,
+                                void* ctx);
+
 void MacProbeHardwareCodecSupport(void* objc_factory,
                                   bool* h264_enc,
                                   bool* h264_dec,
