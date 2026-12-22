@@ -56,6 +56,11 @@ struct NativePcConfig {
     int bundle_policy{1};
     int rtcp_mux_policy{1};
     int ice_candidate_pool_size{0};
+    int continual_gathering_policy{0};
+    int ice_connection_receiving_timeout_ms{-1};
+    int ice_backup_candidate_pair_ping_interval_ms{-1};
+    int ice_check_min_interval_ms{-1};
+    bool disable_ipv6_on_wifi{false};
 };
 
 struct NativeEncodingSpec {

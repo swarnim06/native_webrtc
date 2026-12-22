@@ -473,6 +473,14 @@ PcConfigStorage BuildNativePcConfigStorage(const PeerConnectionConfig& config) {
     out.native_cfg.bundle_policy = static_cast<int>(config.network.bundle_policy);
     out.native_cfg.rtcp_mux_policy = static_cast<int>(config.network.rtcp_mux_policy);
     out.native_cfg.ice_candidate_pool_size = config.network.ice_candidate_pool_size;
+    out.native_cfg.continual_gathering_policy =
+        static_cast<int>(config.network.continual_gathering_policy);
+    out.native_cfg.ice_connection_receiving_timeout_ms =
+        config.network.ice_connection_receiving_timeout_ms;
+    out.native_cfg.ice_backup_candidate_pair_ping_interval_ms =
+        config.network.ice_backup_candidate_pair_ping_interval_ms;
+    out.native_cfg.ice_check_min_interval_ms = config.network.ice_check_min_interval_ms;
+    out.native_cfg.disable_ipv6_on_wifi = config.network.disable_ipv6_on_wifi;
     return out;
 }
 
