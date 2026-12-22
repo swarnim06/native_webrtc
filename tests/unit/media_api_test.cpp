@@ -817,4 +817,46 @@ TEST(MediaApiTest, CloseWaitsForInFlightCallbackAndAllowsReentrantClose) {
     client->Shutdown();
 }
 
+TEST(MediaApiTest, SinkDispatchHandlesReentrantAddRemoveAndExpiredSinks) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("reent-v0", vsrc).value();
+
+    auto extra = std::make_shared<CountingVideoSink>();
+    class MutatingSink : public VideoSink {
+    public:
+        MutatingSink(std::shared_ptr<VideoTrack> t, std::shared_ptr<VideoSink> e)
+            : track_(std::move(t)), extra_(std::move(e)) {}
+        void OnFrame(const VideoFrame&) override {
+            if (calls.fetch_add(1) == 0) {
+                track_->AddSink(extra_);
+                track_->RemoveSink(self_.lock());
+            }
+        }
+        std::atomic<int> calls{0};
+        std::weak_ptr<VideoSink> self_;
+        std::shared_ptr<VideoTrack> track_;
+        std::shared_ptr<VideoSink> extra_;
+    };
+
+    auto mut = std::make_shared<MutatingSink>(vtrack, extra);
+    mut->self_ = mut;
+    auto ephemeral = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(mut);
+    vtrack->AddSink(ephemeral);
+    ephemeral.reset();  // expires before dispatch
+
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 64, 1000)).ok());
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 64, 34000)).ok());
+    EXPECT_EQ(mut->calls.load(), 1);
+    EXPECT_TRUE(extra->WaitFrames(1, std::chrono::milliseconds(500)));
+
+    vtrack->ClearSinks();
+    client->Shutdown();
+}
+
 }  // namespace
