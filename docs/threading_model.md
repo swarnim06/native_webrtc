@@ -11,6 +11,7 @@ No extra SDK worker threads are created in Milestone 1.
 - `CreateOffer` / `CreateAnswer` (`CreateSdpCallback`), `SetLocalDescription` / `SetRemoteDescription` (`CompletionCallback`), and all `PeerConnectionObserver` callbacks execute on **`rocc_webrtc_sig`**.
 - **No internal SDK mutexes are held while invoking external callbacks.**
 - Consumers must not perform blocking waits or synchronous SDK `Shutdown()` from inside a `PeerConnectionObserver` or completion callback (would deadlock stopping `rocc_webrtc_sig`).
+- **Callbacks must not throw.** Unhandled exceptions escaping user-supplied observers, SDP/completion/stats callbacks, or media sinks are caught, logged to `stderr` (site name and `what()` only; no payload logging), and swallowed so they never unwind across C ABI or libwebrtc thread boundaries.
 - `LogSink` may be invoked from multiple threads; consumer sinks must be thread-safe.
 
 ## 3. State Queries

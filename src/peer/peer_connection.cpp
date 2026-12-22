@@ -1,6 +1,7 @@
 #include "rocc/webrtc/peer/peer_connection.h"
 #include "rocc/webrtc/peer/peer_connection_config.h"
 #include "adapters/libwebrtc/native_bridge.h"
+#include "common/callback_guard.h"
 #include "media/media_internal.h"
 
 #include <atomic>
@@ -73,7 +74,7 @@ void HandleNativeStatsSummary(void* raw_ctx, const internal::NativeStatsSummary*
         out.audio_bytes_received = stats->audio_bytes_received;
         out.audio_packets_received = stats->audio_packets_received;
     }
-    ctx->cb(out);
+    internal::InvokeUserCallback("StatsSummaryCallback", [&] { ctx->cb(out); });
 }
 
 void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSnapshot* snap) {
@@ -160,7 +161,7 @@ void HandleNativeDiagnostics(void* raw_ctx, const internal::NativeDiagnosticsSna
             out.data_channels.push_back(std::move(entry));
         }
     }
-    ctx->cb(out);
+    internal::InvokeUserCallback("DiagnosticsCallback", [&] { ctx->cb(out); });
 }
 
 void HandleNativeSdpResult(void* raw_ctx,
@@ -173,11 +174,14 @@ void HandleNativeSdpResult(void* raw_ctx,
     auto state = ctx->state.lock();
     if (!state || state->closed.load(std::memory_order_acquire) || !ctx->cb) return;
     if (ok) {
-        ctx->cb(Result<SessionDescription>::Ok(
-            SessionDescription{static_cast<SdpType>(sdp_type), sdp ? sdp : ""}));
+        SessionDescription desc{static_cast<SdpType>(sdp_type), sdp ? sdp : ""};
+        internal::InvokeUserCallback("CreateSdpCallback", [&] {
+            ctx->cb(Result<SessionDescription>::Ok(std::move(desc)));
+        });
     } else {
-        ctx->cb(Result<SessionDescription>::Err(
-            static_cast<ErrorCode>(err_code), err_msg ? err_msg : "Operation failed"));
+        auto err = Result<SessionDescription>::Err(
+            static_cast<ErrorCode>(err_code), err_msg ? err_msg : "Operation failed");
+        internal::InvokeUserCallback("CreateSdpCallback", [&] { ctx->cb(std::move(err)); });
     }
 }
 
@@ -185,9 +189,10 @@ void HandleNativeCompletion(void* raw_ctx, int err_code, const char* err_msg) {
     std::unique_ptr<PendingCompletionCtx> ctx(static_cast<PendingCompletionCtx*>(raw_ctx));
     auto state = ctx->state.lock();
     if (!state || state->closed.load(std::memory_order_acquire) || !ctx->cb) return;
-    ctx->cb(err_code == 0 ? Error::Ok()
-                          : Error::Make(static_cast<ErrorCode>(err_code),
-                                        err_msg ? err_msg : "Operation failed"));
+    Error err = err_code == 0 ? Error::Ok()
+                              : Error::Make(static_cast<ErrorCode>(err_code),
+                                            err_msg ? err_msg : "Operation failed");
+    internal::InvokeUserCallback("CompletionCallback", [&] { ctx->cb(std::move(err)); });
 }
 
 void ReleaseObserverStateHolder(void* raw_holder) {
@@ -204,7 +209,11 @@ void OnNativeSignalingState(void* user_data, int s) {
     if (!state) return;
     const auto mapped = static_cast<SignalingState>(s);
     state->signaling_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnSignalingStateChanged(mapped);
+    if (auto obs = state->LockObserver()) {
+        internal::InvokeUserCallback("OnSignalingStateChanged", [&] {
+            obs->OnSignalingStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeIceConnectionState(void* user_data, int s) {
@@ -212,7 +221,11 @@ void OnNativeIceConnectionState(void* user_data, int s) {
     if (!state) return;
     const auto mapped = static_cast<IceConnectionState>(s);
     state->ice_connection_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnIceConnectionStateChanged(mapped);
+    if (auto obs = state->LockObserver()) {
+        internal::InvokeUserCallback("OnIceConnectionStateChanged", [&] {
+            obs->OnIceConnectionStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeIceGatheringState(void* user_data, int s) {
@@ -220,7 +233,11 @@ void OnNativeIceGatheringState(void* user_data, int s) {
     if (!state) return;
     const auto mapped = static_cast<IceGatheringState>(s);
     state->ice_gathering_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnIceGatheringStateChanged(mapped);
+    if (auto obs = state->LockObserver()) {
+        internal::InvokeUserCallback("OnIceGatheringStateChanged", [&] {
+            obs->OnIceGatheringStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeConnectionState(void* user_data, int s) {
@@ -228,14 +245,19 @@ void OnNativeConnectionState(void* user_data, int s) {
     if (!state) return;
     const auto mapped = static_cast<PeerConnectionState>(s);
     state->connection_state.store(mapped, std::memory_order_release);
-    if (auto obs = state->LockObserver()) obs->OnConnectionStateChanged(mapped);
+    if (auto obs = state->LockObserver()) {
+        internal::InvokeUserCallback("OnConnectionStateChanged", [&] {
+            obs->OnConnectionStateChanged(mapped);
+        });
+    }
 }
 
 void OnNativeIceCandidate(void* user_data, const char* mid, int mline, const char* cand) {
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
     if (auto obs = state->LockObserver()) {
-        obs->OnIceCandidate(IceCandidate{mid ? mid : "", mline, cand ? cand : ""});
+        IceCandidate candidate{mid ? mid : "", mline, cand ? cand : ""};
+        internal::InvokeUserCallback("OnIceCandidate", [&] { obs->OnIceCandidate(candidate); });
     }
 }
 
@@ -248,18 +270,24 @@ void OnNativeIceCandidateError(void* user_data,
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
     if (auto obs = state->LockObserver()) {
-        obs->OnIceCandidateError(address ? address : "",
-                                 port,
-                                 url ? url : "",
-                                 error_code,
-                                 error_text ? error_text : "");
+        internal::InvokeUserCallback("OnIceCandidateError", [&] {
+            obs->OnIceCandidateError(address ? address : "",
+                                     port,
+                                     url ? url : "",
+                                     error_code,
+                                     error_text ? error_text : "");
+        });
     }
 }
 
 void OnNativeRenegotiationNeeded(void* user_data) {
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
-    if (auto obs = state->LockObserver()) obs->OnRenegotiationNeeded();
+    if (auto obs = state->LockObserver()) {
+        internal::InvokeUserCallback("OnRenegotiationNeeded", [&] {
+            obs->OnRenegotiationNeeded();
+        });
+    }
 }
 
 void OnNativeTrack(void* user_data,
@@ -286,7 +314,7 @@ void OnNativeTrack(void* user_data,
     info.audio_track = std::dynamic_pointer_cast<AudioTrack>(info.track);
     info.receiver = internal::WrapNativeReceiver(receiver);
     info.transceiver = internal::WrapNativeTransceiver(transceiver);
-    obs->OnTrack(info);
+    internal::InvokeUserCallback("OnTrack", [&] { obs->OnTrack(info); });
 }
 
 void OnNativeRemoveTrack(void* user_data, internal::RoccNativeReceiver* receiver) {
@@ -296,7 +324,8 @@ void OnNativeRemoveTrack(void* user_data, internal::RoccNativeReceiver* receiver
         if (receiver) internal::NativeReceiver_Destroy(receiver);
         return;
     }
-    obs->OnRemoveTrack(internal::WrapNativeReceiver(receiver));
+    auto wrapped = internal::WrapNativeReceiver(receiver);
+    internal::InvokeUserCallback("OnRemoveTrack", [&] { obs->OnRemoveTrack(wrapped); });
 }
 
 struct PcConfigStorage {
@@ -369,14 +398,17 @@ void OnNativeDataChannel(void* user_data, internal::RoccNativeDataChannel* chann
         if (channel) internal::NativeDataChannel_Destroy(channel);
         return;
     }
-    obs->OnDataChannel(internal::WrapNativeDataChannel(channel));
+    auto wrapped = internal::WrapNativeDataChannel(channel);
+    internal::InvokeUserCallback("OnDataChannel", [&] { obs->OnDataChannel(wrapped); });
 }
 
 void OnNativeDcState(void* user_data, const char* label, bool is_open) {
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
     if (auto obs = state->LockObserver()) {
-        obs->OnDataChannelStateChanged(label ? label : "", is_open);
+        internal::InvokeUserCallback("OnDataChannelStateChanged", [&] {
+            obs->OnDataChannelStateChanged(label ? label : "", is_open);
+        });
     }
 }
 
@@ -384,7 +416,9 @@ void OnNativeDcMessage(void* user_data, const char* label, const char* data, siz
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
     if (auto obs = state->LockObserver()) {
-        obs->OnDataChannelMessage(label ? label : "", std::string(data ? data : "", len));
+        internal::InvokeUserCallback("OnDataChannelMessage", [&] {
+            obs->OnDataChannelMessage(label ? label : "", std::string(data ? data : "", len));
+        });
     }
 }
 
@@ -397,11 +431,13 @@ void OnNativeDcData(void* user_data,
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
     if (auto obs = state->LockObserver()) {
-        std::vector<uint8_t> payload;
-        if (data && len > 0) {
-            payload.assign(data, data + len);
-        }
-        obs->OnDataChannelData(channel_id, label ? label : "", payload, binary);
+        internal::InvokeUserCallback("OnDataChannelData", [&] {
+            std::vector<uint8_t> payload;
+            if (data && len > 0) {
+                payload.assign(data, data + len);
+            }
+            obs->OnDataChannelData(channel_id, label ? label : "", payload, binary);
+        });
     }
 }
 
@@ -412,8 +448,10 @@ void OnNativeDcBufferedAmount(void* user_data,
     auto* state = UnwrapObserverState(user_data);
     if (!state) return;
     if (auto obs = state->LockObserver()) {
-        obs->OnDataChannelBufferedAmountChanged(
-            channel_id, label ? label : "", previous_amount);
+        internal::InvokeUserCallback("OnDataChannelBufferedAmountChanged", [&] {
+            obs->OnDataChannelBufferedAmountChanged(
+                channel_id, label ? label : "", previous_amount);
+        });
     }
 }
 

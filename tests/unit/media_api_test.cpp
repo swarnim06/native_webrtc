@@ -12,6 +12,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -663,6 +664,105 @@ TEST(MediaApiTest, VideoFrameBufferNativeHandleLifecycleAndInvalidInputs) {
     }
     vtrack->ClearSinks();
     EXPECT_EQ(released_count, 3);
+    client->Shutdown();
+}
+
+TEST(MediaApiTest, ThrowingCallbacksAndSinksAreContained) {
+    class ThrowingVideoSink : public VideoSink {
+    public:
+        std::atomic<int> calls{0};
+        void OnFrame(const VideoFrame&) override {
+            ++calls;
+            throw std::runtime_error("boom-video");
+        }
+    };
+    class ThrowingAudioSink : public AudioSink {
+    public:
+        std::atomic<int> calls{0};
+        void OnAudioData(const int16_t*, int, size_t, size_t) override {
+            ++calls;
+            throw 123;  // non-std exception
+        }
+    };
+    class ThrowingObserver : public PeerConnectionObserver {
+    public:
+        std::atomic<int> sig_calls{0};
+        std::atomic<int> ice_calls{0};
+        void OnSignalingStateChanged(SignalingState) override {
+            ++sig_calls;
+            throw std::runtime_error("boom-sig");
+        }
+        void OnIceGatheringStateChanged(IceGatheringState) override {
+            ++ice_calls;
+            throw std::runtime_error("boom-ice-gather");
+        }
+    };
+
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    // Video sink exception must not block sibling sink or subsequent frame.
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("throw-v0", vsrc).value();
+    auto bad_vsink = std::make_shared<ThrowingVideoSink>();
+    auto good_vsink = std::make_shared<CountingVideoSink>();
+    vtrack->AddSink(bad_vsink);
+    vtrack->AddSink(good_vsink);
+    auto frame = VideoFrame::CreateI420(64, 64, 1000);
+    ASSERT_TRUE(vsrc->PushFrame(frame).ok());
+    ASSERT_TRUE(vsrc->PushFrame(VideoFrame::CreateI420(64, 64, 34000)).ok());
+    EXPECT_EQ(bad_vsink->calls.load(), 2);
+    EXPECT_TRUE(good_vsink->WaitFrames(2, std::chrono::milliseconds(500)));
+
+    // Audio sink exception must not block sibling sink or subsequent chunk.
+    auto asrc = client->CreateAudioSource(
+                          {.echo_cancellation = false, .input_mode = AudioInputMode::ExternalPcm})
+                    .value();
+    auto atrack = client->CreateAudioTrack("throw-a0", asrc).value();
+    auto bad_asink = std::make_shared<ThrowingAudioSink>();
+    auto good_asink = std::make_shared<CountingAudioSink>();
+    atrack->AddSink(bad_asink);
+    atrack->AddSink(good_asink);
+    std::vector<int16_t> pcm(480, 0);
+    ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+    ASSERT_TRUE(asrc->PushPcm16(pcm.data(), 48000, 1, 480).ok());
+    EXPECT_EQ(bad_asink->calls.load(), 2);
+    EXPECT_EQ(good_asink->Calls(), 2);
+
+    // Observer & SDP/completion callback exceptions must not crash or drop later callbacks.
+    auto obs = std::make_shared<ThrowingObserver>();
+    auto pc = client->CreatePeerConnection(PeerConnectionConfig{}, obs).value();
+    ASSERT_TRUE(pc->AddTrack(vtrack, {"s0"}).ok());
+    std::promise<std::string> offer_sdp;
+    std::atomic<int> offer_calls{0};
+    pc->CreateOffer([&](Result<SessionDescription> res) {
+        if (++offer_calls == 1) {
+            ASSERT_TRUE(res.ok()) << res.error().message;
+            offer_sdp.set_value(res.value().sdp);
+        }
+        throw std::runtime_error("boom-offer");
+    });
+    const std::string sdp = offer_sdp.get_future().get();
+
+    std::promise<void> first_set_done;
+    pc->SetLocalDescription({SdpType::Offer, sdp}, [&](Error err) {
+        EXPECT_TRUE(err.ok()) << err.message;
+        first_set_done.set_value();
+        throw std::runtime_error("boom-set-local");
+    });
+    first_set_done.get_future().get();
+
+    // A subsequent async callback on the same PC must still be delivered.
+    std::promise<bool> second_done;
+    pc->CreateOffer([&](Result<SessionDescription> res) {
+        second_done.set_value(res.ok());
+    });
+    EXPECT_TRUE(second_done.get_future().get());
+    EXPECT_GE(obs->sig_calls.load(), 1);
+
+    pc->Close();
     client->Shutdown();
 }
 

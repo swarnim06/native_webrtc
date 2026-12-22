@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adapters/libwebrtc/native_bridge.h"
+#include "common/callback_guard.h"
 #include "core/native_access_internal.h"
 #include "rocc/webrtc/media/audio_source.h"
 #include "rocc/webrtc/media/audio_track.h"
@@ -121,7 +122,7 @@ public:
             }
         }
         for (const auto& sink : snapshot) {
-            fn(*sink);
+            InvokeUserCallback("SinkDispatch", [&] { fn(*sink); });
         }
     }
 

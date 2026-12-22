@@ -1,3 +1,4 @@
+#include "common/callback_guard.h"
 #include "media/media_internal.h"
 #include "rocc/webrtc/peer/data_channel.h"
 
@@ -35,7 +36,9 @@ void OnDcNativeState(void* user_data, int state) {
     auto* holder = UnwrapDcHolder(user_data);
     if (!holder) return;
     if (auto obs = holder->Lock()) {
-        obs->OnStateChange(static_cast<DataChannelState>(state));
+        internal::InvokeUserCallback("DataChannel::OnStateChange", [&] {
+            obs->OnStateChange(static_cast<DataChannelState>(state));
+        });
     }
 }
 
@@ -43,11 +46,13 @@ void OnDcNativeMessage(void* user_data, const uint8_t* data, size_t len, bool bi
     auto* holder = UnwrapDcHolder(user_data);
     if (!holder) return;
     if (auto obs = holder->Lock()) {
-        std::vector<uint8_t> payload;
-        if (data && len > 0) {
-            payload.assign(data, data + len);
-        }
-        obs->OnMessage(payload, binary);
+        internal::InvokeUserCallback("DataChannel::OnMessage", [&] {
+            std::vector<uint8_t> payload;
+            if (data && len > 0) {
+                payload.assign(data, data + len);
+            }
+            obs->OnMessage(payload, binary);
+        });
     }
 }
 
@@ -55,7 +60,9 @@ void OnDcNativeBufferedAmount(void* user_data, uint64_t previous_amount) {
     auto* holder = UnwrapDcHolder(user_data);
     if (!holder) return;
     if (auto obs = holder->Lock()) {
-        obs->OnBufferedAmountChange(previous_amount);
+        internal::InvokeUserCallback("DataChannel::OnBufferedAmountChange", [&] {
+            obs->OnBufferedAmountChange(previous_amount);
+        });
     }
 }
 
