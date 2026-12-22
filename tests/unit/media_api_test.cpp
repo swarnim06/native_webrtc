@@ -766,4 +766,55 @@ TEST(MediaApiTest, ThrowingCallbacksAndSinksAreContained) {
     client->Shutdown();
 }
 
+TEST(MediaApiTest, CloseWaitsForInFlightCallbackAndAllowsReentrantClose) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    auto vsrc = client->CreateVideoSource({.is_screencast = false}).value();
+    auto vtrack = client->CreateVideoTrack("close-drain-v0", vsrc).value();
+
+    // Case 1: Close() from another thread blocks until a sleeping callback completes.
+    {
+        auto pc = client->CreatePeerConnection(PeerConnectionConfig{}).value();
+        ASSERT_TRUE(pc->AddTrack(vtrack, {"s0"}).ok());
+
+        std::promise<void> entered;
+        auto entered_f = entered.get_future();
+        std::atomic<bool> callback_done{false};
+
+        pc->CreateOffer([&](Result<SessionDescription>) {
+            entered.set_value();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            callback_done.store(true, std::memory_order_release);
+        });
+
+        ASSERT_EQ(entered_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        const auto t0 = std::chrono::steady_clock::now();
+        pc->Close();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_TRUE(callback_done.load(std::memory_order_acquire));
+        EXPECT_GE(elapsed, std::chrono::milliseconds(80));
+    }
+
+    // Case 2: Reentrant Close() from inside the PC's own callback must not deadlock.
+    {
+        auto pc = client->CreatePeerConnection(PeerConnectionConfig{}).value();
+        ASSERT_TRUE(pc->AddTrack(vtrack, {"s0"}).ok());
+
+        std::promise<void> done;
+        auto done_f = done.get_future();
+        pc->CreateOffer([&](Result<SessionDescription>) {
+            pc->Close();
+            done.set_value();
+        });
+
+        ASSERT_EQ(done_f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        EXPECT_TRUE(pc->IsClosed());
+    }
+
+    client->Shutdown();
+}
+
 }  // namespace
