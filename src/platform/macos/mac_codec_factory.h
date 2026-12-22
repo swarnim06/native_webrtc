@@ -27,6 +27,7 @@ bool CreateMacPeerConnectionFactory(RoccNativeFactory* out_factory,
                                     bool enable_video,
                                     bool prefer_hw_codecs);
 void DestroyMacPeerConnectionFactory(RoccNativeFactory* factory);
+bool MacIsOnLibWebRtcThread(void* objc_factory);
 
 int MacSetTransceiverCodecPreferences(void* objc_factory,
                                       ::webrtc::RtpTransceiverInterface* transceiver,

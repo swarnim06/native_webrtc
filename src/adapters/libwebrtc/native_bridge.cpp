@@ -693,8 +693,31 @@ RoccNativeFactory* NativeFactory_Create(bool enable_audio,
     return f;
 }
 
+bool NativeFactory_IsOnLibWebRtcThread(RoccNativeFactory* f) {
+    if (!f) return false;
+#ifdef __APPLE__
+    return MacIsOnLibWebRtcThread(f->objc_factory);
+#else
+    if (f->signaling_thread && f->signaling_thread->IsCurrent()) return true;
+    if (f->worker_thread && f->worker_thread->IsCurrent()) return true;
+    if (f->network_thread && f->network_thread->IsCurrent()) return true;
+    if (f->worker_thread_raw && f->worker_thread_raw->IsCurrent()) return true;
+    return false;
+#endif
+}
+
 void NativeFactory_Destroy(RoccNativeFactory* f) {
     if (!f) return;
+    if (NativeFactory_IsOnLibWebRtcThread(f)) {
+        const char* msg =
+            "NativeFactory_Destroy called from a libwebrtc thread; refusing to avoid deadlock";
+        if (f->log_fn) {
+            f->log_fn(f->log_ctx, static_cast<int>(LogLevel::Error), msg);
+        } else {
+            std::fprintf(stderr, "[rocc-webrtc][ERROR] %s\n", msg);
+        }
+        return;
+    }
     if (f->registry) {
         f->registry->ReleaseAllBeforeThreadShutdown();
     }

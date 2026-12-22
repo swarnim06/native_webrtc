@@ -269,6 +269,7 @@ ROCC_NATIVE_API RoccNativeFactory* NativeFactory_Create(bool enable_audio,
                                                         char* err_buf,
                                                         size_t err_cap);
 ROCC_NATIVE_API void NativeFactory_Destroy(RoccNativeFactory* factory);
+ROCC_NATIVE_API bool NativeFactory_IsOnLibWebRtcThread(RoccNativeFactory* factory);
 ROCC_NATIVE_API ::webrtc::PeerConnectionFactoryInterface* NativeFactory_Raw(
     RoccNativeFactory* factory);
 ROCC_NATIVE_API int NativeFactory_ListAudioDevices(RoccNativeFactory* factory,

@@ -2092,4 +2092,69 @@ TEST(SdkIntegrationTest, SixPeerConnectionBoundedEnduranceSoak) {
     client->Shutdown();
 }
 
+TEST(SdkIntegrationTest, ShutdownFromObserverCallbackDoesNotDeadlock) {
+    WebRtcClientConfig cfg;
+    cfg.log.min_level = LogLevel::None;
+    auto client = WebRtcClient::Create(cfg);
+    ASSERT_TRUE(client->Initialize().ok());
+
+    class ReentrantShutdownObserver : public PeerConnectionObserver {
+    public:
+        explicit ReentrantShutdownObserver(WebRtcClient* c) : client_(c) {}
+
+        void OnConnectionStateChanged(PeerConnectionState state) override {
+            if (state == PeerConnectionState::Connected && !triggered_.exchange(true)) {
+                client_->Shutdown();
+                const Error err = client_->TryShutdown();
+                try_shutdown_code_.store(static_cast<int>(err.code), std::memory_order_release);
+                finished_.set_value();
+            }
+        }
+
+        std::atomic<bool> triggered_{false};
+        std::atomic<int> try_shutdown_code_{-1};
+        std::promise<void> finished_;
+
+    private:
+        WebRtcClient* client_{nullptr};
+    };
+
+    auto lo = std::make_shared<LoopbackObserver>();
+    auto ro = std::make_shared<LoopbackObserver>();
+    auto guard_obs = std::make_shared<ReentrantShutdownObserver>(client.get());
+
+    // Wrap connection state forwarding inside a lightweight observer on PC A.
+    class ForwardingObserver : public LoopbackObserver {
+    public:
+        explicit ForwardingObserver(std::shared_ptr<ReentrantShutdownObserver> target)
+            : target_(std::move(target)) {}
+        void OnConnectionStateChanged(PeerConnectionState state) override {
+            LoopbackObserver::OnConnectionStateChanged(state);
+            target_->OnConnectionStateChanged(state);
+        }
+    private:
+        std::shared_ptr<ReentrantShutdownObserver> target_;
+    };
+
+    auto fobs = std::make_shared<ForwardingObserver>(guard_obs);
+    auto pc_a = client->CreatePeerConnection(PeerConnectionConfig{}, fobs).value();
+    auto pc_b = client->CreatePeerConnection(PeerConnectionConfig{}, ro).value();
+    fobs->SetRemotePeer(pc_b);
+    ro->SetRemotePeer(pc_a);
+    ASSERT_TRUE(pc_a->CreateDataChannel("shutdown-test").ok());
+    RunOfferAnswerExchange(pc_a, fobs, pc_b, ro);
+
+    ASSERT_TRUE(fobs->WaitConnected(std::chrono::seconds(10)));
+    ASSERT_EQ(guard_obs->finished_.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(static_cast<ErrorCode>(guard_obs->try_shutdown_code_.load(std::memory_order_acquire)),
+              ErrorCode::InvalidState);
+    EXPECT_TRUE(client->IsInitialized());
+
+    // Normal off-thread shutdown still succeeds cleanly.
+    EXPECT_TRUE(client->TryShutdown().ok());
+    EXPECT_FALSE(client->IsInitialized());
+    (void)lo;
+}
+
 }  // namespace

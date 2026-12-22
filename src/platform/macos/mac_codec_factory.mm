@@ -368,6 +368,15 @@ void DestroyMacPeerConnectionFactory(RoccNativeFactory* factory) {
     }
 }
 
+bool MacIsOnLibWebRtcThread(void* objc_factory) {
+    if (!objc_factory) return false;
+    RTC_OBJC_TYPE(RTCPeerConnectionFactory)* objcFactory =
+        (__bridge RTC_OBJC_TYPE(RTCPeerConnectionFactory)*)objc_factory;
+    if (auto* sig = objcFactory.signalingThread; sig && sig->IsCurrent()) return true;
+    if (auto* net = objcFactory.networkThread; net && net->IsCurrent()) return true;
+    return false;
+}
+
 int MacSetTransceiverCodecPreferences(void* objc_factory,
                                       ::webrtc::RtpTransceiverInterface* transceiver,
                                       const char* const* codec_names,
