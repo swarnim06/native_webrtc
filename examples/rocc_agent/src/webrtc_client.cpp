@@ -170,7 +170,7 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
     (void)local_video_track_->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
     (void)local_video_track_->SetEnabled(true);
     if (local_renderer_) {
-        local_video_track_->AddSink(local_renderer_);
+        local_video_track_->AddViewSink(local_renderer_);
     }
 
     if (config_.split_sessions && config_.enable_call_video) {
@@ -298,7 +298,7 @@ void WebRtcClient::Shutdown() {
             call_video_source_.reset();
         }
         if (local_video_track_ && local_renderer_) {
-            local_video_track_->RemoveSink(local_renderer_);
+            local_video_track_->RemoveViewSink(local_renderer_);
         }
         local_video_track_.reset();
         local_call_video_track_.reset();
@@ -416,7 +416,7 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
             [renderer = remote_renderer_](const std::string&,
                                           std::shared_ptr<rocc::webrtc::VideoTrack> track) {
                 if (renderer && track) {
-                    track->AddSink(renderer);
+                    track->AddViewSink(renderer);
                 }
             };
     }
@@ -752,7 +752,7 @@ bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
     (void)new_track->SetContentHint(rocc::webrtc::VideoContentHint::Detailed);
     (void)new_track->SetEnabled(true);
     if (local_renderer_) {
-        new_track->AddSink(local_renderer_);
+        new_track->AddViewSink(local_renderer_);
     }
 
     std::vector<std::shared_ptr<PeerSession>> snapshot;
@@ -777,7 +777,7 @@ bool WebRtcClient::SwitchVideoSource(const std::string& mode, size_t index) {
         video_source_ = std::move(new_src);
         local_video_track_ = std::move(new_track);
     }
-    if (old_track && local_renderer_) old_track->RemoveSink(local_renderer_);
+    if (old_track && local_renderer_) old_track->RemoveViewSink(local_renderer_);
     if (old_src) old_src->StopBackend();
 
     std::cout << "[MediaControl] Live switched video source -> " << mode

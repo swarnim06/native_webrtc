@@ -100,4 +100,30 @@ Reported values:
 
 **Interpretation:** this is push-to-receiver-sink latency in the same process using local loopback PeerConnections. It is not physical capture-to-display glass-to-glass latency and does not include an external capture device, remote network path, or final renderer presentation. The sequence marker modifies the first 16 luma rows and can affect encoder behaviour; validate marker recovery and compare repeated runs before treating the values as a stable baseline.
 
-No new E2E latency baseline values are recorded here until the updated benchmark has been built and run on the target platforms. Append verified per-platform results with codec, resolution, FPS, duration, repeat count, and hardware/software encoder details.
+### Measured Post-M161 Follow-Up Results (22 Dec 2026)
+
+#### macOS ARM64 (`AppleClang 21`, VideoToolbox HW, single-run unless noted)
+- **C5 (`WeakSinkList` immutable snapshot reuse):**
+  - `1080p BGRA/RGBA/I420/NV12 + local sink`: `2.0 allocs` (`96 B`) → **`1.0 alloc`** (`80 B`, −50%).
+  - `3x 1080p NV12/I420 fanout (SharedBuf)`: `6.0 allocs` (`312 B`) → **`3.0 allocs`** (`264 B`, −50%).
+  - `3x 2160p NV12 fanout (active Copy)`: `6.0 allocs` (`240 B`) → **`3.0 allocs`** (`192 B`, −50%).
+  - `6-PC connected tick`: `1630.6` → **`1599.4` allocs/tick** (−31.2 allocs/tick).
+- **C1 (`MacTryMapCvPixelBufferNV12` direct mapping, bypassing `ToI420()`):**
+  - `3x 1080p GPU CVPixelBuffer + CPU sink`: `411.4 us`, `9.0 allocs` (`336 B`) → **`127.1 us`, `3.0 allocs` (`96 B`)** (**3.2× faster, −69% CPU, −67% allocs**).
+  - `3x 2160p GPU CVPixelBuffer + CPU sink`: `1916.2 us`, `9.0 allocs` (`336 B`) → **`785.2 us`, `3.0 allocs` (`96 B`)** (**2.4× faster, −59% CPU, −67% allocs**).
+  - `6-PC connected (1080p@30)`: `1590.3 allocs/tick`, Console `e2eP50Ms` `13.99–16.35 ms`, `e2eP95Ms` `21.23–21.65 ms`, `setupMs` `2.8–4.1 ms` (Call `3.8–73.1 ms`), `markerMisses=0`, `decDropped=0`, `freezes=0`.
+- **D1 (`libyuv::ARGBScale` prescale on ≥2× BGRA/RGBA downscales, standalone `libwebrtc.a` micro-benchmark):**
+  - `2160p → 1080p`: `3036.0 us` → **`1301.3 us`** (**2.33× faster**).
+  - `1080p → 540p`: `278.4 us` → **`181.2 us`** (**1.54× faster**).
+  - `1080p → 720p`: `483.9 us` vs `572.9 us` (0.84× slower — kept on `ToI420+I420Scale` via the `>= 2x` guard).
+
+#### Windows x64 (`clang-cl 24.0.0`, EC2 `t3.large`, 2 vCPU, SW MFT, `H264 720p30`, 3 repeats, 1.5s)
+- `wall`: `3.35 / 3.03 / 2.92 s` (was `3.50 s` in Phase 3).
+- `6-PC connected tick`: mean `29.2 / 27.5 / 24.6 ms` (was `30.8 ms`), p50 `26.8 / 24.2 / 22.5 ms` (was `28.9 ms`), p95 `38.6 / 46.7 / 36.9 ms` (was `52.2 ms`).
+- `allocs/tick`: `2028.9 / 1952.8 / 1954.7` (was `2053.5`).
+- `freezes`: **`0 / 0 / 0`** across all 9 Console and 9 Call streams (was `1 / 1 / 1` on Console).
+- `rss`: `199–200 MiB` steady-state (`+0.8 / +0.3 MB` delta on repeats 2–3), `decDropped=0`, `markerMisses=0`, `codecMatch=yes`.
+- `setupMs`: `11.7–65.7 ms`.
+- `e2eP50Ms` (Console 0/1/2): repeat 1 `102.9 / 143.5 / 145.4 ms` (cold), repeat 2 **`59.5 / 51.7 / 62.6 ms`**, repeat 3 **`48.0 / 48.1 / 56.5 ms`**.
+- `e2eP95Ms` (Console 0/1/2): repeat 1 `132.0 / 154.5 / 162.5 ms`, repeat 2 `92.0 / 91.7 / 82.6 ms`, repeat 3 `77.1 / 142.6 / 81.4 ms`.
+- `ttffMs` (Console 0/1/2): repeat 1 `462.6 / 466.2 / 400.7 ms`, repeat 2 `181.6 / 213.6 / 133.1 ms`, repeat 3 `226.2 / 293.4 / 149.5 ms`.

@@ -757,6 +757,27 @@ public:
                 out_buf = std::move(i420);
             }
         } else {
+            auto convert_packed = [](PixelFormat f,
+                                     const uint8_t* src,
+                                     int src_stride,
+                                     ::webrtc::I420BufferInterface& dst_view,
+                                     uint8_t* dst_y,
+                                     uint8_t* dst_u,
+                                     uint8_t* dst_v,
+                                     int w,
+                                     int h) {
+                return (f == PixelFormat::BGRA)
+                           ? libyuv::ARGBToI420(src, src_stride,
+                                                dst_y, dst_view.StrideY(),
+                                                dst_u, dst_view.StrideU(),
+                                                dst_v, dst_view.StrideV(),
+                                                w, h)
+                           : libyuv::ABGRToI420(src, src_stride,
+                                                dst_y, dst_view.StrideY(),
+                                                dst_u, dst_view.StrideU(),
+                                                dst_v, dst_view.StrideV(),
+                                                w, h);
+            };
             // BGRA / RGBA: convert cropped ROI directly into pooled I420 (and only scale if needed).
             const uint8_t* src_roi =
                 plane_y + static_cast<size_t>(y_even) * static_cast<size_t>(sy) +
@@ -766,18 +787,9 @@ public:
                 if (!i420) {
                     return Error::Make(ErrorCode::InternalError, "Failed to allocate I420Buffer");
                 }
-                const int rc = (fmt == PixelFormat::BGRA)
-                                   ? libyuv::ARGBToI420(src_roi, sy,
-                                                        i420->MutableDataY(), i420->StrideY(),
-                                                        i420->MutableDataU(), i420->StrideU(),
-                                                        i420->MutableDataV(), i420->StrideV(),
-                                                        adapted_w, adapted_h)
-                                   : libyuv::ABGRToI420(src_roi, sy,
-                                                        i420->MutableDataY(), i420->StrideY(),
-                                                        i420->MutableDataU(), i420->StrideU(),
-                                                        i420->MutableDataV(), i420->StrideV(),
-                                                        adapted_w, adapted_h);
-                if (rc != 0) {
+                if (convert_packed(fmt, src_roi, sy, *i420,
+                                   i420->MutableDataY(), i420->MutableDataU(), i420->MutableDataV(),
+                                   adapted_w, adapted_h) != 0) {
                     return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
                 }
                 out_buf = std::move(i420);
@@ -805,19 +817,10 @@ public:
                         libyuv::ARGBScale(src_roi, sy, safe_crop_w, safe_crop_h,
                                           argb_slot->bytes.data(), static_cast<int>(dst_argb_stride),
                                           adapted_w, adapted_h, libyuv::kFilterBox) == 0) {
-                        const int rc = (fmt == PixelFormat::BGRA)
-                                           ? libyuv::ARGBToI420(argb_slot->bytes.data(),
-                                                                static_cast<int>(dst_argb_stride),
-                                                                scaled->MutableDataY(), scaled->StrideY(),
-                                                                scaled->MutableDataU(), scaled->StrideU(),
-                                                                scaled->MutableDataV(), scaled->StrideV(),
-                                                                adapted_w, adapted_h)
-                                           : libyuv::ABGRToI420(argb_slot->bytes.data(),
-                                                                static_cast<int>(dst_argb_stride),
-                                                                scaled->MutableDataY(), scaled->StrideY(),
-                                                                scaled->MutableDataU(), scaled->StrideU(),
-                                                                scaled->MutableDataV(), scaled->StrideV(),
-                                                                adapted_w, adapted_h);
+                        const int rc = convert_packed(
+                            fmt, argb_slot->bytes.data(), static_cast<int>(dst_argb_stride), *scaled,
+                            scaled->MutableDataY(), scaled->MutableDataU(), scaled->MutableDataV(),
+                            adapted_w, adapted_h);
                         if (frame_pool_) frame_pool_->Release(std::move(argb_slot));
                         if (rc != 0) {
                             return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
@@ -832,18 +835,9 @@ public:
                     if (!roi_i420) {
                         return Error::Make(ErrorCode::InternalError, "Failed to allocate scaled I420Buffer");
                     }
-                    const int rc = (fmt == PixelFormat::BGRA)
-                                       ? libyuv::ARGBToI420(src_roi, sy,
-                                                            roi_i420->MutableDataY(), roi_i420->StrideY(),
-                                                            roi_i420->MutableDataU(), roi_i420->StrideU(),
-                                                            roi_i420->MutableDataV(), roi_i420->StrideV(),
-                                                            safe_crop_w, safe_crop_h)
-                                       : libyuv::ABGRToI420(src_roi, sy,
-                                                            roi_i420->MutableDataY(), roi_i420->StrideY(),
-                                                            roi_i420->MutableDataU(), roi_i420->StrideU(),
-                                                            roi_i420->MutableDataV(), roi_i420->StrideV(),
-                                                            safe_crop_w, safe_crop_h);
-                    if (rc != 0) {
+                    if (convert_packed(fmt, src_roi, sy, *roi_i420,
+                                       roi_i420->MutableDataY(), roi_i420->MutableDataU(), roi_i420->MutableDataV(),
+                                       safe_crop_w, safe_crop_h) != 0) {
                         return Error::Make(ErrorCode::OperationFailed, "Failed to convert frame to I420");
                     }
                     if (libyuv::I420Scale(roi_i420->DataY(), roi_i420->StrideY(),
@@ -1092,9 +1086,38 @@ private:
 class SdkAudioDeviceModule
     : public ::webrtc::webrtc_impl::AudioDeviceModuleDefault<::webrtc::AudioDeviceModule> {
 public:
-    SdkAudioDeviceModule() : transport_proxy_(this) {
+    explicit SdkAudioDeviceModule(NativeLogFn log_fn = nullptr, void* log_ctx = nullptr)
+        : transport_proxy_(this), log_fn_(log_fn), log_ctx_(log_ctx) {
         rt_mix_scratch_.reserve(8192);
         rt_mixed_out_.reserve(8192);
+    }
+
+    void ClearLogSink() noexcept {
+        std::lock_guard<std::mutex> lock(log_mutex_);
+        log_fn_ = nullptr;
+        log_ctx_ = nullptr;
+    }
+
+    void LogWarning(const char* msg) const {
+        if (!msg) return;
+        NativeLogFn fn = nullptr;
+        void* ctx = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(log_mutex_);
+            fn = log_fn_;
+            ctx = log_ctx_;
+        }
+        if (fn) {
+            fn(ctx, static_cast<int>(NativeLogLevel::Warning), msg);
+        } else {
+            std::fprintf(stderr, "%s\n", msg);
+        }
+    }
+
+    void LogWarningRc(const char* label, int32_t rc) const {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[SdkADM] %s failed rc=%d", label, rc);
+        LogWarning(buf);
     }
 
     ::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CopyPlatformAdm() const {
@@ -1126,12 +1149,12 @@ public:
             ::webrtc::CreateEnvironment(),
             ::webrtc::AudioDeviceModule::kPlatformDefaultAudio);
         if (!platform_adm_) {
-            std::fprintf(stderr, "[SdkADM] CreateAudioDeviceModule(kPlatformDefaultAudio) returned null\n");
+            LogWarning("[SdkADM] CreateAudioDeviceModule(kPlatformDefaultAudio) returned null");
             return;
         }
         const int32_t rc = platform_adm_->Init();
         if (rc != 0) {
-            std::fprintf(stderr, "[SdkADM] platform_adm_->Init() failed rc=%d\n", rc);
+            LogWarningRc("platform_adm_->Init()", rc);
             platform_adm_ = nullptr;
             return;
         }
@@ -1489,7 +1512,7 @@ public:
             }
             const int32_t rc = platform_adm_->StartPlayout();
             if (rc != 0) {
-                std::fprintf(stderr, "[SdkADM] platform_adm_->StartPlayout() failed rc=%d\n", rc);
+                LogWarningRc("platform_adm_->StartPlayout()", rc);
             }
         }
         playing_.store(true, std::memory_order_release);
@@ -1923,15 +1946,15 @@ private:
             ? platform_adm_->SetRecordingDevice(static_cast<uint16_t>(selected_recording_index_))
             : SetDefaultRecordingDeviceLocked();
         if (dev_rc != 0) {
-            std::fprintf(stderr, "[SdkADM] SetRecordingDevice failed rc=%d\n", dev_rc);
+            LogWarningRc("SetRecordingDevice", dev_rc);
         }
         const int32_t mic_rc = platform_adm_->InitMicrophone();
         if (mic_rc != 0) {
-            std::fprintf(stderr, "[SdkADM] InitMicrophone failed rc=%d\n", mic_rc);
+            LogWarningRc("InitMicrophone", mic_rc);
         }
         const int32_t rec_rc = platform_adm_->InitRecording();
         if (rec_rc != 0) {
-            std::fprintf(stderr, "[SdkADM] InitRecording failed rc=%d\n", rec_rc);
+            LogWarningRc("InitRecording", rec_rc);
         }
     }
 
@@ -1941,15 +1964,15 @@ private:
             ? platform_adm_->SetPlayoutDevice(static_cast<uint16_t>(selected_playout_index_))
             : SetDefaultPlayoutDeviceLocked();
         if (dev_rc != 0) {
-            std::fprintf(stderr, "[SdkADM] SetPlayoutDevice failed rc=%d\n", dev_rc);
+            LogWarningRc("SetPlayoutDevice", dev_rc);
         }
         const int32_t spk_rc = platform_adm_->InitSpeaker();
         if (spk_rc != 0) {
-            std::fprintf(stderr, "[SdkADM] InitSpeaker failed rc=%d\n", spk_rc);
+            LogWarningRc("InitSpeaker", spk_rc);
         }
         const int32_t ply_rc = platform_adm_->InitPlayout();
         if (ply_rc != 0) {
-            std::fprintf(stderr, "[SdkADM] InitPlayout failed rc=%d\n", ply_rc);
+            LogWarningRc("InitPlayout", ply_rc);
         }
     }
 
@@ -1972,7 +1995,7 @@ private:
         const int32_t rc = platform_adm_->StartRecording();
         if (rc != 0) {
             platform_recording_active_.store(false, std::memory_order_release);
-            std::fprintf(stderr, "[SdkADM] platform_adm_->StartRecording() failed rc=%d\n", rc);
+            LogWarningRc("platform_adm_->StartRecording()", rc);
         }
     }
 
@@ -2137,6 +2160,9 @@ private:
     std::atomic<size_t> hw_channels_{0};
     int selected_recording_index_{-1};
     int selected_playout_index_{-1};
+    mutable std::mutex log_mutex_;
+    NativeLogFn log_fn_{nullptr};
+    void* log_ctx_{nullptr};
     mutable std::mutex ctrl_mutex_;
     std::mutex accum_mutex_;
     int accum_rate_{0};
@@ -2670,8 +2696,16 @@ void DestroyNativeHandle(HandleT* handle, void (*release_fn)(void*)) {
 
 }  // namespace
 
-::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CreateSdkAudioDeviceModule() {
-    return ::webrtc::make_ref_counted<SdkAudioDeviceModule>();
+::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CreateSdkAudioDeviceModule(
+    NativeLogFn log_fn,
+    void* log_ctx) {
+    return ::webrtc::make_ref_counted<SdkAudioDeviceModule>(log_fn, log_ctx);
+}
+
+void ClearSdkAudioDeviceModuleLog(::webrtc::AudioDeviceModule* adm) noexcept {
+    if (adm) {
+        static_cast<SdkAudioDeviceModule*>(adm)->ClearLogSink();
+    }
 }
 
 ::webrtc::scoped_refptr<::webrtc::AudioProcessing> CreateSdkAudioProcessing() {
@@ -3492,7 +3526,12 @@ int NativeSender_Kind(RoccNativeSender* sender) {
 
 uint32_t NativeSender_Ssrc(RoccNativeSender* sender) {
     auto s = CopySenderRef(sender);
-    return s ? s->ssrc() : 0;
+    if (!s) return 0;
+    const auto params = s->GetParameters();
+    for (const auto& enc : params.encodings) {
+        if (enc.ssrc.has_value()) return *enc.ssrc;
+    }
+    return 0;
 }
 
 RoccNativeTrack* NativeSender_Track(RoccNativeSender* sender) {

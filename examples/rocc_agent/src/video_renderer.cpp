@@ -14,35 +14,44 @@ void VideoRenderer::SetFrameCallback(FrameCallback callback) {
     frame_callback_ = std::move(callback);
 }
 
-void VideoRenderer::OnFrame(const rocc::webrtc::VideoFrame& frame) {
-    if (!frame.IsValid()) {
+void VideoRenderer::OnFrameView(const rocc::webrtc::VideoFrameView& view) {
+    if (!view.IsValid()) {
         return;
     }
 
-    const int width = frame.width;
-    const int height = frame.height;
+    const int width = view.width;
+    const int height = view.height;
     const size_t stride_argb = static_cast<size_t>(width) * 4;
     const size_t required_bytes = stride_argb * static_cast<size_t>(height);
+
+    // Convert into the back buffer outside mutex_ so GetLatestFrame() readers
+    // never stall behind BGRA conversion on the decode thread.
+    size_t write_idx = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        write_idx = 1 - front_idx_;
+        if (buffers_[write_idx].size() != required_bytes) {
+            buffers_[write_idx].resize(required_bytes);
+        }
+    }
+
+    if (!view.CopyToBGRA(buffers_[write_idx].data(), static_cast<int>(stride_argb))) {
+        return;
+    }
 
     FrameCallback callback_copy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (width_ != width || height_ != height || rgb_buffer_.size() != required_bytes) {
-            width_ = width;
-            height_ = height;
-            rgb_buffer_.resize(required_bytes);
-        }
-
-        if (!frame.CopyToBGRA(rgb_buffer_.data(), static_cast<int>(stride_argb))) {
-            return;
-        }
-
+        widths_[write_idx] = width;
+        heights_[write_idx] = height;
+        front_idx_ = write_idx;
+        has_frame_ = true;
         ++frame_sequence_;
         callback_copy = frame_callback_;
     }
 
     if (callback_copy) {
-        callback_copy(rgb_buffer_.data(), width, height, stride_argb);
+        callback_copy(buffers_[write_idx].data(), width, height, stride_argb);
     }
 }
 
@@ -51,15 +60,15 @@ bool VideoRenderer::GetLatestFrame(std::vector<uint8_t>& out_buffer,
                                    int& out_height,
                                    uint64_t* out_sequence) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (rgb_buffer_.empty()) {
+    if (!has_frame_ || buffers_[front_idx_].empty()) {
         return false;
     }
     if (out_sequence && *out_sequence == frame_sequence_) {
         return false;
     }
-    out_buffer = rgb_buffer_;
-    out_width = width_;
-    out_height = height_;
+    out_buffer = buffers_[front_idx_];
+    out_width = widths_[front_idx_];
+    out_height = heights_[front_idx_];
     if (out_sequence) {
         *out_sequence = frame_sequence_;
     }

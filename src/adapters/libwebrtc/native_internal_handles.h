@@ -188,7 +188,10 @@ struct RoccNativeTransceiver {
     void* objc_factory{nullptr};
 };
 
-::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CreateSdkAudioDeviceModule();
+::webrtc::scoped_refptr<::webrtc::AudioDeviceModule> CreateSdkAudioDeviceModule(
+    NativeLogFn log_fn = nullptr,
+    void* log_ctx = nullptr);
+void ClearSdkAudioDeviceModuleLog(::webrtc::AudioDeviceModule* adm) noexcept;
 ::webrtc::scoped_refptr<::webrtc::AudioProcessing> CreateSdkAudioProcessing();
 RoccNativeTrack* WrapNativeMediaTrack(
     ::webrtc::scoped_refptr<::webrtc::MediaStreamTrackInterface> track,
