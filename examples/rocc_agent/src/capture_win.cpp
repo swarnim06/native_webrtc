@@ -450,44 +450,127 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
             return;
         }
 
+        struct CaptureRingSlot {
+            ID3D11Texture2D* tex{nullptr};
+            IDXGIKeyedMutex* keyed_mutex{nullptr};
+            bool in_flight{false};
+        };
+
+        struct CaptureRingState {
+            std::mutex mutex;
+            std::vector<CaptureRingSlot> slots;
+            bool uses_keyed_mutex{false};
+
+            void Clear() {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto& s : slots) {
+                    SafeRelease(s.keyed_mutex);
+                    SafeRelease(s.tex);
+                }
+                slots.clear();
+                uses_keyed_mutex = false;
+            }
+
+            ~CaptureRingState() { Clear(); }
+        };
+
+        struct SlotCookie {
+            std::shared_ptr<CaptureRingState> state;
+            size_t index{0};
+        };
+
+        auto release_ring_slot = [](void* /*handle*/, void* ctx) {
+            std::unique_ptr<SlotCookie> cookie(static_cast<SlotCookie*>(ctx));
+            if (!cookie || !cookie->state) return;
+            std::lock_guard<std::mutex> lock(cookie->state->mutex);
+            if (cookie->index < cookie->state->slots.size()) {
+                auto& s = cookie->state->slots[cookie->index];
+                if (s.keyed_mutex) {
+                    // If downstream dropped the frame before acquiring key 1, reset it to 0
+                    // non-blockingly so the slot does not stay stuck.
+                    if (s.keyed_mutex->AcquireSync(1, 0) == S_OK) {
+                        (void)s.keyed_mutex->ReleaseSync(0);
+                    }
+                }
+                s.in_flight = false;
+            }
+        };
+
         const char* cpu_cap_env = std::getenv("ROCC_WIN_CPU_CAPTURE");
         const bool force_cpu_capture = (cpu_cap_env && std::strcmp(cpu_cap_env, "1") == 0);
 
         int cap_w = 0;
         int cap_h = 0;
-        std::vector<ID3D11Texture2D*> gpu_ring;
+        std::shared_ptr<CaptureRingState> ring_state = std::make_shared<CaptureRingState>();
         ID3D11Texture2D* staging = nullptr;
         constexpr size_t kGpuRingSize = 4;
 
         auto rebuild_surfaces = [&](int w, int h) -> bool {
-            for (auto* gtex : gpu_ring) SafeRelease(gtex);
-            gpu_ring.clear();
+            // Retire any previous ring cleanly so in-flight SlotCookies release their own
+            // shared_ptr<CaptureRingState> safely without touching the new ring.
+            ring_state = std::make_shared<CaptureRingState>();
             SafeRelease(staging);
             if (w <= 0 || h <= 0) return false;
             cap_w = w;
             cap_h = h;
 
             if (!force_cpu_capture) {
-                D3D11_TEXTURE2D_DESC gpu_desc{};
-                gpu_desc.Width = static_cast<UINT>(cap_w);
-                gpu_desc.Height = static_cast<UINT>(cap_h);
-                gpu_desc.MipLevels = 1;
-                gpu_desc.ArraySize = 1;
-                gpu_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                gpu_desc.SampleDesc.Count = 1;
-                gpu_desc.Usage = D3D11_USAGE_DEFAULT;
-                gpu_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                gpu_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-                for (size_t i = 0; i < kGpuRingSize; ++i) {
-                    ID3D11Texture2D* gtex = nullptr;
-                    if (SUCCEEDED(d3d_device->CreateTexture2D(&gpu_desc, nullptr, &gtex)) && gtex) {
-                        gpu_ring.push_back(gtex);
+                auto try_alloc_ring = [&](UINT misc_flags, bool want_km) -> bool {
+                    D3D11_TEXTURE2D_DESC gpu_desc{};
+                    gpu_desc.Width = static_cast<UINT>(cap_w);
+                    gpu_desc.Height = static_cast<UINT>(cap_h);
+                    gpu_desc.MipLevels = 1;
+                    gpu_desc.ArraySize = 1;
+                    gpu_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    gpu_desc.SampleDesc.Count = 1;
+                    gpu_desc.Usage = D3D11_USAGE_DEFAULT;
+                    gpu_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    gpu_desc.MiscFlags = misc_flags;
+                    std::lock_guard<std::mutex> lock(ring_state->mutex);
+                    ring_state->slots.clear();
+                    ring_state->slots.resize(kGpuRingSize);
+                    size_t created = 0;
+                    for (size_t i = 0; i < kGpuRingSize; ++i) {
+                        ID3D11Texture2D* gtex = nullptr;
+                        if (FAILED(d3d_device->CreateTexture2D(&gpu_desc, nullptr, &gtex)) || !gtex) {
+                            break;
+                        }
+                        IDXGIKeyedMutex* km = nullptr;
+                        if (want_km) {
+                            if (FAILED(gtex->QueryInterface(__uuidof(IDXGIKeyedMutex),
+                                                            reinterpret_cast<void**>(&km))) ||
+                                !km) {
+                                SafeRelease(gtex);
+                                break;
+                            }
+                        }
+                        ring_state->slots[created].tex = gtex;
+                        ring_state->slots[created].keyed_mutex = km;
+                        ring_state->slots[created].in_flight = false;
+                        ++created;
                     }
+                    if (created == 0) {
+                        for (auto& s : ring_state->slots) {
+                            SafeRelease(s.keyed_mutex);
+                            SafeRelease(s.tex);
+                        }
+                        ring_state->slots.clear();
+                        return false;
+                    }
+                    ring_state->slots.resize(created);
+                    ring_state->uses_keyed_mutex = want_km;
+                    return true;
+                };
+
+                if (!try_alloc_ring(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, true)) {
+                    std::cerr << "[Capture] D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX unavailable; "
+                                 "falling back to D3D11_RESOURCE_MISC_SHARED." << std::endl;
+                    (void)try_alloc_ring(D3D11_RESOURCE_MISC_SHARED, false);
                 }
             }
 
             // Allocate staging only when CPU capture is explicitly forced or GPU ring failed.
-            if (gpu_ring.empty()) {
+            if (ring_state->slots.empty()) {
                 D3D11_TEXTURE2D_DESC staging_desc{};
                 staging_desc.Width = static_cast<UINT>(cap_w);
                 staging_desc.Height = static_cast<UINT>(cap_h);
@@ -509,7 +592,7 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
         dup->GetDesc(&dup_desc);
         if (!rebuild_surfaces(static_cast<int>(dup_desc.ModeDesc.Width),
                               static_cast<int>(dup_desc.ModeDesc.Height))) {
-            for (auto* gtex : gpu_ring) SafeRelease(gtex);
+            ring_state.reset();
             SafeRelease(staging);
             SafeRelease(dup);
             SafeRelease(dxgi_output1);
@@ -529,7 +612,10 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
                   << " device=0x" << adapter_desc.DeviceId
                   << " luid=" << adapter_desc.AdapterLuid.HighPart << ":" << adapter_desc.AdapterLuid.LowPart
                   << std::dec << " (" << cap_w << "x" << cap_h << "@" << impl_->fps << "fps, mode="
-                  << (!gpu_ring.empty() ? "gpu-d3d11" : "cpu-staging") << ")" << std::endl;
+                  << (!ring_state->slots.empty()
+                          ? (ring_state->uses_keyed_mutex ? "gpu-d3d11-keyedmutex" : "gpu-d3d11-shared")
+                          : "cpu-staging")
+                  << ")" << std::endl;
         promise.set_value(true);
 
         uint64_t frames_captured = 0;
@@ -611,20 +697,46 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
                             sink_ptr = impl_->sink;
                         }
                     }
-                    if (!gpu_ring.empty()) {
-                        ID3D11Texture2D* free_slot = nullptr;
-                        for (auto* slot : gpu_ring) {
-                            slot->AddRef();
-                            if (slot->Release() == 1) {
-                                free_slot = slot;
+                    if (!ring_state->slots.empty()) {
+                        size_t slot_idx = ring_state->slots.size();
+                        ID3D11Texture2D* slot_tex = nullptr;
+                        IDXGIKeyedMutex* slot_km = nullptr;
+                        {
+                            std::lock_guard<std::mutex> rlock(ring_state->mutex);
+                            for (size_t i = 0; i < ring_state->slots.size(); ++i) {
+                                auto& s = ring_state->slots[i];
+                                if (!s.tex || s.in_flight) {
+                                    continue;
+                                }
+                                if (s.keyed_mutex && s.keyed_mutex->AcquireSync(0, 0) != S_OK) {
+                                    continue;
+                                }
+                                s.in_flight = true;
+                                slot_idx = i;
+                                slot_tex = s.tex;
+                                slot_km = s.keyed_mutex;
                                 break;
                             }
                         }
-                        if (free_slot) {
-                            d3d_ctx->CopyResource(free_slot, tex);
-                            d3d_ctx->Flush();
-                            if (auto gpu_buf = rocc::webrtc::VideoFrameBuffer::FromD3D11Texture2D(
-                                    free_slot, d3d_device)) {
+                        if (slot_tex) {
+                            d3d_ctx->CopyResource(slot_tex, tex);
+                            if (slot_km) {
+                                // Hand ownership to key 1 (encoder); ReleaseSync provides cross-device
+                                // visibility without requiring an unconditional Flush().
+                                (void)slot_km->ReleaseSync(1);
+                            } else {
+                                d3d_ctx->Flush();
+                            }
+                            auto* cookie = new SlotCookie{ring_state, slot_idx};
+                            if (auto gpu_buf = rocc::webrtc::VideoFrameBuffer::WrapNativeHandle(
+                                    rocc::webrtc::NativeBufferType::D3D11Texture2D,
+                                    cap_w,
+                                    cap_h,
+                                    rocc::webrtc::PixelFormat::BGRA,
+                                    slot_tex,
+                                    release_ring_slot,
+                                    cookie,
+                                    d3d_device)) {
                                 if (sink_ptr) {
                                     sink_ptr->OnCapturedFrameBuffer(gpu_buf, ts_us);
                                     ++frames_captured;
@@ -698,7 +810,7 @@ bool WinScreenCaptureBackend::Start(int /*width*/, int /*height*/, int fps, ICap
                   << " cpuReadbacks=" << cpu_readbacks
                   << " avgReadbackUs=" << avg_rb_us << std::endl;
 
-        for (auto* gtex : gpu_ring) SafeRelease(gtex);
+        ring_state.reset();
         SafeRelease(staging);
         SafeRelease(dup);
         SafeRelease(dxgi_output1);

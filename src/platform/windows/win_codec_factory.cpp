@@ -40,6 +40,7 @@
 #include "third_party/libyuv/include/libyuv/convert.h"
 #include "third_party/libyuv/include/libyuv/convert_argb.h"
 #include "third_party/libyuv/include/libyuv/convert_from.h"
+#include "third_party/libyuv/include/libyuv/convert_from_argb.h"
 #include "third_party/libyuv/include/libyuv/planar_functions.h"
 #include "third_party/libyuv/include/libyuv/scale.h"
 
@@ -58,6 +59,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1038,10 +1040,20 @@ private:
         vp_src_w_ = 0;
         vp_src_h_ = 0;
         vp_src_fmt_ = DXGI_FORMAT_UNKNOWN;
-        gpu_nv12_pool_.clear();
+        // Clear retired pool state by replacing with a fresh shared_ptr so any late
+        // IMFTrackedSample release callbacks safely touch only the retired object.
+        nv12_pool_state_ = std::make_shared<Nv12PoolState>();
+        nv12_releaser_.Reset();
+        vp_input_view_cache_.clear();
+        shared_tex_cache_.clear();
+        staging_tex_.Reset();
+        staging_desc_ = {};
+        staging_dev_.Reset();
         supports_d3d11_input_ = false;
         d3d11_fallback_reason_ = D3D11FallbackReason::kNone;
         logged_d3d11_fallback_ = false;
+        logged_tracked_sample_fallback_ = false;
+        logged_nv12_pool_exhausted_ = false;
         d3d11_samples_accepted_ = 0;
         cpu_fallback_samples_ = 0;
         if (mf_started_) {
@@ -1090,10 +1102,18 @@ private:
         vp_src_w_ = 0;
         vp_src_h_ = 0;
         vp_src_fmt_ = DXGI_FORMAT_UNKNOWN;
-        gpu_nv12_pool_.clear();
+        nv12_pool_state_ = std::make_shared<Nv12PoolState>();
+        nv12_releaser_.Reset();
+        vp_input_view_cache_.clear();
+        shared_tex_cache_.clear();
+        staging_tex_.Reset();
+        staging_desc_ = {};
+        staging_dev_.Reset();
         supports_d3d11_input_ = false;
         d3d11_fallback_reason_ = D3D11FallbackReason::kNone;
         logged_d3d11_fallback_ = false;
+        logged_tracked_sample_fallback_ = false;
+        logged_nv12_pool_exhausted_ = false;
         is_async_ = false;
         input_is_nv12_ = true;
         output_sample_pool_.clear();
@@ -1373,26 +1393,159 @@ private:
         return AcquirePooledMfSample(input_sample_pool_, total_bytes, out_sample, out_buffer);
     }
 
+    static constexpr size_t kMaxGpuNv12Pool = 6;
+    static constexpr size_t kMaxSharedTexCache = 16;
+    static constexpr size_t kMaxInputViewCache = 16;
+
     struct GpuNv12Surface {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11VideoProcessorOutputView> out_view;
+        ComPtr<ID3D11Query> done_query;
+        bool in_use{false};
+        bool query_pending{false};
     };
 
-    bool AcquirePooledGpuNv12Locked(ComPtr<ID3D11Texture2D>* out_tex,
-                                    ComPtr<ID3D11VideoProcessorOutputView>* out_view) {
-        if (!d3d_device_ || !video_dev_ || !vp_enum_) return false;
-        for (auto& slot : gpu_nv12_pool_) {
-            if (slot.texture && slot.out_view) {
-                slot.texture->AddRef();
-                const ULONG refs = slot.texture->Release();
-                // Pool owns 1 ref on texture plus 1 ref held internally by out_view == 2.
-                if (refs <= 2) {
-                    *out_tex = slot.texture;
-                    *out_view = slot.out_view;
-                    return true;
+    struct Nv12PoolState {
+        std::mutex mutex;
+        std::vector<GpuNv12Surface> slots;
+        Nv12PoolState() { slots.reserve(kMaxGpuNv12Pool); }
+    };
+
+    class Nv12SlotCookie final : public IUnknown {
+    public:
+        Nv12SlotCookie(std::shared_ptr<Nv12PoolState> state, size_t index)
+            : state_(std::move(state)), index_(index) {}
+
+        STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown)) {
+                *ppv = static_cast<IUnknown*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        STDMETHODIMP_(ULONG) AddRef() override {
+            return static_cast<ULONG>(refs_.fetch_add(1, std::memory_order_relaxed) + 1);
+        }
+        STDMETHODIMP_(ULONG) Release() override {
+            const LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (r == 0) delete this;
+            return static_cast<ULONG>(r);
+        }
+
+        const std::shared_ptr<Nv12PoolState>& state() const noexcept { return state_; }
+        size_t index() const noexcept { return index_; }
+
+    private:
+        std::atomic<LONG> refs_{1};
+        std::shared_ptr<Nv12PoolState> state_;
+        size_t index_{0};
+    };
+
+    class Nv12SlotReleaser final : public IMFAsyncCallback {
+    public:
+        STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) {
+                *ppv = static_cast<IMFAsyncCallback*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        STDMETHODIMP_(ULONG) AddRef() override {
+            return static_cast<ULONG>(refs_.fetch_add(1, std::memory_order_relaxed) + 1);
+        }
+        STDMETHODIMP_(ULONG) Release() override {
+            const LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (r == 0) delete this;
+            return static_cast<ULONG>(r);
+        }
+        STDMETHODIMP GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override {
+            if (!pdwFlags || !pdwQueue) return E_POINTER;
+            *pdwFlags = MFASYNC_FAST_IO_PROCESSING_CALLBACK;
+            *pdwQueue = MFASYNC_CALLBACK_QUEUE_STANDARD;
+            return S_OK;
+        }
+        STDMETHODIMP Invoke(IMFAsyncResult* pAsyncResult) override {
+            if (!pAsyncResult) return S_OK;
+            ComPtr<IUnknown> unk;
+            if (FAILED(pAsyncResult->GetState(&unk)) || !unk) return S_OK;
+            auto* cookie = static_cast<Nv12SlotCookie*>(unk.Get());
+            if (auto st = cookie->state()) {
+                std::lock_guard<std::mutex> lock(st->mutex);
+                if (cookie->index() < st->slots.size()) {
+                    st->slots[cookie->index()].in_use = false;
                 }
             }
+            return S_OK;
         }
+
+    private:
+        std::atomic<LONG> refs_{1};
+    };
+
+    struct SharedTexEntry {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<IDXGIKeyedMutex> keyed_mutex;
+    };
+
+    struct VpInputViewKey {
+        ID3D11Texture2D* tex{nullptr};
+        UINT subresource{0};
+        bool operator==(const VpInputViewKey& o) const noexcept {
+            return tex == o.tex && subresource == o.subresource;
+        }
+    };
+
+    struct VpInputViewKeyHash {
+        size_t operator()(const VpInputViewKey& k) const noexcept {
+            return std::hash<void*>{}(k.tex) ^ (std::hash<UINT>{}(k.subresource) << 1);
+        }
+    };
+
+    bool AcquirePooledGpuNv12Locked(size_t* out_index,
+                                    ComPtr<ID3D11Texture2D>* out_tex,
+                                    ComPtr<ID3D11VideoProcessorOutputView>* out_view,
+                                    ComPtr<ID3D11Query>* out_query) {
+        if (!d3d_device_ || !d3d_context_ || !video_dev_ || !vp_enum_) return false;
+        if (!nv12_pool_state_) {
+            nv12_pool_state_ = std::make_shared<Nv12PoolState>();
+        }
+        std::lock_guard<std::mutex> lock(nv12_pool_state_->mutex);
+        for (size_t i = 0; i < nv12_pool_state_->slots.size(); ++i) {
+            auto& slot = nv12_pool_state_->slots[i];
+            if (slot.in_use || !slot.texture || !slot.out_view) continue;
+            if (slot.query_pending && slot.done_query) {
+                BOOL done = FALSE;
+                const HRESULT qhr = d3d_context_->GetData(
+                    slot.done_query.Get(), &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (qhr != S_OK || !done) {
+                    continue;
+                }
+                slot.query_pending = false;
+            }
+            slot.in_use = true;
+            *out_index = i;
+            *out_tex = slot.texture;
+            *out_view = slot.out_view;
+            *out_query = slot.done_query;
+            return true;
+        }
+        if (nv12_pool_state_->slots.size() >= kMaxGpuNv12Pool) {
+            if (!logged_nv12_pool_exhausted_) {
+                logged_nv12_pool_exhausted_ = true;
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] NV12 GPU pool exhausted (%zu slots) for %s; "
+                             "falling back to CPU sample for this frame.\n",
+                             kMaxGpuNv12Pool, adapter_name_.c_str());
+            }
+            return false;
+        }
+
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width_;
         desc.Height = height_;
@@ -1415,12 +1568,75 @@ private:
             !ov) {
             return false;
         }
-        if (gpu_nv12_pool_.size() < 4) {
-            gpu_nv12_pool_.push_back(GpuNv12Surface{tex, ov});
-        }
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_EVENT;
+        ComPtr<ID3D11Query> done_query;
+        (void)d3d_device_->CreateQuery(&qd, &done_query);
+
+        const size_t idx = nv12_pool_state_->slots.size();
+        nv12_pool_state_->slots.push_back(GpuNv12Surface{tex, ov, done_query, true, false});
+        *out_index = idx;
         *out_tex = std::move(tex);
         *out_view = std::move(ov);
+        *out_query = std::move(done_query);
         return true;
+    }
+
+    ComPtr<IMFSample> WrapNv12TextureAsSampleLocked(size_t slot_index,
+                                                      ID3D11Texture2D* tex,
+                                                      UINT subresource_index,
+                                                      bool track_pool_slot,
+                                                      LONGLONG pts_100ns,
+                                                      LONGLONG dur_100ns) {
+        ComPtr<IMFMediaBuffer> mf_buf;
+        const HRESULT surf_hr = ::MFCreateDXGISurfaceBuffer(
+            __uuidof(ID3D11Texture2D), tex, subresource_index, FALSE, &mf_buf);
+        if (FAILED(surf_hr) || !mf_buf) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kDxgiSurfaceBufferFailed, surf_hr);
+            return nullptr;
+        }
+        DWORD max_len = 0;
+        if (SUCCEEDED(mf_buf->GetMaxLength(&max_len)) && max_len > 0) {
+            (void)mf_buf->SetCurrentLength(max_len);
+        }
+
+        ComPtr<IMFSample> sample;
+        if (track_pool_slot && nv12_pool_state_) {
+            if (!nv12_releaser_) {
+                nv12_releaser_.Attach(new Nv12SlotReleaser());
+            }
+            ComPtr<IMFTrackedSample> tracked;
+            if (SUCCEEDED(::MFCreateTrackedSample(&tracked)) && tracked) {
+                ComPtr<Nv12SlotCookie> cookie;
+                cookie.Attach(new Nv12SlotCookie(nv12_pool_state_, slot_index));
+                if (SUCCEEDED(tracked->SetAllocator(nv12_releaser_.Get(), cookie.Get())) &&
+                    SUCCEEDED(tracked.As(&sample)) && sample) {
+                    sample->AddBuffer(mf_buf.Get());
+                    sample->SetSampleTime(pts_100ns);
+                    sample->SetSampleDuration(dur_100ns);
+                    return sample;
+                }
+            }
+            if (!logged_tracked_sample_fallback_) {
+                logged_tracked_sample_fallback_ = true;
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] IMFTrackedSample unavailable for %s; "
+                             "relying on D3D11_QUERY_EVENT polling.\n",
+                             adapter_name_.c_str());
+            }
+            // Fall back to regular sample; mark slot releasable once event query completes.
+            std::lock_guard<std::mutex> lock(nv12_pool_state_->mutex);
+            if (slot_index < nv12_pool_state_->slots.size()) {
+                nv12_pool_state_->slots[slot_index].in_use = false;
+            }
+        }
+        if (FAILED(::MFCreateSample(&sample)) || !sample) {
+            return nullptr;
+        }
+        sample->AddBuffer(mf_buf.Get());
+        sample->SetSampleTime(pts_100ns);
+        sample->SetSampleDuration(dur_100ns);
+        return sample;
     }
 
     bool EnsureVideoProcessorLocked(UINT src_w, UINT src_h, DXGI_FORMAT src_fmt) {
@@ -1432,7 +1648,8 @@ private:
         }
         vp_.Reset();
         vp_enum_.Reset();
-        gpu_nv12_pool_.clear();
+        vp_input_view_cache_.clear();
+        nv12_pool_state_ = std::make_shared<Nv12PoolState>();
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
         cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -1460,8 +1677,10 @@ private:
         ID3D11Texture2D* raw_src = d3d_fb.D3D11Texture();
         if (!raw_src || !d3d_device_ || !d3d_context_) return nullptr;
 
+        const bool same_device = (d3d_fb.D3D11Device() == d3d_device_.Get());
         ComPtr<ID3D11Texture2D> src_tex;
-        if (d3d_fb.D3D11Device() == d3d_device_.Get()) {
+        ComPtr<IDXGIKeyedMutex> src_km;
+        if (same_device) {
             src_tex = raw_src;
         } else {
             ComPtr<IDXGIResource> dxgi_res;
@@ -1470,14 +1689,46 @@ private:
             if (SUCCEEDED(sh_hr) && dxgi_res) {
                 sh_hr = dxgi_res->GetSharedHandle(&shared_handle);
                 if (SUCCEEDED(sh_hr) && shared_handle) {
-                    sh_hr = d3d_device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&src_tex));
+                    auto it = shared_tex_cache_.find(shared_handle);
+                    if (it != shared_tex_cache_.end()) {
+                        src_tex = it->second.texture;
+                        src_km = it->second.keyed_mutex;
+                    } else {
+                        sh_hr = d3d_device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&src_tex));
+                        if (SUCCEEDED(sh_hr) && src_tex) {
+                            (void)src_tex.As(&src_km);
+                            if (shared_tex_cache_.size() >= kMaxSharedTexCache) {
+                                shared_tex_cache_.clear();
+                                vp_input_view_cache_.clear();
+                            }
+                            shared_tex_cache_[shared_handle] = SharedTexEntry{src_tex, src_km};
+                        }
+                    }
                 }
             }
             if (!src_tex) {
                 RecordD3D11FallbackLocked(D3D11FallbackReason::kSharedHandleOpenFailed, sh_hr);
+                return nullptr;
             }
         }
-        if (!src_tex) return nullptr;
+
+        // Acquire keyed mutex key 1 (handed off by capture) for the duration of GPU read.
+        // Default release_key=1 so an early failure keeps ownership available for the
+        // fallback readback path without stalling 16ms; switch to 0 once GPU read succeeds.
+        struct KeyedMutexGuard {
+            IDXGIKeyedMutex* km{nullptr};
+            bool locked{false};
+            UINT64 release_key{1};
+            ~KeyedMutexGuard() {
+                if (locked && km) (void)km->ReleaseSync(release_key);
+            }
+        } km_guard{src_km.Get(), false, 1};
+        if (src_km) {
+            if (src_km->AcquireSync(1, 16) != S_OK) {
+                return nullptr;
+            }
+            km_guard.locked = true;
+        }
 
         D3D11_TEXTURE2D_DESC src_desc{};
         src_tex->GetDesc(&src_desc);
@@ -1488,30 +1739,62 @@ private:
             return nullptr;
         }
 
+        const UINT subresource = d3d_fb.D3D11SubresourceIndex();
+        // Same-device NV12 fast path: bypass VideoProcessorBlt entirely when dimensions match.
+        if (same_device && src_desc.Format == DXGI_FORMAT_NV12 &&
+            src_desc.Width == width_ && src_desc.Height == height_ &&
+            d3d_fb.CropX() == 0 && d3d_fb.CropY() == 0 &&
+            d3d_fb.CropWidth() == static_cast<int>(width_) &&
+            d3d_fb.CropHeight() == static_cast<int>(height_)) {
+            km_guard.release_key = 0;
+            return WrapNv12TextureAsSampleLocked(
+                0, src_tex.Get(), subresource, /*track_pool_slot=*/false, pts_100ns, dur_100ns);
+        }
+
         if (!EnsureVideoProcessorLocked(src_desc.Width, src_desc.Height, src_desc.Format)) {
             RecordD3D11FallbackLocked(D3D11FallbackReason::kVpEnsureFailed, E_FAIL);
             return nullptr;
         }
 
+        size_t slot_index = 0;
         ComPtr<ID3D11Texture2D> dst_tex;
         ComPtr<ID3D11VideoProcessorOutputView> out_view;
-        if (!AcquirePooledGpuNv12Locked(&dst_tex, &out_view)) {
+        ComPtr<ID3D11Query> done_query;
+        if (!AcquirePooledGpuNv12Locked(&slot_index, &dst_tex, &out_view, &done_query)) {
             return nullptr;
         }
 
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
-        iv_desc.FourCC = 0;
-        iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        const UINT subresource = d3d_fb.D3D11SubresourceIndex();
-        const UINT mip_levels = std::max<UINT>(1, src_desc.MipLevels);
-        iv_desc.Texture2D.MipSlice = subresource % mip_levels;
-        iv_desc.Texture2D.ArraySlice = subresource / mip_levels;
+        auto release_slot_on_fail = [&]() {
+            if (nv12_pool_state_) {
+                std::lock_guard<std::mutex> lock(nv12_pool_state_->mutex);
+                if (slot_index < nv12_pool_state_->slots.size()) {
+                    nv12_pool_state_->slots[slot_index].in_use = false;
+                }
+            }
+        };
+
+        VpInputViewKey iv_key{src_tex.Get(), subresource};
         ComPtr<ID3D11VideoProcessorInputView> in_view;
-        const HRESULT iv_hr = video_dev_->CreateVideoProcessorInputView(
-            src_tex.Get(), vp_enum_.Get(), &iv_desc, &in_view);
-        if (FAILED(iv_hr) || !in_view) {
-            RecordD3D11FallbackLocked(D3D11FallbackReason::kVpInputViewFailed, iv_hr);
-            return nullptr;
+        if (auto vit = vp_input_view_cache_.find(iv_key); vit != vp_input_view_cache_.end()) {
+            in_view = vit->second;
+        } else {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc{};
+            iv_desc.FourCC = 0;
+            iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            const UINT mip_levels = std::max<UINT>(1, src_desc.MipLevels);
+            iv_desc.Texture2D.MipSlice = subresource % mip_levels;
+            iv_desc.Texture2D.ArraySlice = subresource / mip_levels;
+            const HRESULT iv_hr = video_dev_->CreateVideoProcessorInputView(
+                src_tex.Get(), vp_enum_.Get(), &iv_desc, &in_view);
+            if (FAILED(iv_hr) || !in_view) {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kVpInputViewFailed, iv_hr);
+                release_slot_on_fail();
+                return nullptr;
+            }
+            if (vp_input_view_cache_.size() >= kMaxInputViewCache) {
+                vp_input_view_cache_.clear();
+            }
+            vp_input_view_cache_[iv_key] = in_view;
         }
 
         RECT src_rect{
@@ -1538,29 +1821,127 @@ private:
         const HRESULT blt_hr = video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &stream);
         if (FAILED(blt_hr)) {
             RecordD3D11FallbackLocked(D3D11FallbackReason::kVpBltFailed, blt_hr);
+            release_slot_on_fail();
             return nullptr;
         }
-        d3d_context_->Flush();
+        // No unconditional Flush(): same-device MF shares this context in FIFO order, and
+        // keyed-mutex ReleaseSync(0) provides cross-device visibility. Signal an event query
+        // so the slot cannot be overwritten until the GPU finishes reading it.
+        if (done_query) {
+            d3d_context_->End(done_query.Get());
+            std::lock_guard<std::mutex> lock(nv12_pool_state_->mutex);
+            if (slot_index < nv12_pool_state_->slots.size()) {
+                nv12_pool_state_->slots[slot_index].query_pending = true;
+            }
+        }
 
-        ComPtr<IMFMediaBuffer> mf_buf;
-        const HRESULT surf_hr = ::MFCreateDXGISurfaceBuffer(
-            __uuidof(ID3D11Texture2D), dst_tex.Get(), 0, FALSE, &mf_buf);
-        if (FAILED(surf_hr) || !mf_buf) {
-            RecordD3D11FallbackLocked(D3D11FallbackReason::kDxgiSurfaceBufferFailed, surf_hr);
-            return nullptr;
+        ComPtr<IMFSample> sample = WrapNv12TextureAsSampleLocked(
+            slot_index, dst_tex.Get(), 0, /*track_pool_slot=*/true, pts_100ns, dur_100ns);
+        if (!sample) {
+            release_slot_on_fail();
+        } else {
+            km_guard.release_key = 0;
         }
-        DWORD max_len = 0;
-        if (SUCCEEDED(mf_buf->GetMaxLength(&max_len)) && max_len > 0) {
-            (void)mf_buf->SetCurrentLength(max_len);
-        }
-        ComPtr<IMFSample> sample;
-        if (FAILED(::MFCreateSample(&sample)) || !sample) {
-            return nullptr;
-        }
-        sample->AddBuffer(mf_buf.Get());
-        sample->SetSampleTime(pts_100ns);
-        sample->SetSampleDuration(dur_100ns);
         return sample;
+    }
+
+    bool TryReadbackD3D11ToNv12WithCachedStagingLocked(const WinD3D11NativeFrameBuffer& d3d_fb,
+                                                       uint8_t* dst_y,
+                                                       uint8_t* dst_uv,
+                                                       size_t w,
+                                                       size_t h) {
+        ID3D11Texture2D* tex = d3d_fb.D3D11Texture();
+        ID3D11Device* dev = d3d_fb.D3D11Device();
+        if (!tex || !dev || !dst_y || !dst_uv) return false;
+
+        ComPtr<IDXGIKeyedMutex> km;
+        (void)tex->QueryInterface(IID_PPV_ARGS(&km));
+        struct KmGuard {
+            IDXGIKeyedMutex* km{nullptr};
+            bool locked{false};
+            ~KmGuard() {
+                if (locked && km) (void)km->ReleaseSync(0);
+            }
+        } km_guard{km.Get(), false};
+        if (km) {
+            if (km->AcquireSync(1, 16) != S_OK) return false;
+            km_guard.locked = true;
+        }
+
+        D3D11_TEXTURE2D_DESC src_desc{};
+        tex->GetDesc(&src_desc);
+        if ((src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+             src_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+             src_desc.Format != DXGI_FORMAT_NV12) ||
+            src_desc.Width != w || src_desc.Height != h ||
+            d3d_fb.CropX() != 0 || d3d_fb.CropY() != 0 ||
+            d3d_fb.CropWidth() != static_cast<int>(w) ||
+            d3d_fb.CropHeight() != static_cast<int>(h)) {
+            return false;
+        }
+
+        if (!staging_tex_ || staging_dev_.Get() != dev ||
+            staging_desc_.Width != src_desc.Width ||
+            staging_desc_.Height != src_desc.Height ||
+            staging_desc_.Format != src_desc.Format) {
+            staging_tex_.Reset();
+            staging_dev_ = dev;
+            staging_desc_ = src_desc;
+            staging_desc_.MipLevels = 1;
+            staging_desc_.ArraySize = 1;
+            staging_desc_.SampleDesc.Count = 1;
+            staging_desc_.SampleDesc.Quality = 0;
+            staging_desc_.Usage = D3D11_USAGE_STAGING;
+            staging_desc_.BindFlags = 0;
+            staging_desc_.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            staging_desc_.MiscFlags = 0;
+            if (FAILED(dev->CreateTexture2D(&staging_desc_, nullptr, &staging_tex_)) || !staging_tex_) {
+                staging_tex_.Reset();
+                staging_dev_.Reset();
+                return false;
+            }
+        }
+
+        ComPtr<ID3D11DeviceContext> ctx;
+        dev->GetImmediateContext(&ctx);
+        if (!ctx) return false;
+
+        const auto rb_t0 = std::chrono::steady_clock::now();
+        ctx->CopySubresourceRegion(
+            staging_tex_.Get(), 0, 0, 0, 0, tex, d3d_fb.D3D11SubresourceIndex(), nullptr);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const auto rb_t1 = std::chrono::steady_clock::now();
+        g_win_cpu_readback_count.fetch_add(1, std::memory_order_relaxed);
+        g_win_cpu_readback_us.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(rb_t1 - rb_t0).count()),
+            std::memory_order_relaxed);
+
+        const auto* base = static_cast<const uint8_t*>(mapped.pData);
+        const int pitch = static_cast<int>(mapped.RowPitch);
+        int rc = -1;
+        if (src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            rc = libyuv::ARGBToNV12(base, pitch,
+                                    dst_y, static_cast<int>(w),
+                                    dst_uv, static_cast<int>(w),
+                                    static_cast<int>(w), static_cast<int>(h));
+        } else if (src_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            rc = libyuv::ABGRToNV12(base, pitch,
+                                    dst_y, static_cast<int>(w),
+                                    dst_uv, static_cast<int>(w),
+                                    static_cast<int>(w), static_cast<int>(h));
+        } else if (src_desc.Format == DXGI_FORMAT_NV12) {
+            const uint8_t* src_uv = base + static_cast<size_t>(src_desc.Height) * static_cast<size_t>(pitch);
+            libyuv::CopyPlane(base, pitch, dst_y, static_cast<int>(w),
+                              static_cast<int>(w), static_cast<int>(h));
+            libyuv::CopyPlane(src_uv, pitch, dst_uv, static_cast<int>(w),
+                              static_cast<int>(w), static_cast<int>((h + 1) / 2));
+            rc = 0;
+        }
+        ctx->Unmap(staging_tex_.Get(), 0);
+        return rc == 0;
     }
 
     ComPtr<IMFSample> CreateInputSampleLocked(const ::webrtc::VideoFrame& frame,
@@ -1595,6 +1976,12 @@ private:
                 libyuv::CopyPlane(nv12->DataUV(), nv12->StrideUV(),
                                   dst + y_bytes, static_cast<int>(w),
                                   static_cast<int>(w), static_cast<int>((h + 1) / 2));
+            } else if (fb->type() == ::webrtc::VideoFrameBuffer::Type::kNative &&
+                       fb->storage_representation() == "rocc_d3d11_texture2d" &&
+                       TryReadbackD3D11ToNv12WithCachedStagingLocked(
+                           *static_cast<const WinD3D11NativeFrameBuffer*>(fb.get()),
+                           dst, dst + y_bytes, w, h)) {
+                // Direct cached-staging readback -> NV12 (skips intermediate I420 conversion).
             } else {
                 const auto i420 = fb->ToI420();
                 if (!i420) {
@@ -1876,10 +2263,19 @@ private:
         }
     }
 
-    std::vector<GpuNv12Surface> gpu_nv12_pool_;
+    std::shared_ptr<Nv12PoolState> nv12_pool_state_;
+    ComPtr<Nv12SlotReleaser> nv12_releaser_;
+    std::unordered_map<HANDLE, SharedTexEntry> shared_tex_cache_;
+    std::unordered_map<VpInputViewKey, ComPtr<ID3D11VideoProcessorInputView>, VpInputViewKeyHash>
+        vp_input_view_cache_;
+    ComPtr<ID3D11Texture2D> staging_tex_;
+    ComPtr<ID3D11Device> staging_dev_;
+    D3D11_TEXTURE2D_DESC staging_desc_{};
     bool supports_d3d11_input_{false};
     D3D11FallbackReason d3d11_fallback_reason_{D3D11FallbackReason::kNone};
     bool logged_d3d11_fallback_{false};
+    bool logged_tracked_sample_fallback_{false};
+    bool logged_nv12_pool_exhausted_{false};
     uint64_t d3d11_samples_accepted_{0};
     uint64_t cpu_fallback_samples_{0};
 };
