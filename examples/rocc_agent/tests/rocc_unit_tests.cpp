@@ -1,4 +1,5 @@
 #include "capture_source.h"
+#include "dxgi_dirty_rects.h"
 #include "peer_session.h"
 #include "rocc_protocol.h"
 
@@ -388,6 +389,82 @@ void TestLatestFrameMailboxAndFpsBitrateLadder() {
     EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(3840, 2160, 60, 9000000), 9000000);
 }
 
+void TestDxgiDirtyRectsHelpers() {
+    using namespace webrtc_demo;
+
+    // Clamp + even 2x2 outward alignment for 4:2:0 chroma bounds.
+    EXPECT_EQ(ClampAndAlignRectEven2x2({1, 3, 101, 105}, 1920, 1080),
+              (RectI{0, 2, 102, 106}));
+    EXPECT_EQ(ClampAndAlignRectEven2x2({-10, -5, 1367, 769}, 1365, 767),
+              (RectI{0, 0, 1365, 767}));
+    EXPECT_TRUE(ClampAndAlignRectEven2x2({50, 50, 50, 80}, 1920, 1080).IsEmpty());
+    EXPECT_TRUE(ClampAndAlignRectEven2x2({2000, 0, 2100, 100}, 1920, 1080).IsEmpty());
+
+    // Move rect clamping keeps source and destination dimensions identical.
+    MoveRectI clamped{};
+    EXPECT_TRUE(ClampMoveRect({10, 20, {30, 50, 130, 150}}, 1920, 1080, clamped));
+    EXPECT_EQ(clamped.src_x, 10);
+    EXPECT_EQ(clamped.src_y, 20);
+    EXPECT_EQ(clamped.dst, (RectI{30, 50, 130, 150}));
+    EXPECT_EQ(MoveSourceRect(clamped), (RectI{10, 20, 110, 120}));
+    EXPECT_TRUE(RectsOverlap(MoveSourceRect(clamped), clamped.dst));
+
+    EXPECT_TRUE(ClampMoveRect({-10, 0, {10, 0, 110, 100}}, 1920, 1080, clamped));
+    EXPECT_EQ(clamped.src_x, 0);
+    EXPECT_EQ(clamped.dst, (RectI{20, 0, 110, 100}));
+    EXPECT_EQ(MoveSourceRect(clamped).Width(), clamped.dst.Width());
+    EXPECT_FALSE(ClampMoveRect({2000, 0, {2010, 0, 2100, 100}}, 1920, 1080, clamped));
+
+    // Exact union area prevents double-counting overlapping dirty rects.
+    std::vector<RectI> overlapping = {
+        {0, 0, 600, 1000},
+        {200, 0, 800, 1000}, // overlaps by 400x1000 -> union is 800x1000 = 80% of 1000x1000
+    };
+    EXPECT_EQ(ComputeUnionArea(overlapping), int64_t{800000});
+
+    std::vector<RectI> nearly_identical = {
+        {0, 0, 500, 1000},
+        {0, 0, 500, 1000}, // naive sum = 100%, true union = 50% (below 55% threshold)
+    };
+    const int64_t union_50 = ComputeUnionArea(nearly_identical);
+    EXPECT_EQ(union_50, int64_t{500000});
+    EXPECT_FALSE(ShouldFallbackToFullFrame(union_50, 1000, 1000, 0.55));
+    EXPECT_TRUE(ShouldFallbackToFullFrame(550001, 1000, 1000, 0.55));
+
+    // Accumulator starts full, clears cleanly, merges overlaps without L-shape bloat,
+    // and promotes to full on >55% area or >max_rects.
+    DirtyRectAccumulator acc(4, 0.55);
+    EXPECT_TRUE(acc.NeedsFull());
+    acc.Clear();
+    EXPECT_FALSE(acc.NeedsFull());
+
+    acc.AddRect({1, 1, 101, 101}, 1000, 1000);
+    acc.AddRect({50, 50, 150, 150}, 1000, 1000);
+    EXPECT_FALSE(acc.NeedsFull());
+    EXPECT_EQ(acc.Rects().size(), size_t{1});
+
+    // Crossing thin bars should not merge into one huge box.
+    acc.Clear();
+    acc.AddRect({0, 490, 1000, 510}, 1000, 1000);
+    acc.AddRect({490, 0, 510, 1000}, 1000, 1000);
+    EXPECT_FALSE(acc.NeedsFull());
+    EXPECT_EQ(acc.Rects().size(), size_t{2});
+
+    // Exceeding >55% promotes to full.
+    acc.AddRect({0, 0, 800, 800}, 1000, 1000);
+    EXPECT_TRUE(acc.NeedsFull());
+
+    // Exceeding max_rects (4) promotes to full.
+    acc.Clear();
+    acc.AddRect({0, 0, 10, 10}, 1000, 1000);
+    acc.AddRect({100, 0, 110, 10}, 1000, 1000);
+    acc.AddRect({200, 0, 210, 10}, 1000, 1000);
+    acc.AddRect({300, 0, 310, 10}, 1000, 1000);
+    EXPECT_FALSE(acc.NeedsFull());
+    acc.AddRect({400, 0, 410, 10}, 1000, 1000);
+    EXPECT_TRUE(acc.NeedsFull());
+}
+
 } // namespace
 
 int main() {
@@ -399,6 +476,7 @@ int main() {
     TestSplitSessionRoleWireCompatibility();
     TestIceRecoveryPolicy();
     TestLatestFrameMailboxAndFpsBitrateLadder();
+    TestDxgiDirtyRectsHelpers();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All ROCC protocol & Perfect Negotiation unit tests passed." << std::endl;
