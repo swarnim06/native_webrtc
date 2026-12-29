@@ -16,11 +16,44 @@ int64_t NowSteadyMicros() {
 
 } // namespace
 
-ScreencastTrackSource::ScreencastTrackSource(std::shared_ptr<rocc::webrtc::VideoSource> sdk_source)
-    : sdk_source_(std::move(sdk_source)) {}
+ScreencastTrackSource::ScreencastTrackSource(
+    std::shared_ptr<rocc::webrtc::VideoSource> sdk_source,
+    bool enable_mailbox)
+    : sdk_source_(std::move(sdk_source)), enable_mailbox_(enable_mailbox) {}
 
 ScreencastTrackSource::~ScreencastTrackSource() {
     StopBackend();
+}
+
+void ScreencastTrackSource::StartSubmitLoop() {
+    if (!enable_mailbox_ || submit_running_.exchange(true)) return;
+    submit_thread_ = std::thread([this]() {
+        QueuedItem item;
+        int64_t ts_us = 0;
+        while (mailbox_.WaitTake(item, ts_us, submit_running_)) {
+            const int64_t now_us = NowSteadyMicros();
+            if (ts_us > 0 && now_us >= ts_us) {
+                last_frame_age_us_.store(static_cast<uint64_t>(now_us - ts_us),
+                                         std::memory_order_relaxed);
+            }
+            if (!sdk_source_) continue;
+            if (item.buffer) {
+                (void)sdk_source_->PushFrame(item.buffer, item.timestamp_us);
+            } else if (item.cpu_frame) {
+                (void)sdk_source_->PushFrame(*item.cpu_frame);
+            }
+            item = QueuedItem{};
+        }
+    });
+}
+
+void ScreencastTrackSource::StopSubmitLoop() {
+    submit_running_.store(false, std::memory_order_release);
+    mailbox_.NotifyAll();
+    if (submit_thread_.joinable()) {
+        submit_thread_.join();
+    }
+    mailbox_.Reset();
 }
 
 bool ScreencastTrackSource::AttachBackend(std::unique_ptr<ICaptureBackend> backend,
@@ -32,11 +65,18 @@ bool ScreencastTrackSource::AttachBackend(std::unique_ptr<ICaptureBackend> backe
     if (!backend_ || !sdk_source_) {
         return false;
     }
+    StartSubmitLoop();
     const bool is_screencast = sdk_source_->Config().is_screencast;
     std::cout << "[Capture] Starting backend=" << backend_->Name()
               << " (" << width << "x" << height << "@" << fps << "fps"
-              << ", screencast=" << (is_screencast ? "true" : "false") << ")" << std::endl;
-    return backend_->Start(width, height, fps, this);
+              << ", screencast=" << (is_screencast ? "true" : "false")
+              << ", mailbox=" << (enable_mailbox_ ? "latest-wins-1" : "direct") << ")"
+              << std::endl;
+    const bool ok = backend_->Start(width, height, fps, this);
+    if (!ok) {
+        StopSubmitLoop();
+    }
+    return ok;
 }
 
 void ScreencastTrackSource::StopBackend() {
@@ -44,6 +84,7 @@ void ScreencastTrackSource::StopBackend() {
         backend_->Stop();
         backend_.reset();
     }
+    StopSubmitLoop();
 }
 
 std::uint64_t ScreencastTrackSource::GetDeliveredFrames() const {
@@ -54,23 +95,55 @@ std::uint64_t ScreencastTrackSource::GetDroppedFrames() const {
     return sdk_source_ ? sdk_source_->DroppedFrames() : 0;
 }
 
+std::uint64_t ScreencastTrackSource::GetMailboxOverwrites() const {
+    return mailbox_.Overwrites();
+}
+
+std::uint64_t ScreencastTrackSource::GetMailboxSubmitted() const {
+    return mailbox_.Consumed();
+}
+
+double ScreencastTrackSource::GetLastFrameAgeMs() const {
+    return static_cast<double>(last_frame_age_us_.load(std::memory_order_relaxed)) / 1000.0;
+}
+
 void ScreencastTrackSource::OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) {
-    if (sdk_source_) {
+    if (!sdk_source_) return;
+    if (!enable_mailbox_ || !submit_running_.load(std::memory_order_acquire)) {
         (void)sdk_source_->PushFrame(frame);
+        return;
     }
+    auto copy = std::make_shared<rocc::webrtc::VideoFrame>(frame);
+    const int64_t ts_us = frame.timestamp_us > 0 ? frame.timestamp_us : NowSteadyMicros();
+    QueuedItem item;
+    item.cpu_frame = std::move(copy);
+    item.timestamp_us = ts_us;
+    (void)mailbox_.Publish(std::move(item), ts_us);
 }
 
 void ScreencastTrackSource::OnCapturedFrameBuffer(
     const std::shared_ptr<const rocc::webrtc::VideoFrameBuffer>& buffer,
     int64_t timestamp_us) {
-    if (sdk_source_ && buffer) {
+    if (!sdk_source_ || !buffer) return;
+    if (!enable_mailbox_ || !submit_running_.load(std::memory_order_acquire)) {
         (void)sdk_source_->PushFrame(buffer, timestamp_us);
+        return;
     }
+    const int64_t ts_us = timestamp_us > 0 ? timestamp_us : NowSteadyMicros();
+    QueuedItem item;
+    item.buffer = buffer;
+    item.timestamp_us = ts_us;
+    (void)mailbox_.Publish(std::move(item), ts_us);
 }
 
 void ScreencastTrackSource::OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) {
-    if (sdk_source_) {
+    if (!sdk_source_) return;
+    if (!enable_mailbox_ || !submit_running_.load(std::memory_order_acquire)) {
         (void)sdk_source_->PushFrame(view);
+        return;
+    }
+    if (auto buf = rocc::webrtc::VideoFrameBuffer::CopyFrom(view)) {
+        OnCapturedFrameBuffer(std::move(buf), view.timestamp_us);
     }
 }
 

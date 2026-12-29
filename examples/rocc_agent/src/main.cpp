@@ -183,6 +183,29 @@ bool ParseArgs(int argc, char* argv[], CliOptions& opts) {
                 opts.rtc_config.use_screen_capture = true;
                 opts.rtc_config.use_synthetic_capture = false;
             } else return false;
+        } else if (arg == "--display2") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.secondary_display_index = static_cast<size_t>(std::stoul(v));
+                opts.rtc_config.enable_secondary_display = true;
+                opts.rtc_config.use_screen_capture = true;
+                opts.rtc_config.use_synthetic_capture = false;
+            } else return false;
+        } else if (arg == "--display2-res") {
+            if (const char* v = need_val(arg)) {
+                const std::string s(v);
+                const auto sep = s.find('x');
+                if (sep == std::string::npos) return false;
+                opts.rtc_config.secondary_stream.width = std::stoi(s.substr(0, sep));
+                opts.rtc_config.secondary_stream.height = std::stoi(s.substr(sep + 1));
+            } else return false;
+        } else if (arg == "--display2-fps") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.secondary_stream.fps = std::stoi(v);
+            } else return false;
+        } else if (arg == "--display2-max-kbps") {
+            if (const char* v = need_val(arg)) {
+                opts.rtc_config.secondary_stream.max_bitrate_bps = std::stoi(v) * 1000;
+            } else return false;
         } else if (arg == "--device") {
             if (const char* v = need_val(arg)) {
                 opts.rtc_config.capture_device_index = static_cast<size_t>(std::stoul(v));

@@ -517,18 +517,23 @@ bool IsPoliteParticipant(const std::string& my_user_id, const std::string& remot
 }
 
 int ComputeTargetBitrateBps(int width, int height, int override_max_bps) {
+    return ComputeTargetBitrateBpsForFps(width, height, 30, override_max_bps);
+}
+
+int ComputeTargetBitrateBpsForFps(int width, int height, int fps, int override_max_bps) {
     if (override_max_bps > 0) {
         return override_max_bps;
     }
+    const bool high_fps = (fps > 30);
     const int long_edge = std::max(width, height);
     const int short_edge = std::min(width, height);
     if (long_edge > 2560 || short_edge > 1440) {
-        return 20000000; // >1440p / 4K
+        return high_fps ? 28000000 : 20000000; // >1440p / 4K
     }
     if (long_edge > 1920 || short_edge > 1080) {
-        return 15000000; // <=1440p
+        return high_fps ? 22000000 : 15000000; // <=1440p
     }
-    return 10000000;     // <=1080p
+    return high_fps ? 14000000 : 10000000;     // <=1080p
 }
 
 std::string RedactToken(const std::string& token) {

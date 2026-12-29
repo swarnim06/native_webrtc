@@ -173,6 +173,29 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
         local_video_track_->AddViewSink(local_renderer_);
     }
 
+    if (config_.enable_secondary_display && config_.use_screen_capture) {
+        secondary_video_source_ = CreateVideoCapturePipeline(
+            config_.use_synthetic_capture ? "synthetic" : "screen",
+            config_.secondary_display_index,
+            config_.secondary_stream);
+        if (secondary_video_source_) {
+            auto sec_track_res = sdk_client_->CreateVideoTrack(
+                "rocc-display2-" + GenerateUuidV4(),
+                secondary_video_source_->SdkSource());
+            if (sec_track_res.ok()) {
+                local_secondary_video_track_ = sec_track_res.value();
+                (void)local_secondary_video_track_->SetContentHint(
+                    rocc::webrtc::VideoContentHint::Detailed);
+                (void)local_secondary_video_track_->SetEnabled(true);
+            } else {
+                std::cerr << "[WebRTC] Failed to create secondary VideoTrack: "
+                          << sec_track_res.error().message << std::endl;
+                secondary_video_source_->StopBackend();
+                secondary_video_source_.reset();
+            }
+        }
+    }
+
     if (config_.split_sessions && config_.enable_call_video) {
         call_video_source_ = CreateVideoCapturePipeline(
             config_.use_synthetic_capture ? "synthetic" : "device",
@@ -256,9 +279,10 @@ bool WebRtcClient::Initialize(SignalingClient* signaling,
               << " (" << config_.stream.width << "x" << config_.stream.height
               << "@" << config_.stream.fps << "fps codec=" << config_.stream.codec
               << " audio=" << (local_audio_track_ ? "on" : "off")
-              << " maxBps=" << rocc::ComputeTargetBitrateBps(
+              << " maxBps=" << rocc::ComputeTargetBitrateBpsForFps(
                                    config_.stream.width,
                                    config_.stream.height,
+                                   config_.stream.fps,
                                    config_.stream.max_bitrate_bps)
               << ")" << std::endl;
 
@@ -293,6 +317,10 @@ void WebRtcClient::Shutdown() {
             video_source_->StopBackend();
             video_source_.reset();
         }
+        if (secondary_video_source_) {
+            secondary_video_source_->StopBackend();
+            secondary_video_source_.reset();
+        }
         if (call_video_source_) {
             call_video_source_->StopBackend();
             call_video_source_.reset();
@@ -301,6 +329,7 @@ void WebRtcClient::Shutdown() {
             local_video_track_->RemoveViewSink(local_renderer_);
         }
         local_video_track_.reset();
+        local_secondary_video_track_.reset();
         local_call_video_track_.reset();
         local_audio_track_.reset();
         audio_source_.reset();
@@ -433,21 +462,25 @@ std::shared_ptr<PeerSession> WebRtcClient::GetOrCreateSession(const rocc::Partic
 
     auto ice_servers = BuildIceServers();
     std::shared_ptr<rocc::webrtc::VideoTrack> video_track;
+    std::shared_ptr<rocc::webrtc::VideoTrack> secondary_video_track;
     std::shared_ptr<rocc::webrtc::AudioTrack> audio_track;
     {
         std::lock_guard<std::mutex> lock(media_mutex_);
         if (role == rocc::RoccSessionRole::Console) {
             video_track = local_video_track_;
+            secondary_video_track = local_secondary_video_track_;
         } else if (role == rocc::RoccSessionRole::Call) {
             video_track = local_call_video_track_;
             audio_track = local_audio_track_;
         } else {
             video_track = local_video_track_;
+            secondary_video_track = local_secondary_video_track_;
             audio_track = local_audio_track_;
         }
     }
     if (!session->Initialize(*sdk_client_, video_track, audio_track, ice_servers,
-                             config_.force_relay, initiate_offer)) {
+                             config_.force_relay, initiate_offer,
+                             secondary_video_track, config_.secondary_stream)) {
         return nullptr;
     }
 

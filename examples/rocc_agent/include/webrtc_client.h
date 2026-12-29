@@ -44,6 +44,19 @@ struct WebRtcClientConfig {
     std::string speaker_device;
     size_t capture_device_index{0};
     size_t screen_display_index{0};
+    bool enable_secondary_display{false};
+    size_t secondary_display_index{1};
+    rocc::VideoStreamConfig secondary_stream{
+        .codec = "H264",
+        .width = 2560,
+        .height = 1440,
+        .fps = 60,
+        .max_bitrate_bps = 0,
+        .min_bitrate_bps = 0,
+        .track_name = "Display 2",
+        .is_screencast = true,
+        .stats_interval_sec = 5,
+    };
     std::string stun_url;
     std::string turn_url;
     std::string turn_user;
@@ -132,6 +145,8 @@ private:
     mutable std::mutex media_mutex_;
     std::shared_ptr<ScreencastTrackSource> video_source_;
     std::shared_ptr<rocc::webrtc::VideoTrack> local_video_track_;
+    std::shared_ptr<ScreencastTrackSource> secondary_video_source_;
+    std::shared_ptr<rocc::webrtc::VideoTrack> local_secondary_video_track_;
     std::shared_ptr<ScreencastTrackSource> call_video_source_;
     std::shared_ptr<rocc::webrtc::VideoTrack> local_call_video_track_;
     std::shared_ptr<rocc::webrtc::AudioSource> audio_source_;

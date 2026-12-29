@@ -54,6 +54,8 @@ bool IsPoliteParticipant(const std::string& my_user_id, const std::string& remot
 
 // ROCC console bitrate ladder: 10M (<=1080p), 15M (<=1440p), 20M (>1440p/4K).
 int ComputeTargetBitrateBps(int width, int height, int override_max_bps = 0);
+// FPS-aware variant scaling >30fps targets (e.g. 1440p60->22M, 4K60->28M).
+int ComputeTargetBitrateBpsForFps(int width, int height, int fps, int override_max_bps = 0);
 
 // Secret-redacting log helpers.
 std::string RedactToken(const std::string& token);

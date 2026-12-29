@@ -4,12 +4,83 @@
 #include "rocc/webrtc/media/video_source.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
 namespace webrtc_demo {
+
+// Bounded 1-slot overwriting mailbox decoupling capture threads from synchronous
+// VideoSource::PushFrame() conversion/encoder backpressure (latest-frame-wins).
+template <typename ItemT>
+class LatestFrameMailbox {
+public:
+    bool Publish(ItemT item, int64_t capture_ts_us = 0) {
+        bool overwrote = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (has_item_) {
+                overwrote = true;
+                ++overwrites_;
+            }
+            item_ = std::move(item);
+            capture_ts_us_ = capture_ts_us;
+            has_item_ = true;
+            ++published_;
+        }
+        cv_.notify_one();
+        return overwrote;
+    }
+
+    bool WaitTake(ItemT& out_item, int64_t& out_ts_us, const std::atomic<bool>& running) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&]() { return has_item_ || !running.load(std::memory_order_acquire); });
+        if (!has_item_) return false;
+        out_item = std::move(item_);
+        out_ts_us = capture_ts_us_;
+        has_item_ = false;
+        ++consumed_;
+        return true;
+    }
+
+    void NotifyAll() { cv_.notify_all(); }
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        item_ = ItemT{};
+        capture_ts_us_ = 0;
+        has_item_ = false;
+    }
+
+    uint64_t Published() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return published_;
+    }
+    uint64_t Consumed() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return consumed_;
+    }
+    uint64_t Overwrites() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return overwrites_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    ItemT item_{};
+    int64_t capture_ts_us_{0};
+    bool has_item_{false};
+    uint64_t published_{0};
+    uint64_t consumed_{0};
+    uint64_t overwrites_{0};
+};
 
 class ICaptureFrameSink {
 public:
@@ -51,10 +122,12 @@ public:
     virtual std::string Name() const = 0;
 };
 
-// Wraps rocc::webrtc::VideoSource and manages an active ICaptureBackend.
+// Wraps rocc::webrtc::VideoSource and manages an active ICaptureBackend with a
+// bounded 1-slot latest-frame-wins mailbox so capture never blocks on encoding.
 class ScreencastTrackSource final : public ICaptureFrameSink {
 public:
-    explicit ScreencastTrackSource(std::shared_ptr<rocc::webrtc::VideoSource> sdk_source);
+    explicit ScreencastTrackSource(std::shared_ptr<rocc::webrtc::VideoSource> sdk_source,
+                                   bool enable_mailbox = true);
     ~ScreencastTrackSource() override;
 
     bool AttachBackend(std::unique_ptr<ICaptureBackend> backend, int width, int height, int fps);
@@ -63,6 +136,9 @@ public:
     std::shared_ptr<rocc::webrtc::VideoSource> SdkSource() const { return sdk_source_; }
     std::uint64_t GetDeliveredFrames() const;
     std::uint64_t GetDroppedFrames() const;
+    std::uint64_t GetMailboxOverwrites() const;
+    std::uint64_t GetMailboxSubmitted() const;
+    double GetLastFrameAgeMs() const;
 
     void OnCapturedFrame(const rocc::webrtc::VideoFrame& frame) override;
     void OnCapturedFrameBuffer(
@@ -71,8 +147,22 @@ public:
     void OnCapturedFrameView(const rocc::webrtc::VideoFrameView& view) override;
 
 private:
+    struct QueuedItem {
+        std::shared_ptr<const rocc::webrtc::VideoFrameBuffer> buffer;
+        std::shared_ptr<rocc::webrtc::VideoFrame> cpu_frame;
+        int64_t timestamp_us{0};
+    };
+
+    void StartSubmitLoop();
+    void StopSubmitLoop();
+
     std::shared_ptr<rocc::webrtc::VideoSource> sdk_source_;
     std::unique_ptr<ICaptureBackend> backend_;
+    bool enable_mailbox_{true};
+    std::atomic<bool> submit_running_{false};
+    std::thread submit_thread_;
+    LatestFrameMailbox<QueuedItem> mailbox_;
+    std::atomic<uint64_t> last_frame_age_us_{0};
 };
 
 // Deterministic high-contrast console pattern generator (1080p/4K CI & interop testing).

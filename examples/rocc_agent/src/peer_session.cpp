@@ -320,7 +320,9 @@ bool PeerSession::Initialize(
     const std::shared_ptr<rocc::webrtc::AudioTrack>& local_audio_track,
     const std::vector<rocc::IceServerConfig>& ice_servers,
     bool force_relay,
-    bool initiate_offer) {
+    bool initiate_offer,
+    const std::shared_ptr<rocc::webrtc::VideoTrack>& secondary_video_track,
+    const rocc::VideoStreamConfig& secondary_stream_config) {
     if (role_ != rocc::RoccSessionRole::Call && !local_video_track) {
         return false;
     }
@@ -390,7 +392,20 @@ bool PeerSession::Initialize(
             }
         } else {
             vsender = sender_res.value();
-            ConfigureVideoTransceiver(vsender);
+            ConfigureVideoTransceiver(vsender, stream_config_);
+        }
+    }
+
+    std::shared_ptr<rocc::webrtc::RtpSender> vsender2;
+    if (secondary_video_track && role_ != rocc::RoccSessionRole::Call) {
+        secondary_stream_config_ = secondary_stream_config;
+        auto sender2_res = pc->AddTrack(secondary_video_track, {stream_id});
+        if (!sender2_res.ok()) {
+            std::cerr << "[Peer:" << SessionTag() << "] Secondary display AddTrack warning: "
+                      << sender2_res.error().message << std::endl;
+        } else {
+            vsender2 = sender2_res.value();
+            ConfigureVideoTransceiver(vsender2, secondary_stream_config_);
         }
     }
 
@@ -407,6 +422,7 @@ bool PeerSession::Initialize(
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         video_sender_ = std::move(vsender);
+        secondary_video_sender_ = std::move(vsender2);
         audio_sender_ = std::move(asender);
     }
 
@@ -498,19 +514,20 @@ bool PeerSession::RestartIce() {
 }
 
 void PeerSession::ConfigureVideoTransceiver(
-    const std::shared_ptr<rocc::webrtc::RtpSender>& sender) {
+    const std::shared_ptr<rocc::webrtc::RtpSender>& sender,
+    const rocc::VideoStreamConfig& stream_cfg) {
     if (!pc_ || !sender) return;
 
-    const int target_max_bps = rocc::ComputeTargetBitrateBps(
-        stream_config_.width, stream_config_.height, stream_config_.max_bitrate_bps);
+    const int target_max_bps = rocc::ComputeTargetBitrateBpsForFps(
+        stream_cfg.width, stream_cfg.height, stream_cfg.fps, stream_cfg.max_bitrate_bps);
 
     rocc::webrtc::RtpEncodingConfig enc;
     enc.max_bitrate_bps = target_max_bps;
-    if (stream_config_.min_bitrate_bps > 0) {
-        enc.min_bitrate_bps = std::min(stream_config_.min_bitrate_bps, target_max_bps);
+    if (stream_cfg.min_bitrate_bps > 0) {
+        enc.min_bitrate_bps = std::min(stream_cfg.min_bitrate_bps, target_max_bps);
     }
-    if (stream_config_.fps > 0) {
-        enc.max_framerate = static_cast<double>(stream_config_.fps);
+    if (stream_cfg.fps > 0) {
+        enc.max_framerate = static_cast<double>(stream_cfg.fps);
     }
     enc.active = true;
 
@@ -521,7 +538,7 @@ void PeerSession::ConfigureVideoTransceiver(
                   << param_err.message << std::endl;
     }
 
-    const std::string preferred = ToUpperAscii(stream_config_.codec);
+    const std::string preferred = ToUpperAscii(stream_cfg.codec);
     if (preferred.empty()) return;
 
     const std::string sender_id = sender->Id();
@@ -551,6 +568,7 @@ void PeerSession::Close() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         pc = std::move(pc_);
         video_sender_.reset();
+        secondary_video_sender_.reset();
         audio_sender_.reset();
         remote_video_tracks_.clear();
         remote_audio_tracks_.clear();
@@ -766,9 +784,13 @@ void PeerSession::CreateAndSendAnswer() {
 std::vector<rocc::TrackMetadata> PeerSession::BuildLocalTracksMetadata() const {
     std::vector<rocc::TrackMetadata> tracks;
     std::shared_ptr<rocc::webrtc::PeerConnection> pc;
+    std::string secondary_sender_id;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         pc = pc_;
+        if (secondary_video_sender_) {
+            secondary_sender_id = secondary_video_sender_->Id();
+        }
     }
     if (!pc) return tracks;
 
@@ -779,12 +801,20 @@ std::vector<rocc::TrackMetadata> PeerSession::BuildLocalTracksMetadata() const {
         auto track = sender->Track();
         if (!track) continue;
 
+        const bool is_secondary =
+            !secondary_sender_id.empty() && sender->Id() == secondary_sender_id;
         rocc::TrackMetadata meta;
         meta.kind = (track->Kind() == rocc::webrtc::MediaKind::Audio) ? "audio" : "video";
         meta.track_id = track->Id();
-        meta.name = (track->Kind() == rocc::webrtc::MediaKind::Video)
-                        ? stream_config_.track_name
-                        : meta.track_id;
+        if (track->Kind() == rocc::webrtc::MediaKind::Video) {
+            meta.name = is_secondary ? secondary_stream_config_.track_name
+                                     : stream_config_.track_name;
+            if (!secondary_sender_id.empty()) {
+                meta.attributes["displayIndex"] = is_secondary ? "1" : "0";
+            }
+        } else {
+            meta.name = meta.track_id;
+        }
         if (auto mid = transceiver->Mid()) {
             meta.mid = *mid;
         }

@@ -154,7 +154,9 @@ public:
                     const std::shared_ptr<rocc::webrtc::AudioTrack>& local_audio_track,
                     const std::vector<rocc::IceServerConfig>& ice_servers,
                     bool force_relay,
-                    bool initiate_offer);
+                    bool initiate_offer,
+                    const std::shared_ptr<rocc::webrtc::VideoTrack>& secondary_video_track = nullptr,
+                    const rocc::VideoStreamConfig& secondary_stream_config = {});
 
     bool ReplaceVideoTrack(const std::shared_ptr<rocc::webrtc::VideoTrack>& new_track);
     bool UpdateMaxBitrate(int max_bitrate_bps);
@@ -185,7 +187,8 @@ private:
     void ApplyRemoteDescription(rocc::SdpMessagePayload sdp);
     void DrainPendingIceCandidates();
     void ApplyIceCandidateNow(const rocc::IceCandidateInfo& cand);
-    void ConfigureVideoTransceiver(const std::shared_ptr<rocc::webrtc::RtpSender>& sender);
+    void ConfigureVideoTransceiver(const std::shared_ptr<rocc::webrtc::RtpSender>& sender,
+                                   const rocc::VideoStreamConfig& stream_cfg);
     std::vector<rocc::TrackMetadata> BuildLocalTracksMetadata() const;
     void SendLocalDescription(const std::string& type, const std::string& sdp_str);
 
@@ -195,6 +198,7 @@ private:
     const std::string my_unique_name_;
     const rocc::ParticipantInfo remote_participant_;
     const rocc::VideoStreamConfig stream_config_;
+    rocc::VideoStreamConfig secondary_stream_config_;
     const rocc::RoccSessionRole role_{rocc::RoccSessionRole::Unified};
     Callbacks callbacks_;
 
@@ -208,6 +212,7 @@ private:
     std::shared_ptr<ObserverAdapter> observer_;
     std::shared_ptr<rocc::webrtc::PeerConnection> pc_;
     std::shared_ptr<rocc::webrtc::RtpSender> video_sender_;
+    std::shared_ptr<rocc::webrtc::RtpSender> secondary_video_sender_;
     std::shared_ptr<rocc::webrtc::RtpSender> audio_sender_;
     std::vector<std::shared_ptr<rocc::webrtc::VideoTrack>> remote_video_tracks_;
     std::vector<std::shared_ptr<rocc::webrtc::AudioTrack>> remote_audio_tracks_;

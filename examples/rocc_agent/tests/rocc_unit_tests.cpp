@@ -1,3 +1,4 @@
+#include "capture_source.h"
 #include "peer_session.h"
 #include "rocc_protocol.h"
 
@@ -357,6 +358,36 @@ void TestIceRecoveryPolicy() {
     EXPECT_EQ(policy.AttemptCount(), 1);
 }
 
+void TestLatestFrameMailboxAndFpsBitrateLadder() {
+    webrtc_demo::LatestFrameMailbox<int> mb;
+    EXPECT_EQ(mb.Published(), 0u);
+    EXPECT_EQ(mb.Overwrites(), 0u);
+
+    // First publish does not overwrite; subsequent publishes overwrite unconsumed item.
+    EXPECT_FALSE(mb.Publish(1, 100));
+    EXPECT_TRUE(mb.Publish(2, 200));
+    EXPECT_TRUE(mb.Publish(3, 300));
+    EXPECT_EQ(mb.Published(), 3u);
+    EXPECT_EQ(mb.Overwrites(), 2u);
+
+    std::atomic<bool> running{true};
+    int val = 0;
+    int64_t ts = 0;
+    EXPECT_TRUE(mb.WaitTake(val, ts, running));
+    EXPECT_EQ(val, 3);
+    EXPECT_EQ(ts, 300);
+    EXPECT_EQ(mb.Consumed(), 1u);
+
+    // FPS-aware bitrate ladder preserves 30fps defaults and scales >30fps.
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(1920, 1080, 30), 10000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(1920, 1080, 60), 14000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(2560, 1440, 30), 15000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(2560, 1440, 60), 22000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(3840, 2160, 30), 20000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(3840, 2160, 60), 28000000);
+    EXPECT_EQ(rocc::ComputeTargetBitrateBpsForFps(3840, 2160, 60, 9000000), 9000000);
+}
+
 } // namespace
 
 int main() {
@@ -367,6 +398,7 @@ int main() {
     TestUrlAndSdpValidation();
     TestSplitSessionRoleWireCompatibility();
     TestIceRecoveryPolicy();
+    TestLatestFrameMailboxAndFpsBitrateLadder();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All ROCC protocol & Perfect Negotiation unit tests passed." << std::endl;
