@@ -544,6 +544,46 @@ bool Av1StreamHasSequenceHeaderObu(const uint8_t* data, size_t len) {
     return false;
 }
 
+std::atomic<uint64_t> g_win_cpu_readback_count{0};
+std::atomic<uint64_t> g_win_cpu_readback_us{0};
+
+enum class D3D11FallbackReason {
+    kNone = 0,
+    kNotHardwareMft,
+    kNotD3D11Aware,
+    kD3D11DeviceCreateFailed,
+    kDxgiManagerSetupFailed,
+    kSetD3DManagerFailed,
+    kInputNotNv12,
+    kSharedHandleOpenFailed,
+    kUnsupportedFormat,
+    kVpEnsureFailed,
+    kVpInputViewFailed,
+    kVpBltFailed,
+    kDxgiSurfaceBufferFailed,
+    kProcessInputFailed,
+};
+
+const char* D3D11FallbackReasonName(D3D11FallbackReason r) noexcept {
+    switch (r) {
+        case D3D11FallbackReason::kNone: return "none";
+        case D3D11FallbackReason::kNotHardwareMft: return "not_hw_mft";
+        case D3D11FallbackReason::kNotD3D11Aware: return "not_d3d11_aware";
+        case D3D11FallbackReason::kD3D11DeviceCreateFailed: return "d3d11_create_failed";
+        case D3D11FallbackReason::kDxgiManagerSetupFailed: return "dxgi_manager_failed";
+        case D3D11FallbackReason::kSetD3DManagerFailed: return "set_d3d_manager_failed";
+        case D3D11FallbackReason::kInputNotNv12: return "input_not_nv12";
+        case D3D11FallbackReason::kSharedHandleOpenFailed: return "open_shared_failed";
+        case D3D11FallbackReason::kUnsupportedFormat: return "unsupported_format";
+        case D3D11FallbackReason::kVpEnsureFailed: return "vp_ensure_failed";
+        case D3D11FallbackReason::kVpInputViewFailed: return "vp_input_view_failed";
+        case D3D11FallbackReason::kVpBltFailed: return "vp_blt_failed";
+        case D3D11FallbackReason::kDxgiSurfaceBufferFailed: return "dxgi_surface_buffer_failed";
+        case D3D11FallbackReason::kProcessInputFailed: return "process_input_failed";
+    }
+    return "unknown";
+}
+
 ComPtr<IDXGIAdapter1> FindAdapterForMft(IMFActivate* activate) {
     if (!activate) return nullptr;
     UINT64 luid_val = 0;
@@ -818,9 +858,17 @@ public:
                 frame.video_frame_buffer().get());
             input_sample = CreateD3D11InputSampleLocked(*d3d_fb, pts_100ns, dur_100ns);
             used_d3d_sample = (input_sample != nullptr);
+            if (!used_d3d_sample) {
+                ++cpu_fallback_samples_;
+            }
         }
         if (!input_sample) {
             input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
+            if (supports_d3d11_input_ && !used_d3d_sample &&
+                frame.video_frame_buffer() &&
+                frame.video_frame_buffer()->storage_representation() != "rocc_d3d11_texture2d") {
+                ++cpu_fallback_samples_;
+            }
         }
         if (!input_sample) {
             return WEBRTC_VIDEO_CODEC_ERROR;
@@ -845,11 +893,15 @@ public:
             }
             hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
             if (FAILED(hr) && used_d3d_sample) {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kProcessInputFailed, hr);
                 supports_d3d11_input_ = false;
+                ++cpu_fallback_samples_;
                 input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
                 if (input_sample) {
                     hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
                 }
+            } else if (SUCCEEDED(hr) && used_d3d_sample) {
+                ++d3d11_samples_accepted_;
             }
             if (FAILED(hr)) {
                 pending_frames_.pop_back();
@@ -871,11 +923,15 @@ public:
                 hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
             }
             if (FAILED(hr) && used_d3d_sample) {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kProcessInputFailed, hr);
                 supports_d3d11_input_ = false;
+                ++cpu_fallback_samples_;
                 input_sample = CreateInputSampleLocked(frame, pts_100ns, dur_100ns);
                 if (input_sample) {
                     hr = transform_->ProcessInput(input_stream_id_, input_sample.Get(), 0);
                 }
+            } else if (SUCCEEDED(hr) && used_d3d_sample) {
+                ++d3d11_samples_accepted_;
             }
             if (FAILED(hr)) {
                 pending_frames_.pop_back();
@@ -943,6 +999,19 @@ private:
     };
 
     void ReleaseLocked() {
+        if (d3d11_samples_accepted_ > 0 || cpu_fallback_samples_ > 0) {
+            std::fprintf(stderr,
+                         "[WinMfVideoEncoder] release summary name=%s hw=%d d3d11Accepted=%llu "
+                         "cpuFallback=%llu fallbackReason=%s globalCpuReadbacks=%llu "
+                         "globalCpuReadbackUs=%llu\n",
+                         adapter_name_.c_str(),
+                         is_hardware_ ? 1 : 0,
+                         static_cast<unsigned long long>(d3d11_samples_accepted_),
+                         static_cast<unsigned long long>(cpu_fallback_samples_),
+                         D3D11FallbackReasonName(d3d11_fallback_reason_),
+                         static_cast<unsigned long long>(g_win_cpu_readback_count.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_win_cpu_readback_us.load(std::memory_order_relaxed)));
+        }
         if (async_pump_) {
             async_pump_->Stop();
             async_pump_.Reset();
@@ -971,6 +1040,10 @@ private:
         vp_src_fmt_ = DXGI_FORMAT_UNKNOWN;
         gpu_nv12_pool_.clear();
         supports_d3d11_input_ = false;
+        d3d11_fallback_reason_ = D3D11FallbackReason::kNone;
+        logged_d3d11_fallback_ = false;
+        d3d11_samples_accepted_ = 0;
+        cpu_fallback_samples_ = 0;
         if (mf_started_) {
             ::MFShutdown();
             mf_started_ = false;
@@ -1019,6 +1092,8 @@ private:
         vp_src_fmt_ = DXGI_FORMAT_UNKNOWN;
         gpu_nv12_pool_.clear();
         supports_d3d11_input_ = false;
+        d3d11_fallback_reason_ = D3D11FallbackReason::kNone;
+        logged_d3d11_fallback_ = false;
         is_async_ = false;
         input_is_nv12_ = true;
         output_sample_pool_.clear();
@@ -1087,29 +1162,63 @@ private:
         }
 
         if (use_d3d && cand.is_hardware) {
+            if (!mf_d3d11_aware) {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kNotD3D11Aware, S_OK);
+            }
             UINT create_flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
             D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
             ComPtr<IDXGIAdapter1> matched_adapter = FindAdapterForMft(cand.activate.Get());
+            if (!matched_adapter) {
+                std::fprintf(stderr,
+                             "[WinMfVideoEncoder] FindAdapterForMft missed for %s; "
+                             "falling back to default hardware adapter.\n",
+                             cand.friendly_name.c_str());
+            } else {
+                DXGI_ADAPTER_DESC1 adesc{};
+                if (SUCCEEDED(matched_adapter->GetDesc1(&adesc))) {
+                    std::fprintf(stderr,
+                                 "[WinMfVideoEncoder] matched adapter for %s vendor=0x%04x "
+                                 "device=0x%04x luid=%ld:%lu\n",
+                                 cand.friendly_name.c_str(),
+                                 adesc.VendorId,
+                                 adesc.DeviceId,
+                                 static_cast<long>(adesc.AdapterLuid.HighPart),
+                                 static_cast<unsigned long>(adesc.AdapterLuid.LowPart));
+                }
+            }
             const D3D_DRIVER_TYPE drv_type =
                 matched_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
-            if (SUCCEEDED(::D3D11CreateDevice(matched_adapter.Get(), drv_type, nullptr,
-                                              create_flags, nullptr, 0, D3D11_SDK_VERSION,
-                                              &d3d_device_, &level, &d3d_context_)) &&
-                d3d_device_) {
+            const HRESULT dev_hr = ::D3D11CreateDevice(matched_adapter.Get(), drv_type, nullptr,
+                                                       create_flags, nullptr, 0, D3D11_SDK_VERSION,
+                                                       &d3d_device_, &level, &d3d_context_);
+            if (SUCCEEDED(dev_hr) && d3d_device_) {
                 ComPtr<ID3D10Multithread> mt;
                 if (SUCCEEDED(d3d_device_.As(&mt)) && mt) {
                     mt->SetMultithreadProtected(TRUE);
                 }
                 UINT reset_token = 0;
-                if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_)) && dxgi_manager_) {
-                    if (SUCCEEDED(dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token))) {
+                const HRESULT mgr_hr = ::MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_);
+                if (SUCCEEDED(mgr_hr) && dxgi_manager_) {
+                    const HRESULT rst_hr = dxgi_manager_->ResetDevice(d3d_device_.Get(), reset_token);
+                    if (SUCCEEDED(rst_hr)) {
                         const HRESULT d3d_hr = transform_->ProcessMessage(
                             MFT_MESSAGE_SET_D3D_MANAGER,
                             reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get()));
                         supports_d3d11_input_ = mf_d3d11_aware && SUCCEEDED(d3d_hr);
+                        if (mf_d3d11_aware && FAILED(d3d_hr)) {
+                            RecordD3D11FallbackLocked(D3D11FallbackReason::kSetD3DManagerFailed, d3d_hr);
+                        }
+                    } else {
+                        RecordD3D11FallbackLocked(D3D11FallbackReason::kDxgiManagerSetupFailed, rst_hr);
                     }
+                } else {
+                    RecordD3D11FallbackLocked(D3D11FallbackReason::kDxgiManagerSetupFailed, mgr_hr);
                 }
+            } else {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kD3D11DeviceCreateFailed, dev_hr);
             }
+        } else if (!cand.is_hardware) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kNotHardwareMft, S_OK);
         }
 
         const uint32_t fps = std::max<uint32_t>(
@@ -1175,6 +1284,9 @@ private:
             input_is_nv12_ = true;
         } else if (try_set_input(MFVideoFormat_IYUV)) {
             input_is_nv12_ = false;
+            if (supports_d3d11_input_) {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kInputNotNv12, S_OK);
+            }
             supports_d3d11_input_ = false;
         } else {
             return false;
@@ -1354,10 +1466,15 @@ private:
         } else {
             ComPtr<IDXGIResource> dxgi_res;
             HANDLE shared_handle = nullptr;
-            if (SUCCEEDED(raw_src->QueryInterface(IID_PPV_ARGS(&dxgi_res))) &&
-                dxgi_res && SUCCEEDED(dxgi_res->GetSharedHandle(&shared_handle)) &&
-                shared_handle) {
-                (void)d3d_device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&src_tex));
+            HRESULT sh_hr = raw_src->QueryInterface(IID_PPV_ARGS(&dxgi_res));
+            if (SUCCEEDED(sh_hr) && dxgi_res) {
+                sh_hr = dxgi_res->GetSharedHandle(&shared_handle);
+                if (SUCCEEDED(sh_hr) && shared_handle) {
+                    sh_hr = d3d_device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&src_tex));
+                }
+            }
+            if (!src_tex) {
+                RecordD3D11FallbackLocked(D3D11FallbackReason::kSharedHandleOpenFailed, sh_hr);
             }
         }
         if (!src_tex) return nullptr;
@@ -1367,10 +1484,12 @@ private:
         if (src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
             src_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
             src_desc.Format != DXGI_FORMAT_NV12) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kUnsupportedFormat, S_OK);
             return nullptr;
         }
 
         if (!EnsureVideoProcessorLocked(src_desc.Width, src_desc.Height, src_desc.Format)) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kVpEnsureFailed, E_FAIL);
             return nullptr;
         }
 
@@ -1388,9 +1507,10 @@ private:
         iv_desc.Texture2D.MipSlice = subresource % mip_levels;
         iv_desc.Texture2D.ArraySlice = subresource / mip_levels;
         ComPtr<ID3D11VideoProcessorInputView> in_view;
-        if (FAILED(video_dev_->CreateVideoProcessorInputView(
-                src_tex.Get(), vp_enum_.Get(), &iv_desc, &in_view)) ||
-            !in_view) {
+        const HRESULT iv_hr = video_dev_->CreateVideoProcessorInputView(
+            src_tex.Get(), vp_enum_.Get(), &iv_desc, &in_view);
+        if (FAILED(iv_hr) || !in_view) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kVpInputViewFailed, iv_hr);
             return nullptr;
         }
 
@@ -1415,15 +1535,18 @@ private:
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
-        if (FAILED(video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &stream))) {
+        const HRESULT blt_hr = video_ctx_->VideoProcessorBlt(vp_.Get(), out_view.Get(), 0, 1, &stream);
+        if (FAILED(blt_hr)) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kVpBltFailed, blt_hr);
             return nullptr;
         }
         d3d_context_->Flush();
 
         ComPtr<IMFMediaBuffer> mf_buf;
-        if (FAILED(::MFCreateDXGISurfaceBuffer(
-                __uuidof(ID3D11Texture2D), dst_tex.Get(), 0, FALSE, &mf_buf)) ||
-            !mf_buf) {
+        const HRESULT surf_hr = ::MFCreateDXGISurfaceBuffer(
+            __uuidof(ID3D11Texture2D), dst_tex.Get(), 0, FALSE, &mf_buf);
+        if (FAILED(surf_hr) || !mf_buf) {
+            RecordD3D11FallbackLocked(D3D11FallbackReason::kDxgiSurfaceBufferFailed, surf_hr);
             return nullptr;
         }
         DWORD max_len = 0;
@@ -1738,8 +1861,27 @@ private:
     UINT vp_src_w_{0};
     UINT vp_src_h_{0};
     DXGI_FORMAT vp_src_fmt_{DXGI_FORMAT_UNKNOWN};
+    void RecordD3D11FallbackLocked(D3D11FallbackReason reason, HRESULT hr) {
+        if (d3d11_fallback_reason_ == D3D11FallbackReason::kNone) {
+            d3d11_fallback_reason_ = reason;
+        }
+        if (!logged_d3d11_fallback_) {
+            logged_d3d11_fallback_ = true;
+            std::fprintf(stderr,
+                         "[WinMfVideoEncoder] D3D11 input path disabled/unavailable for %s "
+                         "reason=%s hr=0x%08lx\n",
+                         adapter_name_.c_str(),
+                         D3D11FallbackReasonName(reason),
+                         static_cast<unsigned long>(hr));
+        }
+    }
+
     std::vector<GpuNv12Surface> gpu_nv12_pool_;
     bool supports_d3d11_input_{false};
+    D3D11FallbackReason d3d11_fallback_reason_{D3D11FallbackReason::kNone};
+    bool logged_d3d11_fallback_{false};
+    uint64_t d3d11_samples_accepted_{0};
+    uint64_t cpu_fallback_samples_{0};
 };
 
 ::webrtc::scoped_refptr<::webrtc::VideoFrameBuffer> TryCreateWinMfD3D11FrameBuffer(
@@ -2783,12 +2925,18 @@ public:
         if (FAILED(device_->CreateTexture2D(&stg_desc, nullptr, &staging)) || !staging) {
             return nullptr;
         }
+        const auto rb_t0 = std::chrono::steady_clock::now();
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), subresource_index_, nullptr);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
             return nullptr;
         }
+        const auto rb_t1 = std::chrono::steady_clock::now();
+        g_win_cpu_readback_count.fetch_add(1, std::memory_order_relaxed);
+        g_win_cpu_readback_us.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(rb_t1 - rb_t0).count()),
+            std::memory_order_relaxed);
 
         const int cx = std::max(0, std::min(crop_x_, static_cast<int>(src_desc.Width) - 1));
         const int cy = std::max(0, std::min(crop_y_, static_cast<int>(src_desc.Height) - 1));
@@ -2870,11 +3018,17 @@ private:
         if (FAILED(device_->CreateTexture2D(&stg_desc, nullptr, &staging)) || !staging) {
             return nullptr;
         }
+        const auto rb_t0 = std::chrono::steady_clock::now();
         ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture_.Get(), subresource_index_, nullptr);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
             return nullptr;
         }
+        const auto rb_t1 = std::chrono::steady_clock::now();
+        g_win_cpu_readback_count.fetch_add(1, std::memory_order_relaxed);
+        g_win_cpu_readback_us.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(rb_t1 - rb_t0).count()),
+            std::memory_order_relaxed);
         const int cx = std::max(0, crop_x_ & ~1);
         const int cy = std::max(0, crop_y_ & ~1);
         const int cw = std::max(1, std::min(crop_w_, static_cast<int>(src_desc.Width) - cx));

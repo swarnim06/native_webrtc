@@ -1181,8 +1181,9 @@ bool RunCodecBenchmarkMatrix(WebRtcClient& client, int duration_ms, int repeats,
     const std::vector<std::string> codecs = {"H264", "H265", "VP8", "VP9", "AV1"};
     const std::vector<MatrixCase> cases = {
         {"720p30", 1280, 720, 30}, {"1080p30", 1920, 1080, 30},
-        {"1080p60", 1920, 1080, 60}, {"1440p60", 2560, 1440, 60},
-        {"4K30", 3840, 2160, 30}, {"4K60", 3840, 2160, 60},
+        {"1080p60", 1920, 1080, 60}, {"1440p30", 2560, 1440, 30},
+        {"1440p60", 2560, 1440, 60}, {"4K30", 3840, 2160, 30},
+        {"4K60", 3840, 2160, 60},
     };
     size_t executed_cases = 0;
     bool all_cases_ok = true;
@@ -1265,7 +1266,7 @@ int main(int argc, char* argv[]) {
                       << "  --duration-ms  Duration per matrix combination (default 1500)\n"
                       << "  --repeats      Repetitions per combination (default 3)\n"
                       << "  --codec        Optional codec filter: H264, H265, VP8, VP9, AV1\n"
-                      << "  --case         Optional case filter: 720p30, 1080p30, 1080p60, 1440p60, 4K30, 4K60\n";
+                      << "  --case         Optional case filter: 720p30, 1080p30, 1080p60, 1440p30, 1440p60, 4K30, 4K60\n";
             return 0;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
